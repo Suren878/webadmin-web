@@ -95,6 +95,7 @@
 	<div class="kpis">
 		<div class="kpi"><span class="k-label">Правки прибавили</span><span class="k-num num ok">{num(t.better)}</span><span class="faint small">остались на сайте</span></div>
 		<div class="kpi"><span class="k-label">Без разницы</span><span class="k-num num">{num(t.same)}</span><span class="faint small">остались: хуже не стало</span></div>
+		<div class="kpi"><span class="k-label">Мало данных</span><span class="k-num num">{num(t.unclear ?? 0)}</span><span class="faint small">остались, но оценить не удалось</span></div>
 		<div class="kpi"><span class="k-label">Откатаны</span><span class="k-num num">{num(t.reverted)}</span><span class="faint small">стало хуже — вернули как было</span></div>
 		<div class="kpi"><span class="k-label">Идёт замер</span><span class="k-num num">{num(t.watched)} <span class="faint of">из {r.watchMax}</span></span><span class="faint small">правок на сайте под наблюдением</span></div>
 	</div>
@@ -179,7 +180,7 @@
 <style>
 	.kpis {
 		display: grid;
-		grid-template-columns: repeat(4, minmax(0, 1fr));
+		grid-template-columns: repeat(5, minmax(0, 1fr));
 		gap: 12px;
 		margin-bottom: 16px;
 	}

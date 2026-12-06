@@ -4,6 +4,7 @@
 	import { route, setQuery, query, go, to } from '../lib/router.svelte.js';
 	import { date, ago, num, langName } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
+	import { untranslated } from '../lib/state.svelte.js';
 
 	/** @type {{ site: any }} */
 	let { site } = $props();
@@ -12,6 +13,8 @@
 	const m = $derived(site.manifest);
 	const types = $derived(Object.keys(m?.articles ?? {}));
 	const langs = $derived(m?.languages ?? []);
+	/** languages some articles are not translated into */
+	const lacking = $derived(untranslated(site));
 
 	let data = $state(/** @type {any} */ (null));
 	let error = $state('');
@@ -83,6 +86,19 @@
 		{#if loading}<span class="spinner"></span>{/if}
 	</div>
 
+	{#if lacking.length}
+		<div class="lacking">
+			<Icon d={I.globe} size={15} />
+			<span class="strong">Нет перевода:</span>
+			{#each lacking.slice(0, 8) as l (l.code)}
+				<button class="pill warn" class:on={q.get('lacking') === l.code} onclick={() => setQuery({ lacking: q.get('lacking') === l.code ? null : l.code, page: null })} title="Показать статьи без перевода на этот язык">
+					{langName(l.code) || l.name} · {num(l.missing)}
+				</button>
+			{/each}
+			{#if lacking.length > 8}<button class="pill" onclick={() => setQuery({ lacking: '*', page: null })}>и ещё {lacking.length - 8}</button>{/if}
+		</div>
+	{/if}
+
 	{#if error}
 		<div class="error-box">{error}</div>
 	{:else if data}
@@ -131,6 +147,28 @@
 </div>
 
 <style>
+	.lacking {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px 8px;
+		margin-bottom: 12px;
+		padding: 10px 14px;
+		border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+		border-radius: var(--radius);
+		background: color-mix(in srgb, var(--warn) 8%, transparent);
+		font-size: 13px;
+	}
+	.lacking .pill {
+		border: 0;
+		cursor: pointer;
+		font: inherit;
+		font-size: 12px;
+		font-weight: 600;
+	}
+	.lacking .pill.on {
+		outline: 2px solid var(--warn);
+	}
 	.bar {
 		display: flex;
 		align-items: center;

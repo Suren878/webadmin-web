@@ -94,6 +94,22 @@ export async function loadLive() {
 }
 
 /**
+ * The languages of a site that some articles are not translated into, the most missing first:
+ * a language just added lacks every article.
+ * @returns {{ code: string, name: string, missing: number }[]}
+ */
+export function untranslated(site) {
+	const langs = site?.raw?.langs ?? {};
+	const m = site?.manifest;
+	const total = langs[m?.defaultLang]?.present ?? 0;
+	return (m?.languages ?? [])
+		.filter((l) => l.code !== m.defaultLang)
+		.map((l) => ({ code: l.code, name: l.name || l.code, missing: Math.max(0, total - (langs[l.code]?.present ?? 0)) }))
+		.filter((l) => l.missing > 0)
+		.sort((a, b) => b.missing - a.missing || a.code.localeCompare(b.code));
+}
+
+/**
  * Every site of every server, flat: `key` is `<server>/<site>` as in the page's addresses.
  * @returns {{ key: string, serverId: number, server: any, id: string, name: string, host: string, base: string, origin: string, manifest: any, raw: any }[]}
  */

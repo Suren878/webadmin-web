@@ -13,6 +13,21 @@
 	 */
 	let { series, metric, step, labels, formats = {}, invert = false, minTop = 4, marks = [] } = $props();
 
+	const KINDS = { publish: 'Опубликовано статей', translation: 'Новые переводы', edit: 'Правки текста', tool: 'Блок инструмента', slug: 'Смена адреса', seo: 'Правки title и описаний' };
+	/** the marks of a point in a few lines: how many of each kind (their names are in the list
+	 * under the chart), and people's own notes in full */
+	function summary(list) {
+		const out = [];
+		for (const [kind, text] of Object.entries(KINDS)) {
+			const n = list.filter((m) => m.kind === kind).length;
+			if (n) out.push({ key: kind, kind, text, n });
+		}
+		const notes = list.filter((m) => m.kind === 'note');
+		for (const [j, m] of notes.slice(0, 2).entries()) out.push({ key: `note${j}`, kind: 'note', text: m.text, n: 0 });
+		if (notes.length > 2) out.push({ key: 'notes', kind: 'note', text: 'Ещё заметки', n: notes.length - 2 });
+		return out;
+	}
+
 	/** the marks under each bucket (a mark belongs to the last bucket that began before it) */
 	const marked = $derived.by(() => {
 		/** @type {Map<number, { t: number, kind: string, text: string }[]>} */
@@ -107,7 +122,7 @@
 	</svg>
 	{#if hover >= 0 && series[hover]}
 		{@const p = series[hover]}
-		{@const half = marked.get(hover) ? 145 : 90}
+		{@const half = marked.get(hover)?.some((m) => m.kind === 'note') ? 145 : 100}
 		<div class="tip" style:left="{Math.min(Math.max(x(hover), half), width - half)}px">
 			<div class="when">{bucketLabel(p.t, step, true)}</div>
 			{#each Object.entries(labels) as [k, label] (k)}
@@ -115,10 +130,9 @@
 			{/each}
 			{#if marked.get(hover)}
 				<div class="marks">
-					{#each (marked.get(hover) ?? []).slice(0, 6) as m, j (j)}
-						<div class="m"><span class="dot {m.kind}"></span><span>{m.text}</span></div>
+					{#each summary(marked.get(hover) ?? []) as m (m.key)}
+						<div class="m"><span class="dot {m.kind}"></span><span>{m.text}</span>{#if m.n}<b class="num">{m.n}</b>{/if}</div>
 					{/each}
-					{#if (marked.get(hover)?.length ?? 0) > 6}<div class="faint">и ещё {(marked.get(hover)?.length ?? 0) - 6}</div>{/if}
 				</div>
 			{/if}
 		</div>
@@ -254,6 +268,10 @@
 		gap: 6px;
 		align-items: baseline;
 		line-height: 1.3;
+	}
+	.m b {
+		margin-left: auto;
+		padding-left: 10px;
 	}
 	.dot {
 		flex: none;

@@ -3,10 +3,10 @@
 	// on the right, buttons that open pop-ups (the menu on the left is for moving between pages):
 	// the search, notifications, settings (the theme, and the way to all settings), the profile.
 	import { saved } from '../lib/saved.js';
-	import { app, allSites, setTheme, isAdmin, ROLE } from '../lib/state.svelte.js';
+	import { app, allSites, setTheme, isAdmin, ROLE, untranslated } from '../lib/state.svelte.js';
 	import { route, go, query, to } from '../lib/router.svelte.js';
 	import { api } from '../lib/api.js';
-	import { ago, plural } from '../lib/format.js';
+	import { ago, plural, langName } from '../lib/format.js';
 	import { fly } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
 	import Icon, { I } from './Icon.svelte';
@@ -110,6 +110,19 @@
 			if (drafts) out.push({ id: `drafts:${s.key}:${drafts}`, kind: '', icon: I.doc, text: `${s.name}: ${drafts} ${plural(drafts, 'черновик', 'черновика', 'черновиков')}`, sub: 'ждут публикации', href: `/articles/${s.key}?status=draft` });
 			const langs = s.raw?.langs ?? {};
 			const stale = Object.entries(langs).filter(([l]) => l !== s.manifest?.defaultLang).reduce((n, [, c]) => n + Math.max(0, (c.present ?? 0) - (c.fresh ?? 0)), 0);
+			// a language without some of the articles: a new language lacks them all
+			const lacking = untranslated(s);
+			if (lacking.length) {
+				const [top, ...rest] = lacking;
+				out.push({
+					id: `lacking:${s.key}:${lacking.map((l) => `${l.code}${l.missing}`).join(',')}`,
+					kind: 'warn',
+					icon: I.globe,
+					text: `${s.name}: ${top.missing} ${plural(top.missing, 'статья', 'статьи', 'статей')} без перевода (${langName(top.code).toLowerCase()})`,
+					sub: rest.length ? `и ещё ${rest.length} ${plural(rest.length, 'язык', 'языка', 'языков')} с пропусками` : 'этот язык видят посетители, а статей на нём нет',
+					href: `/articles/${s.key}?lacking=${rest.length ? '*' : top.code}`
+				});
+			}
 			if (stale) out.push({ id: `stale:${s.key}:${stale}`, kind: 'warn', icon: I.globe, text: `${s.name}: ${stale} ${plural(stale, 'перевод устарел', 'перевода устарели', 'переводов устарели')}`, sub: 'оригинал менялся после перевода', href: `/articles/${s.key}?lacking=*` });
 		}
 		return out;

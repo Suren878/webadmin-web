@@ -785,7 +785,7 @@ pub async fn jobs(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
     match list {
         Ok(jobs) => {
             let count = |state: &str, verdict: &str| jobs.iter().filter(|j| j["state"] == state && (verdict.is_empty() || j["verdict"] == verdict)).count();
-            json_ok(&json!({ "jobs": jobs, "totals": { "better": count("kept", "better"), "same": count("kept", "same") + count("kept", "unclear"), "reverted": count("reverted", ""), "watched": count("applied", ""), "refused": count("rejected", "") },
+            json_ok(&json!({ "jobs": jobs, "totals": { "better": count("kept", "better"), "same": count("kept", "same"), "unclear": count("kept", "unclear"), "reverted": count("reverted", ""), "watched": count("applied", ""), "refused": count("rejected", "") },
                              "rules": { "minImpressions": report::AI_MIN_IMPRESSIONS, "minClicks": report::AI_MIN_CLICKS, "watchMax": WATCH_MAX, "coolDays": COOL_DAYS, "quietDays": QUIET_DAYS } }))
         }
         Err(e) => db_error(e),
