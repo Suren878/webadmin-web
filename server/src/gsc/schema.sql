@@ -1,0 +1,45 @@
+-- Search data from Google Search Console (search.sqlite, next to admin.sqlite). Applied at
+-- start; every statement is idempotent. Days are counted from 1970-01-01 (UTC).
+
+-- A site (`<server>/<site>`) and its Search Console property; what the site has (its languages,
+-- every page address, the titles of its pages, its articles) and how far its data is loaded.
+CREATE TABLE IF NOT EXISTS sites (
+    site TEXT PRIMARY KEY,
+    property TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    langs TEXT NOT NULL DEFAULT '[]',
+    default_lang TEXT NOT NULL DEFAULT '',
+    pages TEXT NOT NULL DEFAULT '[]',
+    titles TEXT NOT NULL DEFAULT '{}',
+    articles TEXT NOT NULL DEFAULT '{}',
+    sitemaps TEXT NOT NULL DEFAULT '[]',
+    first INTEGER,
+    last INTEGER,
+    synced INTEGER,
+    error TEXT
+);
+
+-- By page: every search, including the ones Google keeps the words of to itself.
+-- `pos` is the position times the impressions, so that sums average right.
+CREATE TABLE IF NOT EXISTS pages (
+    site TEXT NOT NULL, day INTEGER NOT NULL, page TEXT NOT NULL, country TEXT NOT NULL, device TEXT NOT NULL,
+    clicks INTEGER NOT NULL, impressions INTEGER NOT NULL, pos REAL NOT NULL,
+    PRIMARY KEY (site, day, page, country, device)
+) WITHOUT ROWID;
+
+-- By the words searched for, and the page shown.
+CREATE TABLE IF NOT EXISTS queries (
+    site TEXT NOT NULL, day INTEGER NOT NULL, query TEXT NOT NULL, page TEXT NOT NULL, country TEXT NOT NULL,
+    clicks INTEGER NOT NULL, impressions INTEGER NOT NULL, pos REAL NOT NULL,
+    PRIMARY KEY (site, day, query, page, country)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS queries_by_page ON queries (site, page, day);
+
+-- Google's own word on each page (URL Inspection), checked again after a week.
+CREATE TABLE IF NOT EXISTS inspected (
+    site TEXT NOT NULL, page TEXT NOT NULL, checked INTEGER NOT NULL,
+    verdict TEXT NOT NULL DEFAULT '', coverage TEXT NOT NULL DEFAULT '', crawled TEXT NOT NULL DEFAULT '',
+    google_canonical TEXT NOT NULL DEFAULT '', user_canonical TEXT NOT NULL DEFAULT '',
+    robots TEXT NOT NULL DEFAULT '', fetch TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (site, page)
+) WITHOUT ROWID;

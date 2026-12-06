@@ -1,0 +1,8 @@
+# What the image does not need: builds, installed packages, local data, git.
+.git
+server/target
+server/data
+web/node_modules
+web/dist
+**/.DS_Store
+.env

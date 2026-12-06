@@ -1,0 +1,160 @@
+// What the whole page shares: who is signed in, the servers with their sites, a message.
+import { api } from './api.js';
+import { softly } from './motion.js';
+
+export const app = $state({
+	/** null: not known yet */
+	signedIn: /** @type {boolean | null} */ (null),
+	auth: /** @type {any} */ (null),
+	servers: /** @type {any[] | null} */ (null),
+	/** the last SEO check of each site, in short */
+	seo: /** @type {any[]} */ ([]),
+	/** Google Search Console: the account, its properties, each connected site (null: not asked yet) */
+	gsc: /** @type {any} */ (null),
+	/** visitors on each site now, by site key */
+	live: /** @type {Record<string, number>} */ ({}),
+	sitesError: '',
+	toast: /** @type {{ text: string, kind: string } | null} */ (null),
+	/** requests in flight (the loading bar) */
+	busy: 0,
+	/** the settings dialog: null closed, else the part to show ('' — the top, 'google', 'keys') */
+	settings: /** @type {string | null} */ (null),
+	/** the open page's own name, for the breadcrumbs (an article's title) */
+	title: '',
+	/** the system's own choice, kept current */
+	systemDark: typeof matchMedia === 'function' ? !matchMedia('(prefers-color-scheme: light)').matches : true,
+	theme: (() => {
+		try {
+			return localStorage.getItem('theme') || '';
+		} catch {
+			return '';
+		}
+	})()
+});
+
+let toastTimer = 0;
+/** @param {string} text @param {'ok' | 'error' | ''} [kind] */
+export function toast(text, kind = 'ok') {
+	app.toast = { text, kind };
+	clearTimeout(toastTimer);
+	toastTimer = setTimeout(() => (app.toast = null), kind === 'error' ? 6000 : 2600);
+}
+
+export async function loadAuth() {
+	try {
+		app.auth = await api('/auth/state');
+		app.signedIn = !!app.auth.signedIn;
+	} catch {
+		app.signedIn = false;
+	}
+}
+
+export async function loadSites() {
+	try {
+		const v = await api('/sites');
+		app.servers = v.servers;
+		app.sitesError = '';
+	} catch (e) {
+		app.sitesError = e.message;
+		app.servers ??= [];
+	}
+}
+
+export async function loadSeo() {
+	try {
+		app.seo = (await api('/seo', { quiet: true })).reports ?? [];
+	} catch {
+		/* not signed in or no servers */
+	}
+}
+
+export async function loadGsc() {
+	try {
+		app.gsc = await api('/gsc', { quiet: true });
+	} catch {
+		/* not signed in */
+	}
+}
+
+/** Who is on each site now (a short report of the last 5 minutes per site). */
+export async function loadLive() {
+	const now = Math.floor(Date.now() / 1000);
+	await Promise.all(
+		allSites().map(async (s) => {
+			try {
+				const p = new URLSearchParams({ site: s.id, from: String(now - 300), to: String(now + 60), parts: 'live' });
+				const v = await api(`/s/${s.serverId}/stats?${p}`, { quiet: true });
+				app.live[s.key] = v.live?.visitors ?? 0;
+			} catch {
+				/* the server does not answer: no badge */
+			}
+		})
+	);
+}
+
+/**
+ * Every site of every server, flat: `key` is `<server>/<site>` as in the page's addresses.
+ * @returns {{ key: string, serverId: number, server: any, id: string, name: string, host: string, base: string, origin: string, manifest: any, raw: any }[]}
+ */
+export function allSites() {
+	const out = [];
+	for (const s of app.servers ?? []) {
+		for (const site of s.sites ?? []) {
+			const m = site.manifest;
+			const id = m?.id ?? site.host ?? 'site';
+			out.push({
+				key: `${s.id}/${id}`,
+				serverId: s.id,
+				server: s,
+				id,
+				name: m?.name || site.host || id,
+				host: site.host || (m?.origin ? new URL(m.origin).host : ''),
+				base: site.base,
+				origin: m?.origin ?? site.base,
+				manifest: m,
+				raw: site
+			});
+		}
+	}
+	return out;
+}
+
+export function findSite(serverId, id) {
+	return allSites().find((s) => String(s.serverId) === String(serverId) && s.id === id) ?? null;
+}
+
+/** The site last looked at (kept in this browser), else the first. */
+export function currentSiteKey() {
+	try {
+		const k = localStorage.getItem('site');
+		if (k && allSites().some((s) => s.key === k)) return k;
+	} catch {
+		/* private mode */
+	}
+	return allSites()[0]?.key ?? '';
+}
+
+export function rememberSite(key) {
+	try {
+		localStorage.setItem('site', key);
+	} catch {
+		/* private mode */
+	}
+}
+
+export function setTheme(t) {
+	app.theme = t;
+	try {
+		if (t) localStorage.setItem('theme', t);
+		else localStorage.removeItem('theme');
+	} catch {
+		/* private mode */
+	}
+	softly(applyTheme);
+}
+
+export function applyTheme() {
+	app.systemDark = !matchMedia('(prefers-color-scheme: light)').matches;
+	const t = app.theme || (app.systemDark ? 'dark' : 'light');
+	document.documentElement.dataset.theme = t;
+}

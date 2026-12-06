@@ -1,0 +1,14 @@
+# HTTPS for WebAdmin. The domain must match ADMIN_HOST: passkeys are bound to it.
+admin.pdfmx.com {
+	encode zstd gzip
+	reverse_proxy webadmin:8090
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	log {
+		output discard
+	}
+}

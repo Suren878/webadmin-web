@@ -1,0 +1,35 @@
+# WebAdmin and its HTTPS. Set the domain in deploy/Caddyfile and here (ADMIN_HOST).
+#   docker compose up -d --build
+#   docker compose logs webadmin  # the link that makes the first passkey
+# Caddy already running for the sites on this host? Start only `webadmin` and add the block from
+# deploy/Caddyfile to that Caddy (reverse_proxy 127.0.0.1:8090, and publish the port below).
+services:
+  webadmin:
+    build: .
+    environment:
+      ADMIN_HOST: admin.pdfmx.com
+    volumes:
+      - webadmin_data:/data
+    restart: unless-stopped
+    expose:
+      - "8090"
+    # ports: ["127.0.0.1:8090:8090"]
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      - webadmin
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  webadmin_data:
+  caddy_data:
+  caddy_config:

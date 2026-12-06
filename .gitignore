@@ -1,0 +1,6 @@
+/server/target/
+/server/data/
+/web/node_modules/
+/web/dist/
+.DS_Store
+.env

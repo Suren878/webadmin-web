@@ -1,0 +1,679 @@
+<script>
+	// One article: its text in every language of the site (the source first), its address and
+	// tool, publishing, a preview on the site itself, deleting. ⌘S saves the open language.
+	import { onMount } from 'svelte';
+	import { fade, scale } from 'svelte/transition';
+	import { cubicOut } from 'svelte/easing';
+	import { marked } from 'marked';
+	import { serverApi } from '../lib/api.js';
+	import { go, beforeLeave } from '../lib/router.svelte.js';
+	import { trap } from '../lib/a11y.js';
+	import { app, toast } from '../lib/state.svelte.js';
+	import { ago, dateTime, langName, plural } from '../lib/format.js';
+	import Icon, { I } from '../components/Icon.svelte';
+
+	/** @type {{ site: any, id: string }} */
+	let { site, id } = $props();
+
+	const isNew = $derived(id === 'new');
+	const m = $derived(site.manifest);
+	const source = $derived(m?.defaultLang ?? 'en');
+	const languages = $derived([...(m?.languages ?? [])].sort((a, b) => (a.code === source ? -1 : b.code === source ? 1 : 0)));
+	const types = $derived(Object.keys(m?.articles ?? {}));
+	const tools = $derived(Object.keys(m?.tools ?? {}));
+
+	let data = $state(/** @type {any} */ (null));
+	let error = $state('');
+	let lang = $state('');
+	let busy = $state('');
+	/** the form of each language */
+	let forms = $state(/** @type {Record<string, any>} */ ({}));
+	let saved = $state(/** @type {Record<string, string>} */ ({}));
+	let current = $state(true);
+	let preview = $state(false);
+	let meta = $state({ type: '', slug: '', tool: '' });
+	let showDelete = $state(false);
+	let del = $state({ mode: 'default', path: '' });
+
+	const empty = () => ({ title: '', description: '', h1: '', lead: '', body: '', faq: [] });
+	const snapshot = (f) => JSON.stringify(f);
+
+	function fill(v) {
+		data = v;
+		for (const l of languages) {
+			const t = v.texts[l.code];
+			forms[l.code] = t ? { title: t.title, description: t.description, h1: t.h1, lead: t.lead, body: t.body, faq: t.faq_items.map((x) => ({ ...x })) } : empty();
+			saved[l.code] = snapshot(forms[l.code]);
+		}
+		meta = { type: v.article.type, slug: v.article.slug, tool: v.article.tool ?? '' };
+	}
+
+	async function load() {
+		try {
+			fill(await serverApi(site.serverId, `articles/${id}`));
+			error = '';
+		} catch (e) {
+			error = e.message;
+		}
+	}
+
+	onMount(() => {
+		if (isNew) {
+			lang = source;
+			forms[source] = empty();
+			saved[source] = snapshot(forms[source]);
+			meta = { type: types[0] ?? 'guides', slug: '', tool: '' };
+		} else {
+			lang = source;
+			load();
+		}
+		const key = (e) => {
+			if (e.key === 'Escape' && showDelete) {
+				showDelete = false;
+				return;
+			}
+			if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+				e.preventDefault();
+				save();
+			}
+		};
+		const leave = (e) => {
+			if (dirtyAny()) e.preventDefault();
+		};
+		addEventListener('keydown', key);
+		addEventListener('beforeunload', leave);
+		const unguard = beforeLeave(() => !leaving && dirtyAny());
+		return () => {
+			unguard();
+			removeEventListener('keydown', key);
+			removeEventListener('beforeunload', leave);
+		};
+	});
+
+	const form = $derived(forms[lang]);
+	$effect(() => {
+		app.title = forms[source]?.title || data?.article?.slug || '';
+		return () => (app.title = '');
+	});
+	const dirty = (l) => forms[l] && snapshot(forms[l]) !== saved[l];
+	/** a stale translation can be marked current without changing it */
+	const canSave = (l) => dirty(l) || (l !== source && langState(l) === 'stale' && current && !!forms[l]);
+	/** set when the page is left on purpose (deleted): no question about unsaved edits */
+	let leaving = false;
+	const dirtyAny = () => Object.keys(forms).some(dirty);
+	const langState = (l) => data?.langs?.[l]?.state ?? 'missing';
+	const isSource = $derived(lang === source);
+	const words = $derived((form?.body ?? '').trim().split(/\s+/).filter(Boolean).length);
+
+	// raw HTML in the text is shown as text here, never run
+	marked.use({
+		renderer: {
+			html: ({ text }) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;'),
+			// only web, mail and the site's own addresses; a `javascript:` link stays plain text
+			link(token) {
+				const href = String(token.href ?? '').trim();
+				const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(href)?.[1]?.toLowerCase();
+				if (scheme && !['http', 'https', 'mailto'].includes(scheme)) return this.parser.parseInline(token.tokens);
+				return false;
+			}
+		}
+	});
+	const html = $derived(
+		preview && form
+			? marked
+					.parse(form.body.replace(/\]\((article|tool):/g, '](#$1:'), { async: false })
+					// where the article's tool will stand on the site
+					.replace(/<p>\{\{tool\}\}<\/p>/g, `<div class="tool-slot">${meta.tool ? `Здесь будет инструмент «${meta.tool.replace(/[<&"]/g, '')}»` : 'Здесь будет инструмент статьи (не выбран)'}</div>`)
+			: ''
+	);
+
+	function slugify(s) {
+		const map = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'c', ч: 'ch', ш: 'sh', щ: 'sch', ы: 'y', э: 'e', ю: 'yu', я: 'ya' };
+		return s
+			.toLowerCase()
+			.split('')
+			.map((c) => map[c] ?? c)
+			.join('')
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+|-+$/g, '')
+			.slice(0, 80);
+	}
+
+	async function save() {
+		if (busy || !form) return;
+		if (isNew) return create();
+		if (!canSave(lang)) return;
+		busy = 'save';
+		try {
+			const v = await serverApi(site.serverId, `articles/${id}/texts/${lang}`, { method: 'POST', body: { text: form, current: isSource ? false : current } });
+			const keep = { ...forms };
+			fill(v);
+			// other languages keep what is being typed there
+			for (const l of Object.keys(keep)) if (l !== lang) forms[l] = keep[l];
+			toast(isSource ? 'Сохранено' : `Перевод (${lang}) сохранён`);
+		} catch (e) {
+			toast(e.message, 'error');
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function create() {
+		busy = 'save';
+		try {
+			const slug = meta.slug.trim() || slugify(form.title);
+			const v = await serverApi(site.serverId, 'articles', { method: 'POST', body: { site: site.id, type: meta.type, slug, tool: meta.tool || null, text: form } });
+			saved[source] = snapshot(form);
+			toast('Черновик создан');
+			go(`/articles/${site.key}/${v.id}`, { replace: true });
+		} catch (e) {
+			toast(e.message, 'error');
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function saveMeta() {
+		busy = 'meta';
+		try {
+			const v = await serverApi(site.serverId, `articles/${id}`, { method: 'POST', body: { slug: meta.slug.trim(), tool: meta.tool || null } });
+			const keep = { ...forms };
+			fill(v.article);
+			for (const l of Object.keys(keep)) forms[l] = keep[l];
+			toast(v.moved ? `Адрес изменён, старые адреса перенаправляют на новый (${v.moved})` : 'Сохранено');
+		} catch (e) {
+			toast(e.message, 'error');
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function setStatus(status) {
+		if (dirty(source)) {
+			toast('Сначала сохраните текст', 'error');
+			return;
+		}
+		busy = 'status';
+		try {
+			const keep = { ...forms };
+			fill(await serverApi(site.serverId, `articles/${id}/status`, { method: 'POST', body: { status } }));
+			for (const l of Object.keys(keep)) forms[l] = keep[l];
+			toast(status === 'published' ? 'Опубликовано' : 'Снято с публикации');
+		} catch (e) {
+			toast(e.message, 'error');
+		} finally {
+			busy = '';
+		}
+	}
+
+	async function remove() {
+		busy = 'delete';
+		try {
+			const body = del.mode === 'gone' ? { gone: true } : del.mode === 'path' ? { redirect: del.path.trim() } : {};
+			const v = await serverApi(site.serverId, `articles/${id}`, { method: 'DELETE', body });
+			for (const l of Object.keys(forms)) saved[l] = snapshot(forms[l]);
+			leaving = true;
+			toast(v.gone ? `Удалено. Старые адреса (${v.gone}) ${del.mode === 'gone' ? 'отвечают «удалено»' : 'перенаправляют'}` : 'Удалено');
+			go(`/articles/${site.key}`, { replace: true });
+		} catch (e) {
+			toast(e.message, 'error');
+			busy = '';
+		}
+	}
+
+	function openPreview() {
+		const p = data?.previews?.[lang];
+		if (!p) {
+			toast('Сначала сохраните текст на этом языке', 'error');
+			return;
+		}
+		window.open(site.base + p, '_blank', 'noopener');
+	}
+
+	function copyFromSource() {
+		const s = forms[source];
+		forms[lang] = { ...s, faq: s.faq.map((x) => ({ ...x })) };
+	}
+
+	const counter = (s, max) => ({ n: [...(s ?? '')].length, over: [...(s ?? '')].length > max });
+	const STATE = { published: ['ok', 'актуален'], stale: ['warn', 'устарел'], missing: ['', 'нет перевода'] };
+</script>
+
+<div class="page">
+	<header class="page-head">
+		<div class="crumbs">
+			<h1 class="ellipsis">{isNew ? 'Новая статья' : forms[source]?.title || data?.article?.slug || '…'}</h1>
+			{#if data}
+				{#if data.article.status === 'published'}<span class="pill ok">Опубликована</span>{:else}<span class="pill">Черновик</span>{/if}
+			{/if}
+		</div>
+		<div class="actions">
+			{#if !isNew && data}
+				<button class="btn" onclick={openPreview} title="Открыть на сайте, как будет выглядеть"><Icon d={I.eye} size={16} />Предпросмотр</button>
+				{#if data.article.status === 'published'}
+					<button class="btn" disabled={!!busy} onclick={() => setStatus('draft')}>Снять с публикации</button>
+				{:else}
+					<button class="btn" disabled={!!busy} onclick={() => setStatus('published')}><Icon d={I.upload} size={16} />Опубликовать</button>
+				{/if}
+			{/if}
+			<button class="btn primary" disabled={!!busy || (!isNew && !canSave(lang))} onclick={save}>
+				{#if busy === 'save'}<span class="spinner"></span>{/if}
+				{isNew ? 'Создать черновик' : 'Сохранить'}
+				<kbd>⌘S</kbd>
+			</button>
+		</div>
+	</header>
+
+	{#if error}
+		<div class="error-box">{error}</div>
+	{:else if !isNew && !data}
+		<div class="panel skeleton" style="height: 480px"></div>
+	{:else if form}
+		{#if !isNew && languages.length > 1}
+			<div class="langs" role="tablist">
+				{#each languages as l (l.code)}
+					{@const [cls] = STATE[langState(l.code)]}
+					<button class="lang" class:on={lang === l.code} onclick={() => (lang = l.code)} title="{l.name || langName(l.code)}: {STATE[langState(l.code)][1]}">
+						<span class="dot {cls}"></span>
+						<span>{l.code}</span>
+						{#if dirty(l.code)}<span class="unsaved" title="Не сохранено">•</span>{/if}
+					</button>
+				{/each}
+			</div>
+		{/if}
+
+		<div class="layout">
+			<section class="panel editor">
+				{#if !isSource}
+					<div class="note row">
+						<span>
+							<b>{languages.find((l) => l.code === lang)?.name || langName(lang)}</b> —
+							{langState(lang) === 'missing' ? 'перевода ещё нет' : langState(lang) === 'stale' ? 'оригинал менялся после перевода' : 'перевод актуален'}.
+						</span>
+						{#if langState(lang) === 'missing' && !dirty(lang)}
+							<button class="btn small" onclick={copyFromSource}><Icon d={I.copy} size={14} />Взять текст оригинала</button>
+						{/if}
+					</div>
+				{/if}
+				<label class="field">
+					<span class="label"><span>Заголовок для поиска (title)</span><span class="counter" class:over={counter(form.title, 60).over}>{counter(form.title, 60).n}/60</span></span>
+					<input class="input" bind:value={form.title} oninput={() => isNew && !meta.slugTouched && (meta.slug = slugify(form.title))} />
+				</label>
+				<label class="field">
+					<span class="label"><span>Описание для поиска (description)</span><span class="counter" class:over={counter(form.description, 160).over}>{counter(form.description, 160).n}/160</span></span>
+					<textarea class="textarea" rows="2" bind:value={form.description}></textarea>
+				</label>
+				<label class="field">
+					<span class="label"><span>Заголовок на странице (H1)</span></span>
+					<input class="input" bind:value={form.h1} />
+				</label>
+				<label class="field">
+					<span class="label"><span>Вступление</span></span>
+					<textarea class="textarea" rows="2" bind:value={form.lead}></textarea>
+				</label>
+				<div class="field">
+					<span class="label">
+						<span>Текст (Markdown)</span>
+						<span class="body-tools">
+							{#if words}<span class="faint">{words} {plural(words, 'слово', 'слова', 'слов')} · ~{Math.max(1, Math.round(words / 200))} мин</span>{/if}
+							<span class="seg">
+								<button class:on={!preview} onclick={() => (preview = false)}>Текст</button>
+								<button class:on={preview} onclick={() => (preview = true)}>Как будет</button>
+							</span>
+						</span>
+					</span>
+					{#if preview}
+						<div class="prose">{@html html}</div>
+					{:else}
+						<textarea class="textarea body" rows="22" bind:value={form.body} spellcheck="true"></textarea>
+						<span class="faint hint">## Заголовок раздела, **жирный**, [ссылка](https://…), ссылка на статью — [текст](article:адрес), на инструмент — [текст](tool:id)</span>
+					{/if}
+				</div>
+				<div class="field">
+					<span class="label"><span>Вопросы и ответы (FAQ)</span></span>
+					{#each form.faq as f, i (i)}
+						<div class="faq">
+							<input class="input" placeholder="Вопрос" bind:value={f.q} />
+							<textarea class="textarea" rows="2" placeholder="Ответ" bind:value={f.a}></textarea>
+							<button class="btn ghost icon" title="Убрать" onclick={() => form.faq.splice(i, 1)}><Icon d={I.trash} size={15} /></button>
+						</div>
+					{/each}
+					<button class="btn small add" onclick={() => form.faq.push({ q: '', a: '' })}><Icon d={I.plus} size={14} />Добавить вопрос</button>
+				</div>
+				{#if !isSource && !isNew}
+					<label class="check"><input type="checkbox" bind:checked={current} /> Перевод соответствует текущему оригиналу</label>
+				{/if}
+			</section>
+
+			<aside class="side">
+				<section class="panel box">
+					<h2>Адрес и инструмент</h2>
+					{#if isNew && types.length > 1}
+						<label class="field"><span class="label">Тип</span>
+							<select class="select" bind:value={meta.type}>{#each types as t (t)}<option value={t}>{m.articles[t].title?.ru || m.articles[t].title?.[source] || t}</option>{/each}</select>
+						</label>
+					{/if}
+					<label class="field">
+						<span class="label">Адрес (slug)</span>
+						<input class="input mono" bind:value={meta.slug} oninput={() => (meta.slugTouched = true)} placeholder="kak-szhat-pdf" />
+					</label>
+					{#if tools.length}
+						<label class="field">
+							<span class="label">Инструмент статьи</span>
+							<select class="select" bind:value={meta.tool}>
+								<option value="">Без инструмента</option>
+								{#each tools as t (t)}<option value={t}>{t}</option>{/each}
+							</select>
+						</label>
+					{/if}
+					{#if !isNew && data && (meta.slug !== data.article.slug || (meta.tool || null) !== (data.article.tool || null))}
+						<button class="btn small" disabled={!!busy} onclick={saveMeta}>Сохранить адрес и инструмент</button>
+						{#if meta.slug !== data.article.slug && data.article.published}
+							<p class="faint small">Старый адрес будет перенаправлять на новый.</p>
+						{/if}
+					{/if}
+					{#if !isNew && data?.langs?.[lang]?.url}
+						<a class="link small ext" href={data.langs[lang].url} target="_blank" rel="noopener"><Icon d={I.external} size={13} />{data.langs[lang].url.replace(/^https?:\/\//, '')}</a>
+					{/if}
+				</section>
+
+				{#if !isNew && data}
+					<section class="panel box">
+						<h2>Языки</h2>
+						<div class="small muted">Актуальны {data.fresh} из {data.of}</div>
+						<div class="lang-list">
+							{#each languages as l (l.code)}
+								{@const [cls, word] = STATE[langState(l.code)]}
+								<button class="lang-line" class:on={lang === l.code} onclick={() => (lang = l.code)}>
+									<span class="dot {cls}"></span><span class="ellipsis">{l.name || langName(l.code)}</span><span class="faint">{word}</span>
+								</button>
+							{/each}
+						</div>
+					</section>
+					<section class="panel box small muted">
+						<div>Создана {dateTime(data.article.created)}</div>
+						{#if data.article.published}<div>Опубликована {dateTime(data.article.published)}</div>{/if}
+						{#if data.texts[lang]}<div>Текст ({lang}) изменён {ago(data.texts[lang].updated)}</div>{/if}
+						<div>Сохранений: {data.revisions}</div>
+						<button class="btn small danger del" onclick={() => (showDelete = true)}><Icon d={I.trash} size={14} />Удалить статью</button>
+					</section>
+				{/if}
+			</aside>
+		</div>
+	{/if}
+</div>
+
+{#if showDelete}
+	<div class="modal-bg" role="presentation" transition:fade={{ duration: 140 }} onclick={(e) => e.target === e.currentTarget && (showDelete = false)}>
+		<div class="modal panel" role="dialog" aria-modal="true" aria-labelledby="del-title" use:trap transition:scale={{ start: 0.96, duration: 160, easing: cubicOut }}>
+			<h2 id="del-title">Удалить статью?</h2>
+			<p class="muted">Статья удалится со всеми переводами и историей. {data?.article?.published ? 'Что делать с её адресами:' : ''}</p>
+			{#if data?.article?.published}
+				<label class="check"><input type="radio" bind:group={del.mode} value="default" /> Перенаправить на страницу инструмента (или список статей)</label>
+				<label class="check"><input type="radio" bind:group={del.mode} value="path" /> Перенаправить на адрес на сайте</label>
+				{#if del.mode === 'path'}<input class="input mono" placeholder="/compress-pdf/" bind:value={del.path} />{/if}
+				<label class="check"><input type="radio" bind:group={del.mode} value="gone" /> Ответить «страница удалена» (410)</label>
+			{/if}
+			<div class="modal-actions">
+				<!-- svelte-ignore a11y_autofocus -->
+				<button class="btn" autofocus onclick={() => (showDelete = false)}>Отмена</button>
+				<button class="btn primary danger-bg" disabled={busy === 'delete'} onclick={remove}>Удалить</button>
+			</div>
+		</div>
+	</div>
+{/if}
+
+<style>
+	.crumbs {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-width: 0;
+		flex: 1 1 320px;
+	}
+	.crumbs h1 {
+		font-size: 19px;
+	}
+	.actions {
+		display: flex;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	kbd {
+		font: inherit;
+		font-size: 11px;
+		opacity: 0.7;
+	}
+	.langs {
+		display: flex;
+		gap: 4px;
+		overflow-x: auto;
+		padding-bottom: 10px;
+		margin-bottom: 4px;
+		scrollbar-width: thin;
+	}
+	.lang {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 28px;
+		padding: 0 10px;
+		border: 1px solid var(--hairline);
+		border-radius: 8px;
+		background: var(--card);
+		font-size: 12.5px;
+		font-weight: 600;
+		text-transform: uppercase;
+		cursor: pointer;
+		flex: none;
+	}
+	.lang.on {
+		border-color: var(--accent);
+		background: var(--accent-soft);
+	}
+	.unsaved {
+		color: var(--accent-text);
+	}
+	.layout {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) 300px;
+		gap: 14px;
+		align-items: start;
+	}
+	.editor {
+		display: grid;
+		gap: 16px;
+		padding: 18px;
+	}
+	.note.row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+	}
+	.body {
+		font-family: var(--mono);
+		font-size: 13px;
+		min-height: 360px;
+	}
+	.body-tools {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		font-weight: 400;
+	}
+	.label:has(.body-tools) {
+		flex-wrap: wrap;
+		align-items: center;
+		row-gap: 6px;
+	}
+	.hint {
+		font-size: 12px;
+	}
+	.prose {
+		min-height: 360px;
+		padding: 4px 2px;
+		line-height: 1.65;
+		font-size: 15px;
+	}
+	.prose :global(.tool-slot) {
+		display: grid;
+		place-items: center;
+		min-height: 64px;
+		margin: 12px 0;
+		padding: 12px;
+		border: 1px dashed var(--line);
+		border-radius: 12px;
+		background: var(--fill);
+		color: var(--faint);
+		font-size: 13px;
+	}
+	.prose :global(h2) {
+		font-size: 19px;
+		margin: 22px 0 8px;
+	}
+	.prose :global(h3) {
+		font-size: 16px;
+		margin: 18px 0 6px;
+	}
+	.prose :global(a) {
+		color: var(--accent-text);
+	}
+	.prose :global(table) {
+		border-collapse: collapse;
+	}
+	.prose :global(td),
+	.prose :global(th) {
+		border: 1px solid var(--line);
+		padding: 4px 8px;
+	}
+	.prose :global(blockquote) {
+		margin: 0;
+		padding: 4px 14px;
+		border-left: 3px solid var(--accent);
+		color: var(--muted);
+	}
+	.prose :global(code) {
+		font-family: var(--mono);
+		font-size: 13px;
+		background: var(--fill);
+		padding: 1px 4px;
+		border-radius: 4px;
+	}
+	.faq {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		gap: 6px 8px;
+		padding: 10px;
+		border: 1px solid var(--hairline);
+		border-radius: 10px;
+	}
+	.faq .input {
+		grid-column: 1;
+	}
+	.faq .textarea {
+		grid-column: 1;
+	}
+	.faq .btn {
+		grid-column: 2;
+		grid-row: 1 / 3;
+		align-self: start;
+	}
+	.add {
+		justify-self: start;
+	}
+	.check {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 13.5px;
+	}
+	.side {
+		display: grid;
+		gap: 14px;
+		position: sticky;
+		top: 16px;
+	}
+	.box {
+		display: grid;
+		gap: 10px;
+		padding: 14px;
+	}
+	.small {
+		font-size: 12.5px;
+	}
+	.ext {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		word-break: break-all;
+	}
+	.lang-list {
+		display: grid;
+		gap: 1px;
+		max-height: 300px;
+		overflow-y: auto;
+		margin: 0 -6px;
+	}
+	.lang-line {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 5px 6px;
+		border: 0;
+		border-radius: 7px;
+		background: none;
+		text-align: left;
+		cursor: pointer;
+		font-size: 13px;
+	}
+	.lang-line .ellipsis {
+		flex: 1;
+	}
+	.lang-line:hover,
+	.lang-line.on {
+		background: var(--hover);
+	}
+	.del {
+		justify-self: start;
+		margin-top: 4px;
+	}
+	.modal-bg {
+		position: fixed;
+		inset: 0;
+		z-index: 50;
+		display: grid;
+		place-items: center;
+		padding: 16px;
+		background: rgba(8, 6, 16, 0.62);
+		backdrop-filter: blur(3px);
+	}
+	.modal {
+		width: min(460px, 100%);
+		padding: 20px;
+		display: grid;
+		gap: 12px;
+		box-shadow: var(--shadow);
+	}
+	.modal p {
+		margin: 0;
+	}
+	.modal-actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 8px;
+		margin-top: 6px;
+	}
+	.danger-bg {
+		background: var(--danger);
+	}
+	@media (max-width: 1000px) {
+		.layout {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.side {
+			position: static;
+		}
+	}
+</style>
