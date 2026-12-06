@@ -1,9 +1,10 @@
 //! The AI helper: it edits the sites' articles by itself, and every edit is an experiment that
 //! has to prove itself or is taken back. The mechanism, in the order it works:
 //!
-//! 1. **What may be touched.** Only published articles that search shows enough to measure a
-//!    change (`AI_MIN_IMPRESSIONS` in four weeks) and that do worse than their place in the
-//!    results should (see `gsc::report::ai_candidates`). A page that does well is never touched.
+//! 1. **What may be touched.** Only articles published for four weeks or more that search shows
+//!    enough to measure a change (`AI_MIN_IMPRESSIONS` in four weeks, and `AI_MIN_CLICKS` clicks
+//!    expected at their place) and that are clicked less than that place should bring (see
+//!    `gsc::report::ai_candidates`). A page clicked as its place gives is never touched.
 //!    Not a page changed in the last four weeks (by anyone: its numbers are still settling), not
 //!    one the helper tried in the last three months.
 //! 2. **A little at a time.** One task per site at a time and at most `WATCH_MAX` edits of a
@@ -15,7 +16,8 @@
 //!    another model (a different engine where the runner has one) checks it against the
 //!    original for invented facts and broken promises. Only then does it go to the site.
 //! 4. **Measured against the site.** Four weeks before against the days after, next to how the
-//!    rest of the site moved (`ai_effect`).
+//!    rest of the site moved, the other pages being tried left out (`ai_effect`). Where the
+//!    clicks are too few to tell, the verdict is `unclear`: it teaches the helper nothing.
 //! 5. **Taken back by itself.** An edit that did worse is replaced by the text before it (after
 //!    a week when the page lost half of its clicks, after two weeks otherwise). After four weeks
 //!    an edit that did not do worse stays.
@@ -359,11 +361,18 @@ async fn site_call(st: &Shared, server: i64, method: Method, path: &str, body: O
     Ok(v)
 }
 
-/// The article's text on the site right now, and whether it is published.
-async fn text_now(st: &Shared, j: &Job) -> Result<(Text, bool), String> {
+/// The article's text on the site right now, and since when it is published (`None`: it is not).
+async fn text_and_date(st: &Shared, j: &Job) -> Result<(Text, Option<String>), String> {
     let v = site_call(st, j.server, Method::GET, &format!("articles/{}", j.article), None).await?;
     let text = Text::of(&v["texts"][&j.lang]).ok_or("у статьи нет текста на основном языке")?;
-    Ok((text, v["article"]["status"] == "published"))
+    let a = &v["article"];
+    let since = (a["status"] == "published").then(|| a["published"].as_str().or(a["created"].as_str()).unwrap_or("").to_owned());
+    Ok((text, since))
+}
+
+/// The article's text on the site right now, and whether it is published.
+async fn text_now(st: &Shared, j: &Job) -> Result<(Text, bool), String> {
+    text_and_date(st, j).await.map(|(t, since)| (t, since.is_some()))
 }
 
 async fn save_text(st: &Shared, j: &Job, text: &Text) -> Result<(), String> {
@@ -406,10 +415,15 @@ pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, St
             continue;
         }
         let mut j = Job { id: 0, server, site: site.to_owned(), article: cand.article, lang: lang.clone(), path: cand.path.clone(), input: Value::Null, before: Text::default(), after: None, state: String::new(), note: String::new(), engine: String::new(), applied: None };
-        let Ok((before, true)) = text_now(st, &j).await else { continue };
+        // published for the whole four weeks the numbers are of (a date not known: not taken)
+        let Ok((before, Some(since))) = text_and_date(st, &j).await else { continue };
+        if since.is_empty() || since > crate::util::rfc3339(now - QUIET_DAYS * 86_400) {
+            continue;
+        }
         let site2 = site.to_owned();
         let lessons: Vec<Value> = db(st, move |c| {
-            let mut q = c.prepare("SELECT hypothesis, verdict FROM ai_jobs WHERE server = ?1 AND site = ?2 AND state IN ('kept', 'reverted') AND verdict != '' ORDER BY id DESC LIMIT 8")?;
+            // only what the numbers could tell: an edit kept without a verdict teaches nothing
+            let mut q = c.prepare("SELECT hypothesis, verdict FROM ai_jobs WHERE server = ?1 AND site = ?2 AND state IN ('kept', 'reverted') AND verdict IN ('better', 'same', 'worse') ORDER BY id DESC LIMIT 8")?;
             q.query_map(params![server, site2], |r| Ok(json!({ "what": r.get::<_, String>(0)?, "verdict": r.get::<_, String>(1)? })))?.collect()
         })
         .await?;
@@ -425,7 +439,7 @@ pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, St
         .await?;
         return Ok(Ok(id));
     }
-    Ok(Err(if total == 0 { "нет статей, которые поиск показывает достаточно часто и которые отстают от своего места в выдаче".into() } else { format!("все {total} подходящих статей сейчас отдыхают после правок") }))
+    Ok(Err(if total == 0 { "нет статей, которые поиск показывает достаточно часто и которые открывают реже, чем положено на их месте".into() } else { format!("все подходящие статьи ({total}) сейчас отдыхают после правок, недавно менялись или опубликованы меньше четырёх недель назад") }))
 }
 
 // ---------------------------------------------------------------- applying and judging
@@ -461,10 +475,12 @@ async fn take_back(st: &Shared, id: i64, why: &str) -> Result<(), String> {
 /// stood four weeks.
 pub async fn judge(st: &Shared) {
     let Ok(list) = db(st, |c| c.prepare(&format!("SELECT {JOB_COLS} FROM ai_jobs WHERE state = 'applied'"))?.query_map([], job_of)?.collect::<rusqlite::Result<Vec<_>>>()).await else { return };
-    for j in list {
+    for j in &list {
         let Some(applied) = j.applied else { continue };
         let (path, day) = (j.path.clone(), applied / 86_400);
-        let Some(effect) = gsc::for_ai(st, j.server, &j.site, move |c, row| report::ai_effect(c, row, &path, day)).await else { continue };
+        // the other pages of the site being tried are not what "the rest of the site" is
+        let others: Vec<String> = list.iter().filter(|o| o.id != j.id && o.server == j.server && o.site == j.site).map(|o| o.path.clone()).collect();
+        let Some(effect) = gsc::for_ai(st, j.server, &j.site, move |c, row| report::ai_effect(c, row, &path, day, &others)).await else { continue };
         let verdict = effect["verdict"].as_str().unwrap_or("early").to_owned();
         let (id, e2, v2) = (j.id, effect.to_string(), verdict.clone());
         let _ = db(st, move |c| c.execute("UPDATE ai_jobs SET effect = ?2, verdict = ?3 WHERE id = ?1", params![id, e2, v2]).map(|_| ())).await;
@@ -473,7 +489,11 @@ pub async fn judge(st: &Shared) {
                 eprintln!("ai: could not take back the edit {}: {e}", j.id);
             }
         } else if effect["final"] == true {
-            let note = if verdict == "better" { "за четыре недели страница прибавила: правка остаётся" } else { "за четыре недели заметной разницы нет: правка остаётся" };
+            let note = match verdict.as_str() {
+                "better" => "за четыре недели страница прибавила: правка остаётся",
+                "unclear" => "переходов слишком мало, чтобы судить: правка остаётся, но в опыт помощника не идёт",
+                _ => "за четыре недели заметной разницы нет: правка остаётся",
+            };
             let _ = set(st, j.id, "kept", note.into()).await;
         }
     }
@@ -481,13 +501,16 @@ pub async fn judge(st: &Shared) {
 
 static TICKED: AtomicI64 = AtomicI64::new(0);
 
-/// The helper's round: judges what is watched and plans a task for every site that can take
-/// one. At most once in ten minutes.
+/// The round, at most once in ten minutes.
 pub async fn tick(st: &Shared) {
     let now = now_secs();
-    if now - TICKED.swap(now, Ordering::Relaxed) < 600 {
-        return;
+    if now - TICKED.swap(now, Ordering::Relaxed) >= 600 {
+        round(st).await;
     }
+}
+
+/// The helper's round: judges what is watched and plans a task for every site that can take one.
+pub async fn round(st: &Shared) {
     if !db(st, |c| settings(c).map(|s| s.enabled)).await.unwrap_or(false) {
         return;
     }
@@ -496,7 +519,7 @@ pub async fn tick(st: &Shared) {
     let list = blocking(move || st2.db.with(|c| servers::all(c)).unwrap_or_default()).await.unwrap_or_default();
     for s in list {
         let Ok(sites) = servers::sites_of(st, &s).await else { continue };
-        for site in sites["sites"].as_array().into_iter().flatten() {
+        for site in sites.as_array().into_iter().flatten() {
             if let Some(id) = site["manifest"]["id"].as_str() {
                 let _ = plan(st, s.id, id).await;
             }
@@ -762,8 +785,8 @@ pub async fn jobs(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
     match list {
         Ok(jobs) => {
             let count = |state: &str, verdict: &str| jobs.iter().filter(|j| j["state"] == state && (verdict.is_empty() || j["verdict"] == verdict)).count();
-            json_ok(&json!({ "jobs": jobs, "totals": { "better": count("kept", "better"), "same": count("kept", "same"), "reverted": count("reverted", ""), "watched": count("applied", ""), "refused": count("rejected", "") },
-                             "rules": { "minImpressions": report::AI_MIN_IMPRESSIONS, "watchMax": WATCH_MAX, "coolDays": COOL_DAYS, "quietDays": QUIET_DAYS } }))
+            json_ok(&json!({ "jobs": jobs, "totals": { "better": count("kept", "better"), "same": count("kept", "same") + count("kept", "unclear"), "reverted": count("reverted", ""), "watched": count("applied", ""), "refused": count("rejected", "") },
+                             "rules": { "minImpressions": report::AI_MIN_IMPRESSIONS, "minClicks": report::AI_MIN_CLICKS, "watchMax": WATCH_MAX, "coolDays": COOL_DAYS, "quietDays": QUIET_DAYS } }))
         }
         Err(e) => db_error(e),
     }

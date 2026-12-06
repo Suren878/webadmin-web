@@ -1042,13 +1042,15 @@ pub fn changes(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite::R
 // ---------------------------------------------------------------- for the AI helper
 
 /// An article the AI helper may try to improve: search shows it enough to measure a change, and
-/// it does worse than its place in the results should. Pages that already do well are never here.
+/// it is clicked less than its place in the results should bring. A page whose share of clicks is
+/// what its place gives is never here, wherever it stands: what could lift it is an idea for a
+/// person (the «Что улучшить» list has them), not for an edit made unattended.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Candidate {
     pub path: String,
     pub route: String,
     pub article: i64,
-    /// `snippet`: shown but not clicked; `near`: close to the first results.
+    /// `snippet`: shown but not clicked.
     pub why: &'static str,
     pub clicks: i64,
     pub impressions: i64,
@@ -1063,6 +1065,8 @@ pub struct Candidate {
 
 /// The least a page must be shown in 28 days for a change to it to be measurable.
 pub const AI_MIN_IMPRESSIONS: i64 = 200;
+/// The fewest clicks a period must be expected to hold for clicks to say anything about it.
+pub const AI_MIN_CLICKS: f64 = 10.0;
 
 /// The articles worth a try, the most to gain first (the main language's pages only: the text
 /// the helper edits).
@@ -1080,15 +1084,13 @@ pub fn ai_candidates(c: &Connection, row: &SiteRow) -> rusqlite::Result<Vec<Cand
         }
         let (pos, ctr) = (a.position(), a.ctr());
         let expected = curve.at(pos);
-        let why = if ctr < expected * 0.7 {
-            "snippet"
-        } else if (3.5..=20.0).contains(&pos) {
-            "near"
-        } else {
+        // clicked as its place gives, or shown too little for clicks to tell: not for the helper
+        if ctr >= expected * 0.7 || (a.impressions as f64) * expected < AI_MIN_CLICKS {
             continue;
-        };
-        // not clicked: what the expected share would bring; near the top: what three places up would
-        let gain = if why == "snippet" { a.impressions as f64 * (expected - ctr) } else { a.impressions as f64 * (curve.at((pos - 3.0).max(1.0)) - ctr).max(0.0) };
+        }
+        let why = "snippet";
+        // what the expected share of clicks would bring
+        let gain = a.impressions as f64 * (expected - ctr);
         list.push(Candidate { path: path.clone(), route, article, why, clicks: a.clicks, impressions: a.impressions, position: r1(pos), ctr: r4(ctr), expected: r4(expected), gain: r1(gain * 30.0 / 28.0), queries: Vec::new() });
     }
     list.sort_by(|a, b| b.gain.total_cmp(&a.gain).then_with(|| a.path.cmp(&b.path)));
@@ -1106,14 +1108,19 @@ pub fn ai_candidates(c: &Connection, row: &SiteRow) -> rusqlite::Result<Vec<Cand
 /// What followed a change of a page made on `day`: the four weeks before it against the days
 /// after it (the first three left out: Google has to read the page again), next to how the rest
 /// of the site did over the same days — a site that grew or fell as a whole is not the change's
-/// doing. `verdict`: `early` (too soon to tell), `better`, `same`, `worse`.
-pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64) -> rusqlite::Result<Value> {
+/// doing. `skip`: the other pages being tried at the moment, which are not "the rest of the
+/// site". `verdict`: `early` (too soon to tell), `better`, `same`, `worse`, and `unclear` when
+/// the page has too few clicks, before and expected after, for them to say anything.
+pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[String]) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(json!({ "verdict": "early", "days": 0 })) };
     let (b0, b1, a0, a1) = (day - 28, day - 1, day + 3, (day + 30).min(last));
     let (mut pb, mut pa, mut cb, mut ca) = (Agg::default(), Agg::default(), Agg::default(), Agg::default());
     scan_pages(c, &row.site, b0, a1.max(b1), "", "", |d, page, _, _, cl, im, pos| {
         let before = (b0..=b1).contains(&d);
         if !before && !(a0..=a1).contains(&d) {
+            return;
+        }
+        if page != path && skip.iter().any(|s| s == page) {
             return;
         }
         match (page == path, before) {
@@ -1131,8 +1138,13 @@ pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64) -> rusqlit
     let expected = b * trend;
     let enough = pb.impressions >= 100 && pa.impressions as f64 >= 100.0 * na / 28.0;
     let (bc, ac) = (pb.ctr(), pa.ctr());
+    // clicks can speak only where there are some: what the page was expected to get in the days
+    // after, or what it did get
+    let told = expected * na >= AI_MIN_CLICKS || pa.clicks as f64 >= AI_MIN_CLICKS;
     let verdict = if days < 7 {
         "early"
+    } else if !told {
+        if days >= 14 { "unclear" } else { "early" }
     } else if enough && a <= expected * 0.5 && expected - a >= 0.5 {
         // a page that lost half of its clicks is not waited on
         "worse"

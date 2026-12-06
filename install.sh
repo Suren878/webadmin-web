@@ -12,21 +12,21 @@ cd "$(dirname "$0")"
 
 say() { printf '%s\n' "$*"; }
 die() {
-	printf 'Ошибка: %s\n' "$*" >&2
+	printf 'Error: %s\n' "$*" >&2
 	exit 1
 }
 # a value from the .env of an earlier run
 was() { [ -f .env ] && grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
 
-command -v docker >/dev/null 2>&1 || die "нужен Docker: https://docs.docker.com/engine/install/"
-docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2 (команда «docker compose»)"
+command -v docker >/dev/null 2>&1 || die "Docker is needed: https://docs.docker.com/engine/install/"
+docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is needed (the \"docker compose\" command)"
 
 domain="${1:-$(was ADMIN_HOST)}"
 if [ -z "$domain" ] && [ -t 0 ]; then
-	read -rp "Домен, на котором будет админка (например pdfmx.com): " domain
+	read -rp "The domain the admin will be on (for example pdfmx.com): " domain
 fi
 domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
-[ -n "$domain" ] || die "укажите домен: ./install.sh pdfmx.com"
+[ -n "$domain" ] || die "give a domain: ./install.sh pdfmx.com"
 base="${BASE_PATH:-$(was BASE_PATH)}"
 base="${base:-/webadmin}"
 base="/$(printf '%s' "$base" | sed -E 's#^/+##; s#/+$##')"
@@ -50,7 +50,7 @@ fi
 	say "BASE_PATH=$base"
 	if [ -n "$site_caddy" ]; then
 		network="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$site_caddy" | awk '{print $1}')"
-		[ -n "$network" ] || die "не нашёл сеть контейнера $site_caddy"
+		[ -n "$network" ] || die "could not find the network of the container $site_caddy"
 		say "SITE_NETWORK=$network"
 		say "COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml"
 	elif [ -n "$host_proxy" ]; then
@@ -62,15 +62,15 @@ fi
 mv .env.new .env
 
 if [ -n "$site_caddy" ]; then
-	say "HTTPS здесь отвечает Caddy сайтов ($site_caddy): админка встанет за ним, на https://$domain$shown/"
+	say "HTTPS here is answered by the sites' Caddy ($site_caddy): the admin goes behind it, at https://$domain$shown/"
 elif [ -n "$host_proxy" ]; then
-	say "Порт 443 занят прокси на самом сервере: админка будет слушать 127.0.0.1:8090"
+	say "Port 443 is taken by a proxy on the server itself: the admin will listen on 127.0.0.1:8090"
 else
-	say "HTTPS здесь никто не отвечает: админка запустит свой Caddy для $domain"
+	say "Nothing answers HTTPS here: the admin will start its own Caddy for $domain"
 fi
 
 # ---- build and start ---------------------------------------------------------------------------
-say "Сборка и запуск (первый раз — несколько минут)…"
+say "Building and starting (a few minutes the first time)…"
 docker compose up -d --build --remove-orphans
 
 # ---- the site's Caddy forwards to the admin ----------------------------------------------------
@@ -80,14 +80,14 @@ advise() {
 	local to="$1" file="$2" reload="$3"
 	say ""
 	if [ -n "$shown" ] && grep -qE "(^|[ ,])${domain//./\\.}([ ,{:]|$)" "$file" 2>/dev/null; then
-		say "Осталось одно: чтобы https://$domain$shown/ открывал админку, добавьте в начало блока $domain в $file"
-		say "(а то, что в блоке было, оберните в handle { … }; пример — deploy/site-caddy.txt):"
+		say "One thing left: for https://$domain$shown/ to open the admin, add this at the top of the $domain block in $file"
+		say "(and wrap what the block had in handle { … }; an example: deploy/site-caddy.txt):"
 		printf '\n\t@webadmin {\n\t\thost %s\n\t\tpath %s %s/*\n\t}\n\thandle @webadmin {\n\t\treverse_proxy %s\n\t}\n\n' "$domain" "$shown" "$shown" "$to"
 	else
-		say "Осталось одно: добавьте в ${file:-Caddyfile} блок для $domain:"
+		say "One thing left: add a block for $domain to ${file:-Caddyfile}:"
 		printf '\n%s {\n\treverse_proxy %s\n}\n\n' "$domain" "$to"
 	fi
-	say "и перечитайте его: $reload"
+	say "and reload it: $reload"
 }
 if [ -n "$site_caddy" ]; then
 	file="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$site_caddy")"
@@ -95,12 +95,12 @@ if [ -n "$site_caddy" ]; then
 		: # it forwards to the admin already
 	elif [ -n "$file" ] && grep -q "reverse_proxy webadmin:8090" "$file" 2>/dev/null; then
 		# the file changed on disk (git pull), the running Caddy still has the old one
-		say "Caddyfile сайтов уже ведёт на админку, но Caddy его ещё не перечитал."
+		say "The sites' Caddyfile already leads to the admin, but Caddy has not reloaded it yet."
 		if [ -t 0 ]; then
-			read -rp "Перезапустить $site_caddy сейчас (сайты недоступны пару секунд)? [Y/n] " yes
-			case "${yes:-y}" in [Yy]* | [Дд]*) docker restart "$site_caddy" >/dev/null ;; esac
+			read -rp "Restart $site_caddy now (the sites are down for a couple of seconds)? [Y/n] " yes
+			case "${yes:-y}" in [Yy]*) docker restart "$site_caddy" >/dev/null ;; esac
 		else
-			say "  перезапустите его: docker restart $site_caddy"
+			say "  restart it: docker restart $site_caddy"
 		fi
 	else
 		advise "webadmin:8090" "$file" "docker restart $site_caddy"
@@ -123,20 +123,20 @@ for _ in $(seq 1 30); do
 done
 
 if [ -n "$link" ]; then
-	say "Готово. Откройте ссылку и создайте ключ входа (Face ID, Touch ID или телефон):"
+	say "Done. Open the link and make your sign-in key (Face ID, Touch ID or a phone):"
 	say ""
 	say "  $link"
 	say ""
-	say "Ссылка одноразовая и действует до перезапуска админки. Дальше вход — https://$domain$shown/"
+	say "The link works once and until the admin restarts. After that, sign in at https://$domain$shown/"
 elif printf '%s' "${out:-}" | grep -q '^admin on '; then
-	say "Готово. Ключи входа уже есть: https://$domain$shown/"
-	say "(все ключи потеряны? docker compose exec webadmin /app/webadmin reset-keys && docker compose restart webadmin && ./install.sh)"
+	say "Done. There are sign-in keys already: https://$domain$shown/"
+	say "(all keys lost? docker compose exec webadmin /app/webadmin reset-keys && docker compose restart webadmin && ./install.sh)"
 else
-	say "Админка не ответила за 30 секунд. Журнал: docker compose logs webadmin"
+	say "The admin did not answer in 30 seconds. Its log: docker compose logs webadmin"
 	exit 1
 fi
 
 if command -v curl >/dev/null 2>&1 && ! curl -fsS --max-time 10 "https://$domain$shown/healthz" >/dev/null 2>&1; then
 	say ""
-	say "Пока https://$domain$shown/ не открывается снаружи: проверьте, что домен указывает на этот сервер и Caddy перечитал настройки."
+	say "https://$domain$shown/ does not open from outside yet: check that the domain points at this server and that Caddy has reloaded its settings."
 fi

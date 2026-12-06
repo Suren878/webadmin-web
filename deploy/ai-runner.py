@@ -85,12 +85,12 @@ def once():
     """Takes tasks until there are none; one run at a time."""
     global last_run
     if not lock.acquire(blocking=False):
-        return "уже работает"
+        return "already running"
     try:
         last_run = time.time()
         have = engines()
         if not have:
-            return "на этом компьютере нет ни claude, ни codex, ни gemini"
+            return "none of claude, codex, gemini is installed on this computer"
         done = 0
         for _ in range(MAX_TASKS):
             task = call("next", {"engines": have})
@@ -108,11 +108,11 @@ def once():
             state = (call("done", answer) or {}).get("state", "?")
             print("task %s (%s) by %s: %s" % (task["id"], task["stage"], order[0], state), flush=True)
             done += 1
-        return "заданий: %d" % done
+        return "tasks done: %d" % done
     except urllib.error.HTTPError as e:
-        return "WebAdmin ответил %d: %s" % (e.code, e.read().decode("utf-8", "replace")[:200])
+        return "WebAdmin answered %d: %s" % (e.code, e.read().decode("utf-8", "replace")[:200])
     except Exception as e:
-        return "не получилось: %s" % e
+        return "failed: %s" % e
     finally:
         lock.release()
 

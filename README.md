@@ -1,154 +1,158 @@
 # WebAdmin
 
-Админка сайтов. Репозиторий: https://github.com/Suren878/webadmin
+One admin for many sites. Repository: https://github.com/Suren878/webadmin
 
-Одна админка для всех сайтов и серверов: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [Doxel](https://doxel.app) и тех, что появятся. Отдельное приложение: Rust-сервер (`server/`) и страница на Svelte 5 + Vite (`web/`).
+A single admin for every site and server: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [EditW](https://editw.com) and the ones to come. It is an app of its own: a Rust server (`server/`) and a page built with Svelte 5 and Vite (`web/`).
 
-- **Обзор** — сжатая таблица по всем проектам: кто на сайте сейчас, за последние 24 часа и за 30 дней — посетители и целевые действия с изменением к предыдущему периоду, конверсия, график; строка открывает проект.
-- **Посещаемость** — посетители, визиты, просмотры, отказы, время на сайте (с изменением к прошлому периоду), график по часам, дням или месяцам. Популярные страницы раскрываются по языкам: сколько людей читали страницу на английском, русском и т. д. Страницы входа и выхода, адреса, которых нет («не найдены»), источники и каналы (поиск, соцсети, ИИ-ассистенты, почта, ссылки), кампании utm, языки, страны, устройства, браузеры, системы, действия (какие инструменты открывали, что скачивали). Целевые действия (по умолчанию — «скачали файл», цель выбирается) привязаны к визитам: конверсия видна по источникам, страницам входа, языкам, странам и устройствам. Новые и вернувшиеся посетители — по случайному номеру, который браузер хранит у себя (не cookie). Любая строка — фильтр для всей страницы. Данные считает сам сервер сайтов, без cookies и без хранения IP.
-  - **Воронка** — сколько визитов выбрали файл, запустили инструмент и скачали результат; по страницам входа, языкам, источникам и устройствам, с отметкой шага, на котором строка теряет людей сильнее сайта.
-  - **Пути** — куда идут после страницы входа (и сколько сразу уходят), частые переходы между страницами.
-  - **Скорость** — Core Web Vitals на устройствах посетителей (загрузка LCP, отклик INP, сдвиги CLS, FCP, TTFB), телефоны и компьютеры отдельно, по страницам; оценка как у Google (75-й перцентиль).
-  - **Отметки на графике** — публикации, переводы, правки статей, смена блока инструмента, правки title/description/H1 и свои заметки («запустили рекламу»).
-- **Статьи** — поиск, тип, статус, «нет перевода на язык X»; редактор с вкладками языков (актуален / устарел / нет), счётчиками длины title и description, Markdown с просмотром, FAQ, адресом и инструментом статьи, публикацией, предпросмотром черновика прямо на сайте (подписанная ссылка) и удалением с выбором, куда вести старые адреса. ⌘S сохраняет.
-- **SEO** — данные самого Google (Search Console) и список дел по ним:
-  - **Что улучшить** — запросы «почти в топе» (позиции 4–20) с оценкой прироста кликов, если подняться в тройку, и отметкой, есть ли слова запроса в title; страницы, которые видят, но не открывают (CTR ниже обычного для их позиции — по кривой CTR самого сайта), с текущим сниппетом и главными запросами; по воронке своего счётчика — страницы, которые хорошо доводят до сохранения, но в выдаче их открывают редко (первые кандидаты на правку сниппета), и страницы, куда поиск приводит людей, а до выбора файла доходит мало (текст и блок инструмента); страницы, потерявшие клики, с причиной (упали позиции, меньше показов, реже кликают) и запросами, которые просели; языковые версии (в какой стране показывают страницы не на её языке, каких переводов не хватает, запросы кириллицей или иероглифами, приводящие на страницы другого языка); две страницы на один запрос в одной стране; идеи для страниц и статей (вопросы, запросы далеко от топа, конкретные запросы, приводящие на главную, новые запросы).
-  - **Запросы** и **Страницы** — клики, показы, CTR и позиция к прошлому периоду, по языкам, странам и устройствам; рядом визиты из поиска и целевые действия по своему счётчику. Страница открывает свой отчёт: график, запросы, страны, что о ней думает Google, её сниппет, её правки.
-  - **Индексация** — по каждому языку: сколько страниц в индексе Google, почему остальные не в нём и что делать (Google спрашивается о каждой странице раз в неделю, URL Inspection), где Google выбрал другую главную страницу, карты сайта.
-  - **Правки** — админка каждый день обходит сайт и замечает смену title, description и H1; через неделю видно, что правка дала: клики, показы, CTR и позиция за две недели до и после.
-  - **Аудит** — обход сайта как поисковик (robots.txt, карта сайта, все ссылки): страницы и ссылки с ошибками, перенаправления в карте сайта, пустые, длинные и одинаковые title и description, H1, canonical, hreflang без обратной ссылки, страницы без перевода, noindex в карте сайта, ошибки JSON-LD, картинки без alt, нет og:image, битые внешние ссылки. Проблема почти на каждой странице помечается «в шаблоне»; видно, что изменилось с прошлой проверки.
-- **Настройки** — серверы сайтов (адрес и ключ API), Google Search Console, участники и роли, свои ключи входа.
+The interface is in Russian. Where this document tells you what to click, the label is given as it is on the screen, with its meaning in parentheses.
 
-## Как устроено
+- **Overview** — a compact table of all projects: who is on the site now, visitors and goal completions over the last 24 hours and 30 days with the change from the period before, conversion, a chart; a row opens the project.
+- **Visits** — visitors, visits, page views, bounces and time on site (with the change from the previous period), a chart by hour, day or month. Popular pages open into languages: how many people read a page in English, Russian and so on. Entry and exit pages, addresses that do not exist ("not found"), sources and channels (search, social, AI assistants, email, links), utm campaigns, languages, countries, devices, browsers, systems, actions (which tools were opened, what was downloaded). Goals (by default "downloaded a file"; the goal can be chosen) belong to visits: conversion is shown by source, entry page, language, country and device. New and returning visitors are told apart by a random number the browser keeps (not a cookie). Any row is a filter for the whole page. The site servers count all of this themselves, without cookies and without storing IP addresses.
+  - **Funnel** — how many visits chose a file, ran the tool and downloaded the result; by entry page, language, source and device, with a mark on the step where a row loses more people than the site as a whole.
+  - **Paths** — where people go after the entry page (and how many leave at once), and the most frequent moves between pages.
+  - **Speed** — Core Web Vitals on the visitors' own devices (LCP, INP, CLS, FCP, TTFB), phones and computers apart, by page; rated the way Google rates them (the 75th percentile).
+  - **Marks on the chart** — articles published, translated and edited, a tool block changed, title/description/H1 changed, and notes of your own ("started the ads").
+- **Articles** — search, type, status, "no translation into language X"; an editor with a tab per language (current / stale / missing), length counters for title and description, Markdown with a preview, FAQ, the article's address and tool, publishing, a preview of a draft on the site itself (a signed link) and removal with a choice of where the old addresses lead. ⌘S saves.
+- **SEO** — Google's own data (Search Console) and a list of things to do about it:
+  - **What to improve** — searches "almost at the top" (positions 4–20) with an estimate of the clicks gained by reaching the top three, and whether the words of the search are in the title; pages that are shown but not opened (CTR below what is usual for their position, by the site's own CTR curve), with the current snippet and the main searches; from the site's own funnel, pages that convert well but are rarely opened in the results (the first candidates for a new snippet), and pages search brings people to where few go on to choose a file (the text and the tool block); pages that lost clicks, with the reason (positions fell, fewer impressions, fewer clicks per impression) and the searches that dropped; language versions (countries shown pages in another language, missing translations, searches in Cyrillic or CJK that land on pages in another language); two pages for one search in one country; ideas for pages and articles (questions, searches far from the top, specific searches that land on the home page, new searches).
+  - **Queries** and **Pages** — clicks, impressions, CTR and position against the previous period, by language, country and device; next to them, visits from search and goal completions from the site's own counter. A page opens its own report: a chart, searches, countries, what Google thinks of it, its snippet, its edits.
+  - **Indexing** — for each language: how many pages are in Google's index, why the others are not and what to do (Google is asked about every page once a week, URL Inspection), where Google chose another canonical page, sitemaps.
+  - **AI** — visits the AI assistants send (ChatGPT, Claude, Perplexity, Gemini…), where they land and whether they reach the goal; the robots that read the site: search engines, the AI services' indexes, fetches made at the moment a person asked an assistant, and training crawlers.
+  - **Helper** — the edits of the [AI helper](#ai-helper): what each one changed and why, what followed, whether it stayed or was taken back.
+  - **Edits** — the admin walks each site every day and notices a changed title, description or H1; a week later it shows what the change did: clicks, impressions, CTR and position for two weeks before and after.
+  - **Audit** — the site walked the way a search engine walks it (robots.txt, the sitemap, every link): pages and links with errors, redirects in the sitemap, empty, long and duplicate titles and descriptions, H1, canonical, hreflang without a link back, untranslated pages, noindex in the sitemap, JSON-LD errors, images without alt, no og:image, broken outside links; for AI search: robots.txt closed to the assistants' robots, pages without structured data, questions without FAQ markup, old dates. A problem found on almost every page is marked "in the template"; what changed since the last check is shown.
+- **Settings** — site servers (address and API key), Google Search Console, people and roles, the AI helper, your own sign-in keys.
+
+## How it works
 
 ```
-браузер ──(cookie сессии)──▶ админка (этот репозиторий) ──(Bearer ADMIN_API_KEY)──▶ сервер сайтов /admin/api/*
-                                   │                                                    │
-                                   ├── admin.sqlite: участники, ключи входа, серверы, SEO └── sites.sqlite, visits.sqlite
-                                   └── search.sqlite: данные Search Console ◀──(сервисный аккаунт, только чтение)── Google
+browser ──(session cookie)──▶ admin (this repository) ──(Bearer ADMIN_API_KEY)──▶ site server /admin/api/*
+                                   │                                                  │
+                                   ├── admin.sqlite: people, sign-in keys, servers, SEO  └── sites.sqlite, visits.sqlite
+                                   └── search.sqlite: Search Console data ◀──(service account, read-only)── Google
 ```
 
-- Вход — по ключу доступа (passkey: Face ID, Touch ID, телефон рядом), без паролей. Первый админ создаёт свой ключ по разовой ссылке, которую сервер админки пишет в журнал при запуске, пока ключей нет (её же печатает `install.sh`).
-- **Участники.** Админ приглашает людей: имя и роль → одноразовая ссылка (`/webadmin/#invite=…`, действует 7 дней), её отправляют человеку, он открывает и создаёт свой ключ. **Админ** может всё; **менеджер** работает с сайтами — статьи и переводы, посещаемость, SEO, — но не видит серверы, Google и участников (сервер отвечает ему 403). Роль меняется сразу, и в открытых входах тоже. Потерял телефон — админ даёт новую ссылку, она добавит ключ к прежним. Всегда остаётся админ, который может войти. Пин-кода к ссылке нет: в ней 192 бита случайности, она одноразовая, со сроком, её можно отменить, а часть после `#` браузер не отправляет на серверы (превью мессенджеров её не видят). Сессия — cookie на 30 дней: `__Secure-admin` только для пути админки (`/webadmin`), так что сайт на том же домене её не получает; у админки в корне домена — `__Host-admin`.
-- Админка живёт по пути `/webadmin` (`BASE_PATH`): на домене сайта (`https://pdfmx.com/webadmin/`) или на своём. Свои настройки в браузере она хранит с префиксом `webadmin:`, чтобы не путаться с настройками сайта.
-- Серверы сайтов подключаются по адресу и их `ADMIN_API_KEY`. Ключи хранятся только в `admin.sqlite` (файл доступен только владельцу) и в браузер не попадают: страница ходит в `/api/s/{сервер}/…`, сервер админки подставляет ключ и имя того, кто правит (оно попадает в историю правок статей).
-- Изменения принимаются только со страницы самой админки (`Origin`), строгая CSP, `noindex`.
-- **Search Console** читается сервисным аккаунтом Google (ключ JSON вставляется в «Настройках», хранится в `admin.sqlite`). Аккаунт добавляется пользователем (достаточно «Ограниченного» доступа) в каждый ресурс Search Console; сайт связывается с ресурсом своего домена сам. Раз в 6 часов админка загружает новые дни (последние три — заново: у Google они ещё меняются), в первый раз — всю историю, которую хранит Google (16 месяцев), и держит её у себя без срока. Индексацию каждой страницы она спрашивает у Google раз в неделю (до 2000 страниц в день на ресурс). Раз в сутки админка сама обходит каждый сайт (Аудит) — так видны правки страниц.
+- Sign-in is by passkey (Face ID, Touch ID, a phone nearby), with no passwords. The first admin makes a key through a one-time link that the admin server writes to its log at start while there are no keys (`install.sh` prints the same link).
+- **People.** An admin invites people: a name and a role → a one-time link (`/webadmin/#invite=…`, valid for 7 days) that is sent to the person, who opens it and makes a key. An **admin** can do everything; a **manager** works with the sites — articles and translations, visits, SEO — but does not see the servers, Google or the people (the server answers 403). A role changes at once, in open sessions too. If someone loses a phone, an admin gives a new link, which adds a key to the ones they have. There is always an admin left who can sign in. The link has no PIN: it carries 192 bits of randomness, works once, expires, can be cancelled, and the part after `#` is never sent to servers (messenger previews do not see it). The session is a cookie for 30 days: `__Secure-admin` for the admin's path only (`/webadmin`), so a site on the same domain does not get it; an admin at the root of a domain uses `__Host-admin`.
+- The admin lives under the path `/webadmin` (`BASE_PATH`): on a site's domain (`https://pdfmx.com/webadmin/`) or on one of its own. It keeps its settings in the browser under the prefix `webadmin:`, so they do not mix with the site's.
+- Site servers are connected by their address and their `ADMIN_API_KEY`. The keys are kept only in `admin.sqlite` (a file only its owner can read) and never reach the browser: the page calls `/api/s/{server}/…`, and the admin server adds the key and the name of the person editing (which goes into the articles' edit history).
+- Changes are accepted only from the admin's own page (`Origin`); a strict CSP; `noindex`.
+- **Search Console** is read with a Google service account (its JSON key is pasted in the settings and kept in `admin.sqlite`). You add the account (the "Restricted" permission is enough) to each Search Console property; a site finds the property of its domain by itself. Every 6 hours the admin loads the new days (the last three again: Google still changes them); the first time, all the history Google keeps (16 months), which the admin then keeps without limit. It asks Google about the indexing of every page once a week (up to 2000 pages a day per property). Once a day the admin walks every site itself (the audit), which is how it sees that pages changed.
 
-## Разработка
+## Development
 
 ```bash
-cd server && cargo run                     # http://127.0.0.1:8090, в журнале — ссылка для первого ключа
-cd web && npm install && npm run dev       # http://localhost:5175, /api уходит на :8090
+cd server && cargo run                     # http://127.0.0.1:8090; the link for the first key is in the log
+cd web && npm install && npm run dev       # http://localhost:5175; /api goes to :8090
 ```
 
-Ключи доступа работают на `localhost` (не на `127.0.0.1`). Сервер сайтов для проверки: в репозитории сайта `ADMIN_API_KEY=$(openssl rand -hex 32) SITES=office.localhost=../sites/office/build cargo run` в `server/`, затем в админке «Настройки → Подключить»: `http://localhost:8080` и тот же ключ.
+Passkeys work on `localhost` (not on `127.0.0.1`). For a site server to try it with: in a site's repository, run `ADMIN_API_KEY=$(openssl rand -hex 32) SITES=office.localhost=../sites/office/build cargo run` in `server/`, then in the admin open the settings, «Серверы сайтов» (Site servers) → «Подключить» (Connect), and give `http://localhost:8080` and the same key.
 
-Тесты: `cd server && cargo test` (вход по ключу доступа, приглашения и роли, серверы и прокси против тестового сервера сайтов, SEO-обход с подложенными ошибками, Search Console от подписи ключа до списка дел против подставного Google; `src/gsc/test-key.pem` — ключ только для тестов).
+Tests: `cd server && cargo test` (signing in with a passkey, invitations and roles, servers and the proxy against a stand-in site server, the SEO walk over planted problems, Search Console from the key's signature to the to-do list against a stand-in Google, the AI helper from an edit to taking it back; `src/gsc/test-key.pem` is a key for the tests only).
 
-## Переменные окружения
+## Environment variables
 
-| Переменная   | По умолчанию                | Описание |
-|--------------|-----------------------------|----------|
-| `ADMIN_HOST` | —                           | домен админки (`pdfmx.com`): ключи доступа работают только на нём по https (и на localhost) |
-| `BASE_PATH`  | пусто (в Docker `/webadmin`) | путь админки на домене; страницу собирать с тем же `BASE_PATH` (`BASE_PATH=/webadmin npm run build`), корень домена ведёт туда |
-| `PORT`       | `8090`                      | порт |
-| `HOST`       | `127.0.0.1`                 | адрес (`0.0.0.0` в Docker) |
-| `DB_PATH`    | `server/data/admin.sqlite`  | база админки |
-| `SEARCH_DB`  | `search.sqlite` рядом с `DB_PATH` | данные Search Console |
-| `WEB_DIR`    | `web/dist`                  | собранная страница |
+| Variable     | Default                     | What it is |
+|--------------|-----------------------------|------------|
+| `ADMIN_HOST` | —                           | the admin's domain (`pdfmx.com`): passkeys work only on it over https (and on localhost) |
+| `BASE_PATH`  | empty (`/webadmin` in Docker) | the admin's path on the domain; build the page with the same `BASE_PATH` (`BASE_PATH=/webadmin npm run build`); the root of the domain leads there |
+| `PORT`       | `8090`                      | the port |
+| `HOST`       | `127.0.0.1`                 | the address (`0.0.0.0` in Docker) |
+| `DB_PATH`    | `server/data/admin.sqlite`  | the admin's database |
+| `SEARCH_DB`  | `search.sqlite` next to `DB_PATH` | Search Console data |
+| `WEB_DIR`    | `web/dist`                  | the built page |
 
-## Деплой
+## Deployment
 
-На том же сервере, что и сайты, или на любом другом. Ключи доступа (passkeys) работают только на одном домене и только по https, поэтому админке нужен домен: домен сайта (`https://pdfmx.com/webadmin/`) или свой (`https://admin.example.com/webadmin/`) с A-записью на сервер.
+On the same server as the sites, or on any other. Passkeys work on one domain only and only over https, so the admin needs a domain: a site's (`https://pdfmx.com/webadmin/`) or its own (`https://admin.example.com/webadmin/`) with an A record pointing at the server.
 
 ```bash
 git clone https://github.com/Suren878/webadmin.git /opt/webadmin
 /opt/webadmin/install.sh pdfmx.com
 ```
 
-Скрипт смотрит, кто на сервере отвечает по https, пишет `.env`, собирает и запускает контейнер и печатает одноразовую ссылку:
+The script looks at what answers https on the server, writes `.env`, builds and starts the container, and prints a one-time link:
 
 ```
-Готово. Откройте ссылку и создайте ключ входа (Face ID, Touch ID или телефон):
+Done. Open the link and make your sign-in key (Face ID, Touch ID or a phone):
 
   https://pdfmx.com/webadmin/#setup=…
 ```
 
-Откройте её, назовите себя и создайте ключ — дальше вход по адресу `https://pdfmx.com/webadmin/` этим ключом. Ссылка работает один раз и до перезапуска. Свой второй телефон — профиль → «Мои ключи входа» → «Добавить ключ»; коллеги — шестерёнка → «Все настройки» → «Участники» → «Пригласить».
+Open it, give your name and make a key; from then on you sign in at `https://pdfmx.com/webadmin/` with that key. The link works once and until the server restarts. A second phone of your own: the profile → «Мои ключи входа» (My sign-in keys) → «Добавить ключ» (Add a key). Colleagues: the gear → «Все настройки» (All settings) → «Участники» (People) → «Пригласить» (Invite).
 
-Как админка выходит в интернет — скрипт выбирает сам:
+How the admin reaches the internet is chosen by the script:
 
-| Что на сервере | Что делает `install.sh` |
-|----------------|-------------------------|
-| Caddy сайтов в Docker (как у pdfmx.com) | подключает админку к сети этого Caddy (`deploy/behind-site.yml`); Caddy передаёт ей `/webadmin` — в `deploy/Caddyfile` сайта pdfmx.com это уже есть, для других сайтов скрипт напечатает, что добавить (пример — `deploy/site-caddy.txt`) |
-| Caddy или nginx без Docker | открывает порт только на этой машине, `127.0.0.1:8090` (`deploy/on-host.yml`), и печатает блок для Caddyfile |
-| ничего | запускает свой Caddy (`deploy/Caddyfile`) с сертификатом для домена; корень домена ведёт на `/webadmin/` |
+| What the server has | What `install.sh` does |
+|---------------------|------------------------|
+| The sites' Caddy in Docker (as pdfmx.com has) | joins the admin to that Caddy's network (`deploy/behind-site.yml`); Caddy passes `/webadmin` to it — the `deploy/Caddyfile` of pdfmx.com already has this, and for other sites the script prints what to add (an example: `deploy/site-caddy.txt`) |
+| Caddy or nginx without Docker | opens a port on this machine only, `127.0.0.1:8090` (`deploy/on-host.yml`), and prints a block for the Caddyfile |
+| nothing | starts its own Caddy (`deploy/Caddyfile`) with a certificate for the domain; the root of the domain leads to `/webadmin/` |
 
-Другой путь: `BASE_PATH=/admin ./install.sh pdfmx.com`; корень своего домена: `BASE_PATH=/ ./install.sh admin.example.com`. Без Docker — `deploy/webadmin.service`.
+Another path: `BASE_PATH=/admin ./install.sh pdfmx.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
 
-Обновить: `cd /opt/webadmin && git pull && ./install.sh`. Данные (`admin.sqlite`, `search.sqlite`) лежат в томе `webadmin_webadmin_data` и обновление переживают; копию делайте командой `sqlite3 … ".backup …"`.
+To update: `cd /opt/webadmin && git pull && ./install.sh`. The data (`admin.sqlite`, `search.sqlite`) is in the volume `webadmin_webadmin_data` and survives updates; make a copy with `sqlite3 … ".backup …"`.
 
-Если все админы потеряли ключи (менеджеру или админу, у которого ключ есть, хватит новой ссылки из «Участников»):
+If every admin has lost their keys (a manager, or an admin while another admin still has a key, only needs a new link from the people list):
 
 ```bash
 cd /opt/webadmin
 docker compose exec webadmin /app/webadmin reset-keys && docker compose restart webadmin && ./install.sh
 ```
 
-— админка забудет всех участников и их ключи, скрипт снова напечатает ссылку для первого админа.
+The admin forgets all people and their keys, and the script prints the link for the first admin again.
 
-## ИИ-помощник
+## AI helper
 
-Помощник сам правит статьи сайтов, и каждая правка — опыт, который должен себя доказать:
+The helper edits the sites' articles by itself, and every edit is an experiment that has to prove itself:
 
-1. Берёт только опубликованные статьи, которые поиск показал не меньше 200 раз за четыре недели и которые получают меньше переходов, чем положено на их месте. Страницы, у которых всё хорошо, не трогает. Не берёт страницу, которую меняли за последние 28 дней, и ту, что сам пробовал за последние 90.
-2. Одна статья сайта за раз, не больше пяти правок сайта под наблюдением.
-3. Правку пишет одна модель. Жёсткие правила отбрасывают её, если из заголовка пропал запрос, по которому страницу находят, текст стал короче, пропал вопрос, блок инструмента, адрес заголовка или появилась ссылка на чужой сайт. Потом её сверяет с оригиналом вторая модель (другая программа, если на запускателе их несколько).
-4. Четыре недели до правки сравниваются с днями после неё, с поправкой на то, как за те же дни менялся остальной сайт. Стало хуже — текст возвращается сам (через неделю, если страница потеряла половину переходов, иначе через две). Не стало хуже за четыре недели — правка остаётся.
-5. Итоги прошлых правок сайта попадают в следующие задания.
+1. It takes only articles published for at least four weeks that search showed at least 200 times in those weeks and that are clicked clearly less than their position should bring. A page clicked as its position gives is never touched, wherever it stands. It does not take a page changed in the last 28 days, or one it tried in the last 90.
+2. One article of a site at a time, and at most five edits of a site being watched.
+3. One model writes the edit. Hard rules throw it away if the title lost a search the page is found by, the text got shorter, a question, a tool block or a heading's address is gone, or a link to another site appeared. Then a second model checks it against the original (a different program, when the runner has more than one).
+4. The four weeks before the edit are compared with the days after it, corrected for how the rest of the site moved over the same days. If the page did worse, the text is put back automatically (after a week when the page lost half of its clicks, after two weeks otherwise). If it did not do worse in four weeks, the edit stays. Where the clicks are too few to tell, the verdict says so and teaches the helper nothing.
+5. What earlier edits on the site did goes into the next tasks.
 
-Сама админка модели не запускает. Их запускает `deploy/ai-runner.py` (Python 3, ставить нечего) на компьютере, где установлены и вошли в аккаунт Claude Code, Codex или Gemini CLI: берёт у админки задание (текст запроса), отдаёт модели в пустой папке без инструментов, возвращает ответ.
+The admin itself runs no model. `deploy/ai-runner.py` does (Python 3, nothing to install), on a computer where Claude Code, Codex or Gemini CLI is installed and signed in: it takes a task from the admin (the text of a prompt), gives it to a model in an empty folder with no tools, and returns the answer.
 
 ```bash
-# в настройках админки: ИИ-помощник → включить → «Создать ключ»; две строки положить в файл
+# in the admin's settings: «ИИ-помощник» (AI helper) → switch on → «Создать ключ» (Create a key); put the two lines into the file
 sudo mkdir -p /etc/webadmin /opt/webadmin && sudo cp deploy/ai-runner.py /opt/webadmin/
-sudo nano /etc/webadmin/ai-runner.env          # WEBADMIN_URL=https://example.com/webadmin и AI_TOKEN=…
+sudo nano /etc/webadmin/ai-runner.env          # WEBADMIN_URL=https://example.com/webadmin and AI_TOKEN=…
 sudo cp deploy/ai-runner.service deploy/ai-runner.timer deploy/ai-runner-wake.service /etc/systemd/system/
-sudo systemctl enable --now ai-runner.service ai-runner.timer   # в ai-runner.service укажите пользователя, под которым вошли в claude/codex/gemini
+sudo systemctl enable --now ai-runner.service ai-runner.timer   # in ai-runner.service, name the user who is signed in to claude/codex/gemini
 ```
 
-Запускатель приходит сам раз в час. Если админка может достать его по сети (порт 8788), укажите адрес в настройках: кнопка «Проверить» скажет, открыт ли порт и какие модели на нём есть, и админка будет будить его сама. Наружу порт открывать не нужно: через него нельзя ничего, кроме как разбудить запускатель. Для Claude Code без человека за клавиатурой нужен долгий вход: `claude setup-token` и `CLAUDE_CODE_OAUTH_TOKEN` в том же файле настроек. «Ставить правки самому» можно выключить: тогда проверенные правки ждут кнопки «Применить» во вкладке SEO → Помощник.
+The runner comes for tasks by itself once an hour. If the admin can reach it over the network (port 8788), give its address in the settings: the «Проверить» (Check) button says whether the port is open and which models the runner has, and the admin will wake it itself. The port does not have to be open to the internet: all it lets anyone do is wake the runner. Claude Code with nobody at the keyboard needs a long-lived sign-in: `claude setup-token`, and `CLAUDE_CODE_OAUTH_TOKEN` in the same settings file. At first checked edits wait for the «Применить» (Apply) button in SEO → «Помощник» (Helper); «Ставить проверенные правки на сайт самому» (Put checked edits on the site by itself) in the settings lets the helper apply them.
 
-## Как подключить сайт
+## Connecting a site
 
-Админка не хранит сайты у себя: она подключается к **серверам сайтов** (это сервер из репозитория сайта, `server/`) по адресу и ключу. Один сервер может обслуживать несколько сайтов (переменная `SITES`, например pdfmx.com и tagwipe.com) — админка находит их сама. Серверов можно подключить сколько угодно, на разных машинах и у разных хостеров: у каждого свой ключ.
+The admin does not hold sites: it connects to **site servers** (the server in a site's repository, `server/`) by address and key. One server can serve several sites (the `SITES` variable, for example pdfmx.com and tagwipe.com), and the admin finds them itself. Any number of servers can be connected, on different machines and with different hosts: each has its own key.
 
-1. **На сервере сайтов** задайте ключ и перезапустите его:
+1. **On the site server**, set a key and restart it:
    ```bash
-   openssl rand -hex 32            # придумать ключ
-   # в .env сервера сайтов:  ADMIN_API_KEY=<ключ>
-   docker compose up -d            # перезапуск сервера сайтов
+   openssl rand -hex 32            # make a key
+   # in the site server's .env:  ADMIN_API_KEY=<key>
+   docker compose up -d            # restart the site server
    ```
-   Без `ADMIN_API_KEY` API админки на сервере нет вовсе (ответ 404).
-2. **В админке:** шестерёнка → «Все настройки» → «Серверы сайтов» → «Подключить»: адрес сервера (любой его домен, например `https://pdfmx.com`) и тот же ключ. Админка сразу проверит адрес и ключ и покажет сайты этого сервера.
-3. **Новый сайт на уже подключённом сервере** — добавьте его в `SITES` сервера и перезапустите сервер; в админке он появится сам. **Новый сервер** — шаги 1–2 с его ключом.
-4. **Search Console** — шестерёнка → «Все настройки» → «Google Search Console» (там же пошаговая инструкция): сервисный аккаунт добавляется в ресурсы сайтов, сайты связываются с ресурсами своих доменов сами.
+   Without `ADMIN_API_KEY` the server has no admin API at all (it answers 404).
+2. **In the admin:** the gear → «Все настройки» (All settings) → «Серверы сайтов» (Site servers) → «Подключить» (Connect): the server's address (any of its domains, for example `https://pdfmx.com`) and the same key. The admin checks the address and the key at once and shows the server's sites.
+3. **A new site on a connected server:** add it to the server's `SITES` and restart the server; it appears in the admin by itself. **A new server:** steps 1–2 with its own key.
+4. **Search Console:** the gear → «Все настройки» (All settings) → «Google Search Console» (step-by-step instructions are there): the service account is added to the sites' properties, and the sites find the properties of their domains themselves.
 
-### Что ходит между админкой и сайтами
+### What goes between the admin and the sites
 
-| Что | Как |
-|-----|-----|
-| Сайты сервера, их языки и страницы | админка спрашивает `/admin/api/sites` |
-| Статьи: список, правка, переводы, публикация, предпросмотр | админка → `/admin/api/articles…`; статьи хранятся на сервере сайтов (`sites.sqlite`), он же отдаёт их посетителям |
-| Посещаемость | считает сам сервер сайтов: страницы шлют `/api/e` на домен своего сайта, визиты лежат в `visits.sqlite` на нём; админка только спрашивает отчёты `/admin/api/stats` |
-| SEO-проверка | админка раз в сутки обходит публичные страницы сайта, как поисковик |
-| Search Console | админка ↔ Google, сайты в этом не участвуют |
+| What | How |
+|------|-----|
+| A server's sites, their languages and pages | the admin asks `/admin/api/sites` |
+| Articles: the list, editing, translations, publishing, previews | the admin → `/admin/api/articles…`; articles are kept on the site server (`sites.sqlite`), which also serves them to visitors |
+| Visits | counted by the site server itself: pages send `/api/e` to their own site's domain, visits are kept in `visits.sqlite` there; the admin only asks for the reports, `/admin/api/stats` |
+| The SEO check | once a day the admin walks the site's public pages, the way a search engine does |
+| Search Console | the admin ↔ Google; the sites take no part |
 
-- Все запросы идут **от админки** к серверам сайтов и к Google по https с заголовком `Authorization: Bearer <ключ>`. Серверы сайтов админку не вызывают, порт админки им не нужен — админка может стоять где угодно, лишь бы видела их адреса.
-- Ключ хранится только в базе админки и никогда не попадает в браузер: страница админки ходит в `/api/s/{сервер}/…`, а сервер админки подставляет ключ и имя того, кто правит (оно пишется в историю правок статей).
-- Ключ можно сменить в любой момент: новый `ADMIN_API_KEY` на сервере сайтов, затем «Изменить» у этого сервера в админке.
+- Every request goes **from the admin** to the site servers and to Google over https, with the header `Authorization: Bearer <key>`. Site servers never call the admin and do not need its port: the admin can be anywhere, as long as it can reach their addresses.
+- A key is kept only in the admin's database and never reaches the browser: the admin's page calls `/api/s/{server}/…`, and the admin server adds the key and the name of the person editing (it is written into the articles' edit history).
+- A key can be changed at any time: a new `ADMIN_API_KEY` on the site server, then «Изменить» (Edit) for that server in the admin.
 
-## Лицензия
+## License
 
-AGPL-3.0-or-later. Логика счётчика посещений (на серверах сайтов) написана заново по мотивам [Betterlytics](https://github.com/betterlytics/betterlytics) (AGPL-3.0): ежедневная соль, визиты из памяти, одно сообщение о вовлечённости на страницу, классификация источников при построении отчёта.
+AGPL-3.0-or-later. The logic of the visit counter (on the site servers) was written anew after [Betterlytics](https://github.com/betterlytics/betterlytics) (AGPL-3.0): a daily salt, visits kept in memory, one engagement message per page, sources classified when a report is built.

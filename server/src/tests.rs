@@ -552,8 +552,11 @@ async fn article_server() -> (SocketAddr, Arc<std::sync::Mutex<(Value, String)>>
     let addr = listener.local_addr().unwrap();
     let (h1, h2) = (held.clone(), held.clone());
     let app = Router::new()
-        .route("/admin/api/sites", get(|| async { Json(json!({ "sites": [] })) }))
-        .route("/admin/api/articles/7", get(move || async move { Json(json!({ "article": { "id": 7, "status": "published" }, "texts": { "en": h1.lock().unwrap().0 } })) }))
+        .route("/admin/api/sites", get(|| async { Json(json!({ "sites": [{ "host": "", "manifest": { "id": "demo" } }] })) }))
+        .route("/admin/api/articles/7", get(move || async move { Json(json!({ "article": { "id": 7, "status": "published", "published": "2026-01-01T00:00:00Z" }, "texts": { "en": h1.lock().unwrap().0 } })) }))
+        // published a week ago: its numbers are not four weeks of anything yet
+        .route("/admin/api/articles/8", get(|| async { Json(json!({ "article": { "id": 8, "status": "published", "published": crate::util::rfc3339(crate::util::now_secs() - 7 * 86_400) },
+            "texts": { "en": { "title": "A new guide about PDF", "description": "d", "h1": "h", "body": "b" } } })) }))
         .route(
             "/admin/api/articles/7/texts/en",
             axum::routing::post(move |h: HeaderMap, Json(v): Json<Value>| async move {
@@ -576,11 +579,17 @@ async fn ai_helper_edits_measures_and_takes_back() {
     // lost its clicks eighteen days ago; and the rest of the site, steady
     let last = gsc::today() - 1;
     st.gsc.store.with(|c| {
-        c.execute("INSERT INTO sites (site, property, origin, langs, default_lang, articles, first, last) VALUES ('1/demo', 'sc-domain:demo.test', 'https://demo.test', '[\"en\"]', 'en', '{\"/guides/slow/\": 7}', ?1, ?2)", [last - 59, last])?;
+        c.execute("INSERT INTO sites (site, property, origin, langs, default_lang, articles, first, last) VALUES ('1/demo', 'sc-domain:demo.test', 'https://demo.test', '[\"en\"]', 'en', '{\"/guides/slow/\": 7, \"/guides/new/\": 8, \"/guides/fine/\": 9, \"/guides/quiet/\": 10}', ?1, ?2)", [last - 59, last])?;
         for d in (last - 59)..=last {
             let clicks = if d > last - 18 { 0 } else { 2 };
             c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/slow/', 'usa', 'DESKTOP', ?2, 40, 120.0)", [d, clicks])?;
             c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/', 'usa', 'DESKTOP', 10, 100, 200.0)", [d])?;
+            // shown even more and never clicked, but published a week ago
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/new/', 'usa', 'DESKTOP', 0, 80, 240.0)", [d])?;
+            // tenth place, clicked as the tenth place is: not the helper's business
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/fine/', 'usa', 'DESKTOP', 1, 50, 500.0)", [d])?;
+            // shown, far down, never clicked: too few clicks to expect for them to tell anything
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/quiet/', 'usa', 'DESKTOP', 0, 10, 180.0)", [d])?;
             c.execute("INSERT INTO queries VALUES ('1/demo', ?1, 'fix slow pdf', '/guides/slow/', 'usa', ?2, 30, 90.0)", [d, clicks])?;
         }
         Ok(())
@@ -594,14 +603,26 @@ async fn ai_helper_edits_measures_and_takes_back() {
     };
     let token = json_of(call(&st, Method::POST, "/api/ai/token", None, true).await).await["token"].as_str().unwrap().to_owned();
     assert_eq!(runner(token.clone(), "/api/ai/runner/next", json!({})).await.status(), StatusCode::UNAUTHORIZED, "switched off");
+    // a round of a helper that is off plans nothing
+    ai::round(&st).await;
+    assert_eq!(json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await["jobs"], json!([]));
     let v = json_of(call(&st, Method::POST, "/api/ai", Some(json!({ "enabled": true, "runner": "http://127.0.0.1:1/" })), true).await).await;
-    assert_eq!((&v["enabled"], &v["auto"], &v["hasToken"], &v["runner"]), (&json!(true), &json!(true), &json!(true), &json!("http://127.0.0.1:1")));
+    assert_eq!((&v["enabled"], &v["auto"], &v["hasToken"], &v["runner"]), (&json!(true), &json!(false), &json!(true), &json!("http://127.0.0.1:1")), "edits wait for a person at first");
+    call(&st, Method::POST, "/api/ai", Some(json!({ "auto": true })), true).await;
     assert_eq!(runner("wrong".into(), "/api/ai/runner/next", json!({})).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(json_of(call(&st, Method::POST, "/api/ai/check", None, true).await).await["open"], false);
 
-    // the article gets into work: one task of a site at a time
-    assert!(ai::plan(&st, 1, "demo").await.unwrap().is_ok());
+    // the hourly round finds the site and takes the one article that may be touched: not the
+    // new one, not the one clicked as its place gives, not the one with too few clicks to tell
+    ai::round(&st).await;
+    let v = json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await;
+    assert_eq!(v["jobs"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!((&v["jobs"][0]["path"], &v["jobs"][0]["state"]), (&json!("/guides/slow/"), &json!("write")));
+    // one task of a site at a time
     assert!(ai::plan(&st, 1, "demo").await.unwrap().unwrap_err().contains("уже в работе"));
+    // a page nobody clicked before or after an edit: no verdict, whatever its impressions
+    let e = gsc::for_ai(&st, 1, "demo", move |c, row| gsc::report::ai_effect(c, row, "/guides/new/", last - 20, &[])).await.unwrap();
+    assert_eq!((&e["verdict"], &e["days"]), (&json!("unclear"), &json!(18)));
     let task = json_of(runner(token.clone(), "/api/ai/runner/next", json!({ "engines": ["claude", "codex"] })).await).await;
     assert_eq!(task["stage"], "write");
     let prompt = task["prompt"].as_str().unwrap();
@@ -644,6 +665,8 @@ async fn ai_helper_edits_measures_and_takes_back() {
     assert_eq!(held.lock().unwrap().0["title"], "Fix a slow PDF online — free");
     // and the article rests
     assert!(ai::plan(&st, 1, "demo").await.unwrap().unwrap_err().contains("отдыхают"));
+    ai::round(&st).await;
+    assert_eq!(json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await["jobs"].as_array().unwrap().len(), 1);
 
     // a manager sees the edits but does not rule the helper
     let res = call(&st, Method::POST, &format!("/api/ai/job/{id}/undo"), None, true).await;
