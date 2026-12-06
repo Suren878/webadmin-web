@@ -10,6 +10,7 @@
 	import Icon, { I } from '../components/Icon.svelte';
 	import GoogleSettings from './seo/GoogleSettings.svelte';
 	import People from './People.svelte';
+	import AiSettings from './AiSettings.svelte';
 
 	/** @type {{ part?: string }} */
 	let { part = '' } = $props();
@@ -178,6 +179,8 @@
 	<GoogleSettings focus={part === 'google'} />
 
 	<People />
+
+	<AiSettings />
 	{/if}
 
 	<section class="panel" id="keys">

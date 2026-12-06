@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""The AI helper's runner: gives WebAdmin's tasks to the AI programs installed on this computer.
+
+WebAdmin itself runs no model. This script, on a computer that has Claude Code, Codex or Gemini
+CLI signed in, asks WebAdmin for a task (a prompt), gives it to a model and returns the answer.
+A model gets the prompt on standard input in an empty folder, with its tools switched off where
+the program lets: it only writes text. What happens with the text WebAdmin decides.
+
+    ai-runner.py once            take tasks until there are none (for a timer, once an hour)
+    ai-runner.py serve [PORT]    the same, and listen on a port (8788) so that WebAdmin can
+                                 check it and wake it: GET /health, POST /wake
+
+Settings, from the environment (or the file named in AI_RUNNER_ENV, lines NAME=value):
+    WEBADMIN_URL   the admin's address, with its path: https://example.com/webadmin
+    AI_TOKEN       the runner's key, from the admin's settings (AI helper)
+    AI_ENGINES     which programs to use and in what order: claude,codex,gemini (by default
+                   every one that is installed)
+    AI_CMD_CLAUDE, AI_CMD_CODEX, AI_CMD_GEMINI   another command line for a program
+    AI_TIMEOUT     seconds a model may take for one answer (600)
+
+Python 3.8+, nothing to install.
+"""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# The prompt comes on standard input; the answer is what the program prints.
+COMMANDS = {
+    "claude": 'claude -p --tools "" --output-format text',
+    "codex": "codex exec --skip-git-repo-check --sandbox read-only -",
+    "gemini": "gemini",
+}
+MAX_TASKS = 12
+lock = threading.Lock()
+last_run = 0.0
+
+
+def settings():
+    path = os.environ.get("AI_RUNNER_ENV")
+    if path and os.path.isfile(path):
+        for line in open(path, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def engines():
+    wanted = [e.strip() for e in os.environ.get("AI_ENGINES", "").split(",") if e.strip()] or list(COMMANDS)
+    return [e for e in wanted if e in COMMANDS and shutil.which(shlex.split(command(e))[0])]
+
+
+def command(engine):
+    return os.environ.get("AI_CMD_" + engine.upper()) or COMMANDS[engine]
+
+
+def ask(engine, prompt):
+    """The model's answer to a prompt, in an empty folder of its own."""
+    with tempfile.TemporaryDirectory(prefix="ai-runner-") as folder:
+        r = subprocess.run(shlex.split(command(engine)), input=prompt, capture_output=True, text=True, cwd=folder,
+                           timeout=int(os.environ.get("AI_TIMEOUT", "600")))
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "").strip()[-300:] or "exit %d" % r.returncode)
+    return r.stdout
+
+
+def call(path, body):
+    base = os.environ.get("WEBADMIN_URL", "").rstrip("/")
+    req = urllib.request.Request(base + "/api/ai/runner/" + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + os.environ.get("AI_TOKEN", ""), "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as res:
+        return json.loads(res.read() or b"null") if res.status == 200 else None
+
+
+def once():
+    """Takes tasks until there are none; one run at a time."""
+    global last_run
+    if not lock.acquire(blocking=False):
+        return "уже работает"
+    try:
+        last_run = time.time()
+        have = engines()
+        if not have:
+            return "на этом компьютере нет ни claude, ни codex, ни gemini"
+        done = 0
+        for _ in range(MAX_TASKS):
+            task = call("next", {"engines": have})
+            if not task:
+                break
+            # a check is read by another model than the one that wrote, where there is one
+            order = [e for e in have if e != task.get("avoid")] or have
+            if task["stage"] == "write":
+                order = order[done % len(order):] + order[:done % len(order)]
+            answer = {"id": task["id"], "stage": task["stage"], "engine": order[0]}
+            try:
+                answer["output"] = ask(order[0], task["prompt"])
+            except Exception as e:  # the model did not answer: WebAdmin is told why
+                answer["error"] = str(e)[:300]
+            state = (call("done", answer) or {}).get("state", "?")
+            print("task %s (%s) by %s: %s" % (task["id"], task["stage"], order[0], state), flush=True)
+            done += 1
+        return "заданий: %d" % done
+    except urllib.error.HTTPError as e:
+        return "WebAdmin ответил %d: %s" % (e.code, e.read().decode("utf-8", "replace")[:200])
+    except Exception as e:
+        return "не получилось: %s" % e
+    finally:
+        lock.release()
+
+
+class Door(BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"ok": True, "engines": engines()})
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        # a knock only starts what the timer would start anyway, and not more often than once a minute
+        if self.path == "/wake":
+            if time.time() - last_run > 60:
+                threading.Thread(target=lambda: print(once(), flush=True), daemon=True).start()
+            self.reply(200, {"ok": True})
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    settings()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "once"
+    if not os.environ.get("WEBADMIN_URL") or not os.environ.get("AI_TOKEN"):
+        sys.exit("WEBADMIN_URL and AI_TOKEN are needed (see the top of this file)")
+    if mode == "once":
+        print(once())
+    elif mode == "serve":
+        port = int(sys.argv[2]) if len(sys.argv) > 2 else 8788
+        print("listening on %d; models here: %s" % (port, ", ".join(engines()) or "none"), flush=True)
+        threading.Thread(target=lambda: print(once(), flush=True), daemon=True).start()
+        ThreadingHTTPServer((os.environ.get("AI_RUNNER_HOST", "0.0.0.0"), port), Door).serve_forever()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

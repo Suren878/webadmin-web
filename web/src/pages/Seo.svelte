@@ -20,6 +20,8 @@
 	import Indexing from './seo/Indexing.svelte';
 	import Changes from './seo/Changes.svelte';
 	import Audit from './seo/Audit.svelte';
+	import Ai from './seo/Ai.svelte';
+	import Helper from './seo/Helper.svelte';
 	import PageDetail from './seo/PageDetail.svelte';
 
 	/** @type {{ site: any }} */
@@ -38,6 +40,8 @@
 		{ id: 'queries', label: 'Запросы' },
 		{ id: 'pages', label: 'Страницы' },
 		{ id: 'index', label: 'Индексация' },
+		{ id: 'ai', label: 'ИИ' },
+		{ id: 'helper', label: 'Помощник' },
 		{ id: 'changes', label: 'Правки' },
 		{ id: 'audit', label: 'Аудит' }
 	];
@@ -174,7 +178,7 @@
 				</div>
 			{/if}
 		</div>
-		{#if mine?.last && usesGoogle && (tab !== 'index' || pagePath)}
+		{#if (mine?.last && usesGoogle && (tab !== 'index' || pagePath)) || (tab === 'ai' && !pagePath)}
 			<div class="seg periods" role="tablist" aria-label="Период">
 				{#each SEO_PERIODS as p (p.days)}
 					<button class:on={days === p.days} onclick={() => setQuery({ days: p.days === 28 ? null : p.days }, { replace: false })}><span class="long">{p.label}</span><span class="short">{p.short}</span></button>
@@ -233,6 +237,10 @@
 		<Indexing {site} />
 	{:else if tab === 'changes'}
 		<Changes {site} />
+	{:else if tab === 'ai'}
+		<Ai {site} {days} />
+	{:else if tab === 'helper'}
+		<Helper {site} />
 	{:else if tab === 'audit'}
 		<Audit {site} />
 	{:else}

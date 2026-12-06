@@ -1,0 +1,19 @@
+# The AI helper's runner as a service: takes WebAdmin's tasks once an hour and listens on a port
+# so that WebAdmin can wake it and check it. Put ai-runner.py in /opt/webadmin and the settings
+# (WEBADMIN_URL, AI_TOKEN) in /etc/webadmin/ai-runner.env; run it as the user whose claude,
+# codex or gemini is signed in.
+#   sudo cp deploy/ai-runner.service deploy/ai-runner.timer /etc/systemd/system/
+#   sudo systemctl enable --now ai-runner.service ai-runner.timer
+[Unit]
+Description=WebAdmin AI helper runner
+After=network-online.target
+
+[Service]
+User=webadmin
+Environment=AI_RUNNER_ENV=/etc/webadmin/ai-runner.env
+ExecStart=/usr/bin/python3 /opt/webadmin/ai-runner.py serve 8788
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

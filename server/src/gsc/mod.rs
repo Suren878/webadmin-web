@@ -7,7 +7,7 @@
 
 mod countries;
 pub mod google;
-mod report;
+pub mod report;
 mod sync;
 
 use std::{
@@ -649,6 +649,20 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
     }
 }
 
+/// For the AI helper: the site as Google's data knows it, with a reading of that data.
+pub async fn for_ai<T: Send + 'static>(st: &Shared, server: i64, site: &str, f: impl FnOnce(&rusqlite::Connection, &SiteRow) -> rusqlite::Result<T> + Send + 'static) -> Option<T> {
+    let (st2, key) = (st.clone(), key_of(server, site));
+    blocking(move || {
+        st2.gsc.store.read(|c| {
+            let Some(row) = read_site(c, &key)? else { return Ok(None) };
+            f(c, &row).map(Some)
+        })
+    })
+    .await
+    .ok()?
+    .ok()?
+}
+
 /// `GET /api/gsc/{server}/{site}?days=28&lang=&country=&device=&route=&q=&parts=` — totals,
 /// days, pages, queries, countries, devices and languages.
 pub async fn report(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>, Query(p): Query<Params>) -> Response {
@@ -693,6 +707,10 @@ pub fn start(st: Shared) {
                 let st2 = st.clone();
                 if let Err(e) = tokio::spawn(async move { crate::seo::auto(&st2).await }).await {
                     eprintln!("seo: the daily walks failed: {e}");
+                }
+                let st2 = st.clone();
+                if let Err(e) = tokio::spawn(async move { crate::ai::hourly(&st2).await }).await {
+                    eprintln!("ai: the hourly round failed: {e}");
                 }
             }
             tokio::time::sleep(Duration::from_secs(15 * 60)).await;

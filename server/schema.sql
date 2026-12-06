@@ -29,3 +29,15 @@ CREATE INDEX IF NOT EXISTS notes_by_site ON notes (server, site, at);
 
 -- The Google service account that reads Search Console (its JSON key), one row.
 CREATE TABLE IF NOT EXISTS google (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL, email TEXT NOT NULL, added TEXT NOT NULL);
+
+-- The AI helper (src/ai.rs). `ai`: whether it works, whether it puts checked edits on the sites
+-- by itself, the hash of its runner's key, the runner's address (when the admin can reach it) and
+-- when the runner last came, with the models it has.
+CREATE TABLE IF NOT EXISTS ai (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 1, token BLOB, runner TEXT NOT NULL DEFAULT '', seen INTEGER, engines TEXT NOT NULL DEFAULT '');
+-- Its tasks, one per edit of an article: `state` goes write → review → ready → applied →
+-- kept | reverted (or rejected, failed); `before` and `after` are the texts (JSON), `input` what
+-- the model was given, `effect` what followed (JSON), times in unix seconds.
+CREATE TABLE IF NOT EXISTS ai_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, article INTEGER NOT NULL, lang TEXT NOT NULL, path TEXT NOT NULL,
+  input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
+  created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT);
+CREATE INDEX IF NOT EXISTS ai_jobs_by_site ON ai_jobs (server, site, id);

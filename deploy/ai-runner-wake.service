@@ -1,0 +1,6 @@
+[Unit]
+Description=Knock on the WebAdmin AI helper runner
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS -X POST -m 10 http://127.0.0.1:8788/wake

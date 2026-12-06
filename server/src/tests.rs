@@ -14,7 +14,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{AppState, Shared, auth, db, gsc, router, seo};
+use crate::{AppState, Shared, ai, auth, db, gsc, router, seo};
 
 const KEY: &str = "site-server-key-0123456789abcdef";
 
@@ -541,4 +541,111 @@ async fn notes_on_the_charts() {
     assert_eq!(as_session(&st, &admin, Method::DELETE, &format!("/api/marks/note/{admin_note}"), None).await.status(), StatusCode::OK);
     assert!(list(admin, String::new()).await.is_empty());
     assert_eq!(call(&st, Method::GET, "/api/marks/9/pdf", None, false).await.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A site server with one published article, whose text the test can read back.
+async fn article_server() -> (SocketAddr, Arc<std::sync::Mutex<(Value, String)>>) {
+    let text = json!({ "title": "Fix a slow PDF online — free", "description": "A slow PDF opens fast again: make it lighter in the browser, nothing is uploaded.",
+        "h1": "Fix a slow PDF", "lead": "Drop the file.", "body": format!("## Why {{#why}}\n\n{{{{tool}}}}\n\n{}", "Text. ".repeat(60)), "faq_items": [{ "q": "Is it free?", "a": "Yes." }] });
+    let held = Arc::new(std::sync::Mutex::new((text, String::new())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (h1, h2) = (held.clone(), held.clone());
+    let app = Router::new()
+        .route("/admin/api/sites", get(|| async { Json(json!({ "sites": [] })) }))
+        .route("/admin/api/articles/7", get(move || async move { Json(json!({ "article": { "id": 7, "status": "published" }, "texts": { "en": h1.lock().unwrap().0 } })) }))
+        .route(
+            "/admin/api/articles/7/texts/en",
+            axum::routing::post(move |h: HeaderMap, Json(v): Json<Value>| async move {
+                let mut t = v["text"].clone();
+                t["faq_items"] = t["faq"].take();
+                *h2.lock().unwrap() = (t, h.get("x-admin-user").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned());
+                Json(json!({ "ok": true }))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, held)
+}
+
+#[tokio::test]
+async fn ai_helper_edits_measures_and_takes_back() {
+    let st = state();
+    let (addr, held) = article_server().await;
+    st.db.with(|c| c.execute("INSERT INTO servers (name, url, key, created) VALUES ('Demo', ?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![format!("http://{addr}"), KEY])).unwrap();
+    // Google's data: an article shown 40 times a day at the third place and clicked twice, that
+    // lost its clicks eighteen days ago; and the rest of the site, steady
+    let last = gsc::today() - 1;
+    st.gsc.store.with(|c| {
+        c.execute("INSERT INTO sites (site, property, origin, langs, default_lang, articles, first, last) VALUES ('1/demo', 'sc-domain:demo.test', 'https://demo.test', '[\"en\"]', 'en', '{\"/guides/slow/\": 7}', ?1, ?2)", [last - 59, last])?;
+        for d in (last - 59)..=last {
+            let clicks = if d > last - 18 { 0 } else { 2 };
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/slow/', 'usa', 'DESKTOP', ?2, 40, 120.0)", [d, clicks])?;
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/', 'usa', 'DESKTOP', 10, 100, 200.0)", [d])?;
+            c.execute("INSERT INTO queries VALUES ('1/demo', ?1, 'fix slow pdf', '/guides/slow/', 'usa', ?2, 30, 90.0)", [d, clicks])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // off until switched on; the runner comes with its own key
+    let runner = |token: String, path: &'static str, body: Value| {
+        let st = st.clone();
+        async move { raw(&st, Method::POST, "localhost", path, &[("authorization", &format!("Bearer {token}")), ("content-type", "application/json")], &body.to_string()).await }
+    };
+    let token = json_of(call(&st, Method::POST, "/api/ai/token", None, true).await).await["token"].as_str().unwrap().to_owned();
+    assert_eq!(runner(token.clone(), "/api/ai/runner/next", json!({})).await.status(), StatusCode::UNAUTHORIZED, "switched off");
+    let v = json_of(call(&st, Method::POST, "/api/ai", Some(json!({ "enabled": true, "runner": "http://127.0.0.1:1/" })), true).await).await;
+    assert_eq!((&v["enabled"], &v["auto"], &v["hasToken"], &v["runner"]), (&json!(true), &json!(true), &json!(true), &json!("http://127.0.0.1:1")));
+    assert_eq!(runner("wrong".into(), "/api/ai/runner/next", json!({})).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(call(&st, Method::POST, "/api/ai/check", None, true).await).await["open"], false);
+
+    // the article gets into work: one task of a site at a time
+    assert!(ai::plan(&st, 1, "demo").await.unwrap().is_ok());
+    assert!(ai::plan(&st, 1, "demo").await.unwrap().unwrap_err().contains("уже в работе"));
+    let task = json_of(runner(token.clone(), "/api/ai/runner/next", json!({ "engines": ["claude", "codex"] })).await).await;
+    assert_eq!(task["stage"], "write");
+    let prompt = task["prompt"].as_str().unwrap();
+    assert!(prompt.contains("fix slow pdf") && prompt.contains("Fix a slow PDF online") && prompt.contains("https://demo.test/guides/slow/"), "{prompt}");
+    let id = task["id"].as_i64().unwrap();
+    // taken: not given out twice
+    assert_eq!(runner(token.clone(), "/api/ai/runner/next", json!({})).await.status(), StatusCode::NO_CONTENT);
+
+    // the writer's edit passes the rules and waits for the second reader, of another engine
+    let edit = json!({ "hypothesis": "В заголовке нет обещания скорости", "title": "Fix a slow PDF online: opens fast again", "faq": [{ "q": "Is it free?", "a": "Yes." }, { "q": "Why is my PDF slow?", "a": "It is heavy." }] });
+    let done = json_of(runner(token.clone(), "/api/ai/runner/done", json!({ "id": id, "stage": "write", "engine": "claude", "output": format!("```json\n{edit}\n```") })).await).await;
+    assert_eq!(done["state"], "review");
+    assert_eq!(held.lock().unwrap().0["title"], "Fix a slow PDF online — free", "nothing on the site yet");
+    let task = json_of(runner(token.clone(), "/api/ai/runner/next", json!({})).await).await;
+    assert_eq!((&task["stage"], &task["avoid"]), (&json!("review"), &json!("claude")));
+    assert!(task["prompt"].as_str().unwrap().contains("opens fast again"));
+    let done = json_of(runner(token.clone(), "/api/ai/runner/done", json!({ "id": id, "stage": "review", "engine": "codex", "output": "{\"ok\": true, \"problems\": \"\"}" })).await).await;
+    assert_eq!(done["state"], "applied");
+    {
+        let h = held.lock().unwrap();
+        assert_eq!(h.0["title"], "Fix a slow PDF online: opens fast again");
+        assert_eq!(h.0["faq_items"].as_array().unwrap().len(), 2);
+        assert_eq!(h.0["body"].as_str().unwrap().matches("{{tool}}").count(), 1, "what was not changed is kept");
+        assert_eq!(percent_encoding::percent_decode_str(&h.1).decode_utf8().unwrap(), "ИИ-помощник");
+    }
+    // an answer for a stage that has passed is refused
+    assert_eq!(runner(token.clone(), "/api/ai/runner/done", json!({ "id": id, "stage": "review", "output": "{\"ok\": true}" })).await.status(), StatusCode::CONFLICT);
+
+    // just applied: too early to judge, the edit stays
+    ai::judge(&st).await;
+    let v = json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await;
+    assert_eq!((&v["jobs"][0]["state"], &v["jobs"][0]["verdict"], &v["totals"]["watched"]), (&json!("applied"), &json!("early"), &json!(1)));
+    assert_eq!(v["jobs"][0]["changes"]["title"]["before"], "Fix a slow PDF online — free");
+    assert!(v["jobs"][0]["changes"]["body"].is_null());
+    // twenty days on the page has lost its clicks while the site kept its own: taken back
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET applied = applied - 20 * 86400", [])).unwrap();
+    ai::judge(&st).await;
+    let v = json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await;
+    assert_eq!((&v["jobs"][0]["state"], &v["jobs"][0]["verdict"], &v["totals"]["reverted"]), (&json!("reverted"), &json!("worse"), &json!(1)));
+    assert_eq!(held.lock().unwrap().0["title"], "Fix a slow PDF online — free");
+    // and the article rests
+    assert!(ai::plan(&st, 1, "demo").await.unwrap().unwrap_err().contains("отдыхают"));
+
+    // a manager sees the edits but does not rule the helper
+    let res = call(&st, Method::POST, &format!("/api/ai/job/{id}/undo"), None, true).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "nothing to undo any more");
 }

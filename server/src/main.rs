@@ -6,6 +6,7 @@
 //! is under `/api/`. All of it can live under a path (`BASE_PATH=/webadmin`): then the admin
 //! opens at `https://pdfmx.com/webadmin/`, next to the site. API keys never leave this server.
 
+mod ai;
 mod auth;
 mod db;
 mod gsc;
@@ -251,6 +252,12 @@ pub fn router(state: Shared) -> Router {
         .route("/api/seo", get(seo::summary))
         .route("/api/seo/{server}/{site}", get(seo::get_report))
         .route("/api/seo/{server}/{site}/run", post(seo::run))
+        .route("/api/ai", get(ai::status).merge(admin(post(ai::update))))
+        .route("/api/ai/token", admin(post(ai::new_token)))
+        .route("/api/ai/check", admin(post(ai::check)))
+        .route("/api/ai/jobs/{server}/{site}", get(ai::jobs))
+        .route("/api/ai/plan/{server}/{site}", admin(post(ai::plan_now)))
+        .route("/api/ai/job/{id}/{act}", admin(post(ai::act)))
         .route("/api/gsc", get(gsc::status))
         .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
         .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))
@@ -272,6 +279,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/auth/new", post(auth::new_key))
         .route("/api/auth/invite", post(auth::invite_info))
         .route("/api/auth/logout", post(auth::logout))
+        // the AI helper's runner, with its own key
+        .route("/api/ai/runner/next", post(ai::next))
+        .route("/api/ai/runner/done", post(ai::done))
         .merge(private)
         .route("/api/{*rest}", any(|| async { util::error(StatusCode::NOT_FOUND, "нет такого адреса") }))
         // the page: built files, and index.html for every address of the page's own router

@@ -78,6 +78,12 @@ struct PageInfo {
     links: Vec<String>,
     jsonld_errors: usize,
     http_assets: usize,
+    /// the `@type`s of the page's structured data
+    schema: Vec<String>,
+    /// headings that are questions
+    questions: usize,
+    /// `dateModified` of the structured data (or `article:modified_time`), as written
+    modified: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -149,11 +155,92 @@ fn read_page(body: &str, url: &Url) -> PageInfo {
         }
     }
     for e in doc.select(sel("script[type='application/ld+json']")) {
-        if serde_json::from_str::<Value>(&e.text().collect::<String>()).is_err() {
-            p.jsonld_errors += 1;
+        match serde_json::from_str::<Value>(&e.text().collect::<String>()) {
+            Ok(v) => schema_of(&v, &mut p, 0),
+            Err(_) => p.jsonld_errors += 1,
         }
     }
+    if p.modified.is_none() {
+        p.modified = attr("meta[property='article:modified_time']", "content");
+    }
+    p.questions = doc.select(sel("h2, h3, summary, dt")).filter(|e| text(*e).ends_with('?')).count();
     p
+}
+
+/// The types and the date of a block of structured data, through `@graph` and nested things.
+fn schema_of(v: &Value, p: &mut PageInfo, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| schema_of(x, p, depth + 1)),
+        Value::Object(o) => {
+            let types: Vec<&str> = match o.get("@type") {
+                Some(Value::String(t)) => vec![t],
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            for t in types {
+                if !p.schema.iter().any(|x| x == t) && p.schema.len() < 30 {
+                    p.schema.push(t.to_owned());
+                }
+            }
+            if p.modified.is_none()
+                && let Some(d) = o.get("dateModified").and_then(Value::as_str)
+            {
+                p.modified = Some(d.to_owned());
+            }
+            o.values().filter(|x| x.is_array() || x.is_object()).for_each(|x| schema_of(x, p, depth + 1));
+        }
+        _ => {}
+    }
+}
+
+/// The robots AI services answer people with (their search index, and the fetch at the moment
+/// of a question). Closing them takes the site out of those answers; the training robots
+/// (GPTBot, ClaudeBot, Google-Extended) are another matter and a site's own choice.
+const AI_ROBOTS: &[&str] = &["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Perplexity-User"];
+
+/// Which of `AI_ROBOTS` robots.txt closes the whole site to: by a group of its own, or by `*`
+/// when it has none.
+fn ai_closed(txt: &str) -> Vec<&'static str> {
+    // groups: the names of a run of User-agent lines, then their rules
+    let mut groups: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut naming = false;
+    for line in txt.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        match k.as_str() {
+            "user-agent" => {
+                if !naming {
+                    groups.push((Vec::new(), false));
+                }
+                naming = true;
+                if let Some(g) = groups.last_mut() {
+                    g.0.push(v.to_ascii_lowercase());
+                }
+            }
+            "disallow" | "allow" => {
+                naming = false;
+                if k == "disallow" && v == "/"
+                    && let Some(g) = groups.last_mut()
+                {
+                    g.1 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let closed = |name: &str| groups.iter().filter(|g| g.0.iter().any(|n| n == name)).map(|g| g.1).reduce(|a, b| a || b);
+    AI_ROBOTS.iter().copied().filter(|r| closed(&r.to_ascii_lowercase()).or_else(|| closed("*")).unwrap_or(false)).collect()
+}
+
+/// The year and month of a date as written (`2025-03-…`), in months since year 0.
+fn months_of(date: &str) -> Option<i64> {
+    let mut it = date.get(..7)?.split('-');
+    let (y, m): (i64, i64) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    (1..=12).contains(&m).then_some(y * 12 + m - 1)
 }
 
 async fn fetch(client: reqwest::Client, url: String, parse: bool) -> (String, Fetched) {
@@ -381,6 +468,10 @@ fn about(code: &str) -> (&'static str, &'static str, &'static str) {
         "not_in_sitemap" => ("notice", "Страницы не в карте сайта", "Страница открывается и индексируется, но её нет в sitemap.xml."),
         "img_alt" => ("notice", "Картинки без alt", "У картинок нет текстового описания (alt)."),
         "og_missing" => ("notice", "Нет картинки или заголовка для соцсетей", "Без og:title и og:image ссылка в соцсетях и мессенджерах выглядит пустой."),
+        "ai_closed" => ("warning", "Сайт закрыт для ИИ-поиска", "robots.txt запрещает весь сайт роботам, через которых ChatGPT, Claude и Perplexity находят и читают страницы для ответов: в их ответы сайт не попадёт."),
+        "schema_missing" => ("notice", "Нет структурированных данных", "На странице нет JSON-LD: поисковикам и ИИ труднее понять, что это (инструмент, статья, инструкция)."),
+        "faq_no_schema" => ("notice", "Вопросы без разметки FAQ", "На странице есть вопросы и ответы, но нет разметки FAQPage: ответ на вопрос труднее взять готовым."),
+        "date_old" => ("notice", "Давно не обновлялись", "Страница называет дату обновления старше полутора лет: на свежие вопросы поиск и ИИ предпочитают свежие страницы."),
         "jsonld_invalid" => ("error", "Ошибка в структурированных данных", "JSON-LD на странице не разбирается: поисковик его не прочтёт."),
         "http_assets" => ("warning", "Ресурсы по http://", "Картинки по незащищённому адресу на странице по https."),
         "slow" => ("notice", "Медленные страницы", "Страница отвечала дольше 1,5 секунды."),
@@ -416,6 +507,10 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
             sitemaps = s.iter().filter_map(|u| w.own(u)).collect();
             if s.is_empty() {
                 issue(&mut issues, "robots_no_sitemap", &format!("{}/robots.txt", w.site.origin), "");
+            }
+            let closed = ai_closed(txt);
+            if !closed.is_empty() {
+                issue(&mut issues, "ai_closed", &format!("{}/robots.txt", w.site.origin), closed.join(", "));
             }
         }
         _ => issue(&mut issues, "no_robots", &format!("{}/robots.txt", w.site.origin), robots.as_ref().map_or("не ответил".to_owned(), |r| format!("ответ {}", r.0))),
@@ -617,6 +712,7 @@ fn check_all(w: &Walk, issues: &mut Vec<Issue>, externals: &HashMap<String, Fetc
     let mut urls: Vec<&String> = w.results.keys().collect();
     urls.sort();
     let multi_lang = w.site.languages.len() > 1;
+    let this_month = months_of(&crate::util::rfc3339(crate::util::now_secs())).unwrap_or(0);
     let mut titles: HashMap<(String, String), Vec<&String>> = HashMap::new();
     let mut descs: HashMap<(String, String), Vec<&String>> = HashMap::new();
     for url in &urls {
@@ -669,6 +765,20 @@ fn check_all(w: &Walk, issues: &mut Vec<Issue>, externals: &HashMap<String, Fetc
         }
         if h.lang.is_none() {
             issue(issues, "lang_missing", url, "");
+        }
+        if !noindex && h.canonical.as_deref().is_none_or(|c| c == *url) {
+            if h.schema.is_empty() && h.jsonld_errors == 0 {
+                issue(issues, "schema_missing", url, "");
+            }
+            if h.questions >= 2 && !h.schema.iter().any(|t| t == "FAQPage" || t == "QAPage") {
+                issue(issues, "faq_no_schema", url, format!("вопросов на странице: {}", h.questions));
+            }
+            if let Some(d) = &h.modified
+                && let Some(m) = months_of(d)
+                && this_month - m >= 18
+            {
+                issue(issues, "date_old", url, format!("обновлялась {}", d.get(..10).unwrap_or(d)));
+            }
         }
         if noindex {
             continue;
@@ -1084,5 +1194,24 @@ mod tests {
         assert_eq!(p.links, vec!["https://x.com/ru/y/".to_owned(), "https://other.example/p".to_owned()]);
         assert_eq!(p.jsonld_errors, 1);
         assert!(p.og_title && !p.og_image);
+    }
+
+    #[test]
+    fn for_ai() {
+        let html = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+            {"@type":["WebApplication","SoftwareApplication"],"name":"x"},{"@type":"Article","dateModified":"2024-02-10T10:00:00Z","author":{"@type":"Organization"}}]}</script></head>
+            <body><h2>Это безопасно?</h2><h2>Как сжать</h2><details><summary>Сколько стоит?</summary>0</details></body></html>"#;
+        let p = read_page(html, &Url::parse("https://x.com/").unwrap());
+        assert_eq!(p.schema, ["WebApplication", "SoftwareApplication", "Article", "Organization"]);
+        assert_eq!(p.questions, 2);
+        assert_eq!(p.modified.as_deref(), Some("2024-02-10T10:00:00Z"));
+        assert_eq!(months_of("2026-12-06").unwrap() - months_of("2024-02-10T10").unwrap(), 34);
+        assert_eq!(months_of("вчера"), None);
+
+        // a group of its own wins over `*`; several names share a group's rules
+        assert!(ai_closed("User-agent: *\nDisallow: /admin\n").is_empty());
+        assert_eq!(ai_closed("User-agent: *\nDisallow: /\n").len(), AI_ROBOTS.len());
+        assert_eq!(ai_closed("User-agent: GPTBot\nUser-agent: OAI-SearchBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"), ["OAI-SearchBot"]);
+        assert_eq!(ai_closed("User-agent: *\nDisallow: /\n\nUser-agent: PerplexityBot\nDisallow: /private\n").contains(&"PerplexityBot"), false);
     }
 }

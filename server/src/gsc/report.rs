@@ -1039,6 +1039,121 @@ pub fn changes(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite::R
     Ok(json!({ "connected": true, "items": change_metrics(c, row, &list)? }))
 }
 
+// ---------------------------------------------------------------- for the AI helper
+
+/// An article the AI helper may try to improve: search shows it enough to measure a change, and
+/// it does worse than its place in the results should. Pages that already do well are never here.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Candidate {
+    pub path: String,
+    pub route: String,
+    pub article: i64,
+    /// `snippet`: shown but not clicked; `near`: close to the first results.
+    pub why: &'static str,
+    pub clicks: i64,
+    pub impressions: i64,
+    pub position: f64,
+    pub ctr: f64,
+    pub expected: f64,
+    /// clicks a month the page misses
+    pub gain: f64,
+    /// (search, clicks, impressions, position), the most shown first
+    pub queries: Vec<(String, i64, i64, f64)>,
+}
+
+/// The least a page must be shown in 28 days for a change to it to be measurable.
+pub const AI_MIN_IMPRESSIONS: i64 = 200;
+
+/// The articles worth a try, the most to gain first (the main language's pages only: the text
+/// the helper edits).
+pub fn ai_candidates(c: &Connection, row: &SiteRow) -> rusqlite::Result<Vec<Candidate>> {
+    let Some(last) = last_day(c, row)? else { return Ok(Vec::new()) };
+    let mut pages: HashMap<String, Agg> = HashMap::new();
+    scan_pages(c, &row.site, last - 27, last, "", "", |_, page, _, _, cl, im, pos| pages.entry(page.to_owned()).or_default().add(cl, im, pos))?;
+    let curve = Curve::of(pages.values());
+    let mut list: Vec<Candidate> = Vec::new();
+    for (path, a) in &pages {
+        let (lang, route) = row.split(path);
+        let Some(&article) = row.articles.get(&route) else { continue };
+        if lang != row.default_lang || a.impressions < AI_MIN_IMPRESSIONS {
+            continue;
+        }
+        let (pos, ctr) = (a.position(), a.ctr());
+        let expected = curve.at(pos);
+        let why = if ctr < expected * 0.7 {
+            "snippet"
+        } else if (3.5..=20.0).contains(&pos) {
+            "near"
+        } else {
+            continue;
+        };
+        // not clicked: what the expected share would bring; near the top: what three places up would
+        let gain = if why == "snippet" { a.impressions as f64 * (expected - ctr) } else { a.impressions as f64 * (curve.at((pos - 3.0).max(1.0)) - ctr).max(0.0) };
+        list.push(Candidate { path: path.clone(), route, article, why, clicks: a.clicks, impressions: a.impressions, position: r1(pos), ctr: r4(ctr), expected: r4(expected), gain: r1(gain * 30.0 / 28.0), queries: Vec::new() });
+    }
+    list.sort_by(|a, b| b.gain.total_cmp(&a.gain).then_with(|| a.path.cmp(&b.path)));
+    list.truncate(40);
+    for cand in &mut list {
+        let mut by: HashMap<String, Agg> = HashMap::new();
+        scan_queries(c, &row.site, last - 27, last, "", &cand.path, |_, query, _, _, cl, im, pos| by.entry(query.to_owned()).or_default().add(cl, im, pos))?;
+        let mut qs: Vec<_> = by.into_iter().collect();
+        qs.sort_by(|a, b| b.1.impressions.cmp(&a.1.impressions).then_with(|| a.0.cmp(&b.0)));
+        cand.queries = qs.into_iter().take(12).map(|(q, a)| (q, a.clicks, a.impressions, r1(a.position()))).collect();
+    }
+    Ok(list)
+}
+
+/// What followed a change of a page made on `day`: the four weeks before it against the days
+/// after it (the first three left out: Google has to read the page again), next to how the rest
+/// of the site did over the same days — a site that grew or fell as a whole is not the change's
+/// doing. `verdict`: `early` (too soon to tell), `better`, `same`, `worse`.
+pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64) -> rusqlite::Result<Value> {
+    let Some(last) = last_day(c, row)? else { return Ok(json!({ "verdict": "early", "days": 0 })) };
+    let (b0, b1, a0, a1) = (day - 28, day - 1, day + 3, (day + 30).min(last));
+    let (mut pb, mut pa, mut cb, mut ca) = (Agg::default(), Agg::default(), Agg::default(), Agg::default());
+    scan_pages(c, &row.site, b0, a1.max(b1), "", "", |d, page, _, _, cl, im, pos| {
+        let before = (b0..=b1).contains(&d);
+        if !before && !(a0..=a1).contains(&d) {
+            return;
+        }
+        match (page == path, before) {
+            (true, true) => pb.add(cl, im, pos),
+            (true, false) => pa.add(cl, im, pos),
+            (false, true) => cb.add(cl, im, pos),
+            (false, false) => ca.add(cl, im, pos),
+        }
+    })?;
+    let days = (a1 - a0 + 1).max(0);
+    let (nb, na) = (28.0, days.max(1) as f64);
+    let (b, a) = (pb.clicks as f64 / nb, pa.clicks as f64 / na);
+    // how the rest of the site moved, when it has clicks enough to say
+    let trend = if cb.clicks >= 28 { ((ca.clicks as f64 / na) / (cb.clicks as f64 / nb)).clamp(0.5, 2.0) } else { 1.0 };
+    let expected = b * trend;
+    let enough = pb.impressions >= 100 && pa.impressions as f64 >= 100.0 * na / 28.0;
+    let (bc, ac) = (pb.ctr(), pa.ctr());
+    let verdict = if days < 7 {
+        "early"
+    } else if enough && a <= expected * 0.5 && expected - a >= 0.5 {
+        // a page that lost half of its clicks is not waited on
+        "worse"
+    } else if days < 14 {
+        "early"
+    } else if (a >= expected * 1.15 && a - expected >= 0.3) || (enough && ac >= bc * 1.2 && a >= expected) {
+        "better"
+    } else if (a <= expected * 0.85 && expected - a >= 0.3) || (enough && ac <= bc * 0.8 && a <= expected) {
+        "worse"
+    } else {
+        "same"
+    };
+    let side = |x: &Agg, n: f64| json!({ "clicks": r1(x.clicks as f64 / n), "impressions": r1(x.impressions as f64 / n), "ctr": r4(x.ctr()), "position": if x.impressions > 0 { Value::from(r1(x.position())) } else { Value::Null } });
+    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&pb, nb), "after": side(&pa, na), "trend": r4(trend), "expected": r1(expected) }))
+}
+
+/// Whether the words of a search are in a title (as the reports judge it).
+pub fn search_in_title(query: &str, title: &str) -> bool {
+    in_title(query, title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
