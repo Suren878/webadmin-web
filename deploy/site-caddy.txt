@@ -1,0 +1,38 @@
+# WebAdmin at https://pdfmx.com/webadmin/: put this into the site's block of its Caddyfile, before
+# what it already does, and wrap that in `handle { … }` (see the example below). The host must be
+# the one in ADMIN_HOST: passkeys work on that domain only.
+#
+#   Caddy in Docker:      reverse_proxy webadmin:8090   (deploy/behind-site.yml joins its network)
+#   Caddy on the server:  reverse_proxy 127.0.0.1:8090  (deploy/on-host.yml opens the port)
+#
+# Then reload Caddy:
+#   in Docker:      docker restart <caddy container>     (picks up a changed Caddyfile)
+#   on the server:  sudo systemctl reload caddy
+
+	@webadmin {
+		host pdfmx.com
+		path /webadmin /webadmin/*
+	}
+	handle @webadmin {
+		reverse_proxy webadmin:8090
+	}
+
+# The whole block, for example:
+#
+# pdfmx.com, tagwipe.com {
+# 	encode zstd gzip
+#
+# 	@webadmin {
+# 		host pdfmx.com
+# 		path /webadmin /webadmin/*
+# 	}
+# 	handle @webadmin {
+# 		reverse_proxy webadmin:8090
+# 	}
+# 	handle {
+# 		reverse_proxy app:8080
+# 	}
+#
+# 	header { … }
+# 	log { … }
+# }

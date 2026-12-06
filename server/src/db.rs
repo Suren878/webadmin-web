@@ -1,4 +1,4 @@
-//! The admin's SQLite (`schema.sql`): passkeys, site servers, last SEO checks.
+//! The admin's SQLite (`schema.sql`): people and their passkeys, site servers, last SEO checks.
 
 use std::{path::Path, sync::Mutex, time::Duration};
 
@@ -35,6 +35,7 @@ impl Db {
         let _ = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0));
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -46,5 +47,60 @@ impl Db {
 
     pub fn checkpoint(&self) {
         let _ = self.with(|c| c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
+    }
+}
+
+/// A database from before the people: every passkey had a holder's name (`keys.person`) and opened
+/// everything. Each name becomes an admin who owns those keys; the user handle stays the one those
+/// keys were made with.
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let cols: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('keys')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|n| n == "person") {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    if !cols.iter().any(|n| n == "owner") {
+        tx.execute_batch("ALTER TABLE keys ADD COLUMN owner INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let holder = "CASE WHEN trim(person) != '' THEN trim(person) ELSE 'Администратор' END";
+    let names: Vec<(String, String)> = tx
+        .prepare(&format!("SELECT {holder}, min(created) FROM keys GROUP BY 1 ORDER BY 2"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, created) in names {
+        tx.execute("INSERT INTO people (name, role, handle, created) VALUES (?1, 'admin', ?2, ?3)", rusqlite::params![name, b"admin".as_slice(), created])?;
+        let id = tx.last_insert_rowid();
+        tx.execute(&format!("UPDATE keys SET owner = ?1 WHERE {holder} = ?2"), rusqlite::params![id, name])?;
+    }
+    tx.execute_batch("ALTER TABLE keys DROP COLUMN person")?;
+    tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    #[test]
+    fn keys_of_before_the_people_become_admins() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, used TEXT);
+             INSERT INTO keys VALUES ('a', x'01', 'pdfmx.com', 'Mac', 'Анна', '2026-01-01', NULL), ('b', x'02', 'pdfmx.com', 'iPhone', 'Анна ', '2026-01-02', NULL),
+                                     ('c', x'03', 'pdfmx.com', 'Ключ', '', '2026-01-03', NULL);",
+        )
+        .unwrap();
+        let db = super::Db::init(c).unwrap();
+        db.with(|c| {
+            let people: Vec<(i64, String, String)> = c.prepare("SELECT id, name, role FROM people ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            assert_eq!(people, vec![(1, "Анна".into(), "admin".into()), (2, "Администратор".into(), "admin".into())]);
+            let owners: Vec<(String, i64)> = c.prepare("SELECT id, owner FROM keys ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            assert_eq!(owners, vec![("a".into(), 1), ("b".into(), 1), ("c".into(), 2)]);
+            let cols: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('keys')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            assert!(!cols.contains(&"person".to_owned()));
+            Ok(())
+        })
+        .unwrap();
+        // a second start changes nothing
+        db.with(|c| super::migrate(c)).unwrap();
     }
 }

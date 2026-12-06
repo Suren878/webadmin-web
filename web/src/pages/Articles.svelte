@@ -1,7 +1,7 @@
 <script>
 	// The articles of a site: search, type, status, what lacks a translation. A row opens the editor.
 	import { serverApi } from '../lib/api.js';
-	import { route, setQuery, query, go } from '../lib/router.svelte.js';
+	import { route, setQuery, query, go, to } from '../lib/router.svelte.js';
 	import { date, ago, num, langName } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
 
@@ -54,7 +54,7 @@
 <div class="page">
 	<header class="page-head">
 		<h1>Статьи</h1>
-		<a class="btn primary" href="/articles/{site.key}/new"><Icon d={I.plus} size={16} stroke={2.2} />Новая статья</a>
+		<a class="btn primary" href={to(`/articles/${site.key}/new`)}><Icon d={I.plus} size={16} stroke={2.2} />Новая статья</a>
 	</header>
 
 	<div class="bar">
@@ -96,7 +96,7 @@
 						{@const stale = Object.values(a.langs).filter((l) => l.state === 'stale').length}
 						<tr class="click" onclick={(e) => !(e.metaKey || e.ctrlKey || e.shiftKey || e.target.closest('a')) && go(`/articles/${site.key}/${a.id}`)}>
 							<td class="t">
-								<a href="/articles/{site.key}/{a.id}" class="ellipsis name">{a.title || a.slug}</a>
+								<a href={to(`/articles/${site.key}/${a.id}`)} class="ellipsis name">{a.title || a.slug}</a>
 								<div class="faint mono ellipsis">{a.slug}{a.tool ? ` · ${a.tool}` : ''}</div>
 							</td>
 							{#if types.length > 1}<td class="muted c-type">{typeTitle(a.type)}</td>{/if}

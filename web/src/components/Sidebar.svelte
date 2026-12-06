@@ -6,7 +6,7 @@
 	// A lit plate slides to the open page. The menu folds into a rail of icons without moving them.
 	import { onMount, tick } from 'svelte';
 	import { app, allSites, loadSeo, loadLive } from '../lib/state.svelte.js';
-	import { route } from '../lib/router.svelte.js';
+	import { route, to } from '../lib/router.svelte.js';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import Icon, { I } from './Icon.svelte';
 
@@ -88,8 +88,8 @@
 <aside class="side" class:mini={mini && !drawer} class:drawer inert={phone && !drawer}>
 	<div class="rail">
 		<div class="brand-row">
-			<a class="brand" href="/" title="Все проекты">
-				<img src="/favicon.svg" alt="" width="30" height="30" />
+			<a class="brand" href={to('/')} title="Все проекты">
+				<img src={to('/favicon.svg')} alt="" width="30" height="30" />
 				<span class="name fade">WebAdmin</span>
 			</a>
 		</div>
@@ -100,14 +100,14 @@
 			<span class="plate" class:shown={plate.shown} class:still={plate.still} style:transform="translateY({plate.y}px)" style:height="{plate.h}px" aria-hidden="true"></span>
 			{#if current}
 				{#each sections as n (n.id)}
-					<a href="/{n.id}/{siteKey}" class="item" class:on={section === n.id} title={mini ? n.label : ''}>
+					<a href={to(`/${n.id}/${siteKey}`)} class="item" class:on={section === n.id} title={mini ? n.label : ''}>
 						<Icon d={n.icon} size={20} stroke={section === n.id ? 2.1 : 1.8} />
 						<span class="text fade">{n.label}</span>
 						{#if n.badge}<span class="badge" class:bad={n.bad} title="{n.badge} — {n.hint}">{n.badge}</span>{/if}
 					</a>
 				{/each}
 			{:else}
-				<a href="/" class="item" class:on={section === ''} title={mini ? 'Обзор' : ''}>
+				<a href={to('/')} class="item" class:on={section === ''} title={mini ? 'Обзор' : ''}>
 					<Icon d={I.home} size={20} stroke={section === '' ? 2.1 : 1.8} />
 					<span class="text fade">Обзор</span>
 				</a>

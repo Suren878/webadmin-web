@@ -1,16 +1,17 @@
 # systemd unit for running without Docker.
-#   cargo build --release (server/), npm ci && npm run build (web/)
+#   cargo build --release (server/), npm ci && BASE_PATH=/webadmin npm run build (web/)
 #   sudo cp server/target/release/webadmin /opt/webadmin/ && sudo cp -r web/dist /opt/webadmin/web
 #   sudo cp deploy/webadmin.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now webadmin
 #   journalctl -u webadmin           # the link that makes the first passkey
+# The proxy forwards https://pdfmx.com/webadmin/* to 127.0.0.1:8090 (deploy/site-caddy.txt).
 [Unit]
-Description=WebAdmin (admin.pdfmx.com)
+Description=WebAdmin (pdfmx.com/webadmin)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 DynamicUser=yes
-Environment=HOST=127.0.0.1 PORT=8090 ADMIN_HOST=admin.pdfmx.com DB_PATH=/var/lib/webadmin/admin.sqlite WEB_DIR=/opt/webadmin/web
+Environment=HOST=127.0.0.1 PORT=8090 ADMIN_HOST=pdfmx.com BASE_PATH=/webadmin DB_PATH=/var/lib/webadmin/admin.sqlite WEB_DIR=/opt/webadmin/web
 ExecStart=/opt/webadmin/webadmin
 Restart=on-failure
 StateDirectory=webadmin

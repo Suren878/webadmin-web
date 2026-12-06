@@ -2,8 +2,10 @@
 	// Every project in one short table: who is on it now, the last 24 hours and the last 30 days
 	// (visitors and target actions, against the period before), and Google's clicks of the last
 	// 28 days where Search Console is connected. A row opens the project.
+	import { saved } from '../lib/saved.js';
+	import { to } from '../lib/router.svelte.js';
 	import { onMount } from 'svelte';
-	import { app, allSites, loadSites, loadGsc, loadSeo } from '../lib/state.svelte.js';
+	import { app, allSites, loadSites, loadGsc, loadSeo, isAdmin } from '../lib/state.svelte.js';
 	import { api, serverApi } from '../lib/api.js';
 	import { tz } from '../lib/period.js';
 	import { num, pct, plural, country, flag, EVENT } from '../lib/format.js';
@@ -35,13 +37,7 @@
 		);
 	}
 
-	const goalOf = (s) => {
-		try {
-			return localStorage.getItem('goal:' + s.key) || 'download';
-		} catch {
-			return 'download';
-		}
-	};
+	const goalOf = (s) => saved.get('goal:' + s.key) || 'download';
 
 	let quietRefresh = false;
 	/** when the 30 days were last asked for: they hardly change in a minute */
@@ -105,15 +101,20 @@
 	</header>
 
 	{#each (app.servers ?? []).filter((s) => s.error) as s (s.id)}
-		<div class="error-box" style="margin-bottom: 12px">Сервер «{s.name}»: {s.error}. <a class="link" href="/settings">Настройки</a></div>
+		<div class="error-box" style="margin-bottom: 12px">Сервер «{s.name}»: {s.error}.{#if isAdmin()} <a class="link" href={to('/settings')}>Настройки</a>{/if}</div>
 	{/each}
 
 	{#if !sites.length}
 		<div class="panel onboarding">
 			<Icon d={I.server} size={28} />
-			<h2>Подключите первый сервер сайтов</h2>
-			<p class="muted">Укажите адрес сервера и его ключ API (ADMIN_API_KEY) — админка найдёт на нём сайты, статьи и посещаемость.</p>
-			<a class="btn primary" href="/settings">Подключить сервер</a>
+			{#if isAdmin()}
+				<h2>Подключите первый сервер сайтов</h2>
+				<p class="muted">Укажите адрес сервера и его ключ API (ADMIN_API_KEY) — админка найдёт на нём сайты, статьи и посещаемость.</p>
+				<a class="btn primary" href={to('/settings')}>Подключить сервер</a>
+			{:else}
+				<h2>Сайтов пока нет</h2>
+				<p class="muted">Серверы сайтов подключает админ — здесь появятся сайты, их статьи и посещаемость.</p>
+			{/if}
 		</div>
 	{:else}
 		<div class="panel list stagger">
@@ -129,7 +130,7 @@
 				{@const d = day[s.key]}
 				{@const m = month[s.key]}
 				{@const check = seoOf(s)}
-				<a class="row site" href="/traffic/{s.key}?period=30d">
+				<a class="row site" href={to(`/traffic/${s.key}?period=30d`)}>
 					<span class="name">
 						<b class="ellipsis">{s.name}</b>
 						<span class="faint ellipsis small">

@@ -1,5 +1,7 @@
-# HTTPS for WebAdmin. The domain must match ADMIN_HOST: passkeys are bound to it.
-admin.pdfmx.com {
+# HTTPS for WebAdmin on a domain of its own (COMPOSE_PROFILES=caddy). The domain comes from
+# ADMIN_HOST in .env: passkeys are bound to it. The admin is at https://<domain>/webadmin/, and
+# the domain's root leads there.
+{$ADMIN_HOST} {
 	encode zstd gzip
 	reverse_proxy webadmin:8090
 

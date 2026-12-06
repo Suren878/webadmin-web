@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# WebAdmin on this server, in one go:
+#
+#   ./install.sh pdfmx.com             the admin at https://pdfmx.com/webadmin/
+#   BASE_PATH=/ ./install.sh admin.example.com    at the root of a domain of its own
+#
+# It looks at what answers HTTPS here (a site's Caddy in Docker, a Caddy on the server, or
+# nothing), writes .env, builds and starts the container and prints the one-time link that makes
+# the first passkey. Run it again after `git pull` to update: the data stays in its volume.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+say() { printf '%s\n' "$*"; }
+die() {
+	printf 'Ошибка: %s\n' "$*" >&2
+	exit 1
+}
+# a value from the .env of an earlier run
+was() { [ -f .env ] && grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
+
+command -v docker >/dev/null 2>&1 || die "нужен Docker: https://docs.docker.com/engine/install/"
+docker compose version >/dev/null 2>&1 || die "нужен Docker Compose v2 (команда «docker compose»)"
+
+domain="${1:-$(was ADMIN_HOST)}"
+if [ -z "$domain" ] && [ -t 0 ]; then
+	read -rp "Домен, на котором будет админка (например pdfmx.com): " domain
+fi
+domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
+[ -n "$domain" ] || die "укажите домен: ./install.sh pdfmx.com"
+base="${BASE_PATH:-$(was BASE_PATH)}"
+base="${base:-/webadmin}"
+base="/$(printf '%s' "$base" | sed -E 's#^/+##; s#/+$##')"
+[ "$base" = "/" ] && shown="" || shown="$base"
+
+# ---- who answers HTTPS on this server ----------------------------------------------------------
+site_caddy="" own_caddy=""
+while read -r name project; do
+	[ -z "$name" ] && continue
+	if [ "$project" = "webadmin" ]; then own_caddy="$name"; else site_caddy="$name" && break; fi
+done < <(docker ps --filter publish=443 --format '{{.Names}} {{.Label "com.docker.compose.project"}}')
+
+host_proxy=""
+if [ -z "$site_caddy" ] && [ -z "$own_caddy" ] && command -v ss >/dev/null 2>&1 && ss -ltnH 'sport = :443' 2>/dev/null | grep -q .; then
+	host_proxy="yes"
+fi
+
+{
+	say "# written by install.sh; run it again to change"
+	say "ADMIN_HOST=$domain"
+	say "BASE_PATH=$base"
+	if [ -n "$site_caddy" ]; then
+		network="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$site_caddy" | awk '{print $1}')"
+		[ -n "$network" ] || die "не нашёл сеть контейнера $site_caddy"
+		say "SITE_NETWORK=$network"
+		say "COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml"
+	elif [ -n "$host_proxy" ]; then
+		say "COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml"
+	else
+		say "COMPOSE_PROFILES=caddy"
+	fi
+} >.env.new
+mv .env.new .env
+
+if [ -n "$site_caddy" ]; then
+	say "HTTPS здесь отвечает Caddy сайтов ($site_caddy): админка встанет за ним, на https://$domain$shown/"
+elif [ -n "$host_proxy" ]; then
+	say "Порт 443 занят прокси на самом сервере: админка будет слушать 127.0.0.1:8090"
+else
+	say "HTTPS здесь никто не отвечает: админка запустит свой Caddy для $domain"
+fi
+
+# ---- build and start ---------------------------------------------------------------------------
+say "Сборка и запуск (первый раз — несколько минут)…"
+docker compose up -d --build --remove-orphans
+
+# ---- the site's Caddy forwards to the admin ----------------------------------------------------
+# What to add to that Caddy's Caddyfile: a part of the site's block (pdfmx.com/webadmin), or a
+# block of its own when the admin has a domain of its own.
+advise() {
+	local to="$1" file="$2" reload="$3"
+	say ""
+	if [ -n "$shown" ] && grep -qE "(^|[ ,])${domain//./\\.}([ ,{:]|$)" "$file" 2>/dev/null; then
+		say "Осталось одно: чтобы https://$domain$shown/ открывал админку, добавьте в начало блока $domain в $file"
+		say "(а то, что в блоке было, оберните в handle { … }; пример — deploy/site-caddy.txt):"
+		printf '\n\t@webadmin {\n\t\thost %s\n\t\tpath %s %s/*\n\t}\n\thandle @webadmin {\n\t\treverse_proxy %s\n\t}\n\n' "$domain" "$shown" "$shown" "$to"
+	else
+		say "Осталось одно: добавьте в ${file:-Caddyfile} блок для $domain:"
+		printf '\n%s {\n\treverse_proxy %s\n}\n\n' "$domain" "$to"
+	fi
+	say "и перечитайте его: $reload"
+}
+if [ -n "$site_caddy" ]; then
+	file="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$site_caddy")"
+	if docker exec "$site_caddy" grep -q "reverse_proxy webadmin:8090" /etc/caddy/Caddyfile 2>/dev/null; then
+		: # it forwards to the admin already
+	elif [ -n "$file" ] && grep -q "reverse_proxy webadmin:8090" "$file" 2>/dev/null; then
+		# the file changed on disk (git pull), the running Caddy still has the old one
+		say "Caddyfile сайтов уже ведёт на админку, но Caddy его ещё не перечитал."
+		if [ -t 0 ]; then
+			read -rp "Перезапустить $site_caddy сейчас (сайты недоступны пару секунд)? [Y/n] " yes
+			case "${yes:-y}" in [Yy]* | [Дд]*) docker restart "$site_caddy" >/dev/null ;; esac
+		else
+			say "  перезапустите его: docker restart $site_caddy"
+		fi
+	else
+		advise "webadmin:8090" "$file" "docker restart $site_caddy"
+	fi
+elif [ -n "$host_proxy" ]; then
+	file=/etc/caddy/Caddyfile
+	grep -q "127.0.0.1:8090" "$file" 2>/dev/null || advise "127.0.0.1:8090" "$file" "sudo systemctl reload caddy"
+fi
+
+# ---- the link ----------------------------------------------------------------------------------
+say ""
+link=""
+for _ in $(seq 1 30); do
+	# the output of the latest start only
+	out="$(docker compose logs --no-log-prefix webadmin 2>/dev/null | awk '/^admin on /{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}')"
+	link="$(printf '%s' "$out" | sed -n 's/^ *setup link: //p' | tail -n1)"
+	[ -n "$link" ] && break
+	printf '%s' "$out" | grep -q '^admin on ' && break
+	sleep 1
+done
+
+if [ -n "$link" ]; then
+	say "Готово. Откройте ссылку и создайте ключ входа (Face ID, Touch ID или телефон):"
+	say ""
+	say "  $link"
+	say ""
+	say "Ссылка одноразовая и действует до перезапуска админки. Дальше вход — https://$domain$shown/"
+elif printf '%s' "${out:-}" | grep -q '^admin on '; then
+	say "Готово. Ключи входа уже есть: https://$domain$shown/"
+	say "(все ключи потеряны? docker compose exec webadmin /app/webadmin reset-keys && docker compose restart webadmin && ./install.sh)"
+else
+	say "Админка не ответила за 30 секунд. Журнал: docker compose logs webadmin"
+	exit 1
+fi
+
+if command -v curl >/dev/null 2>&1 && ! curl -fsS --max-time 10 "https://$domain$shown/healthz" >/dev/null 2>&1; then
+	say ""
+	say "Пока https://$domain$shown/ не открывается снаружи: проверьте, что домен указывает на этот сервер и Caddy перечитал настройки."
+fi

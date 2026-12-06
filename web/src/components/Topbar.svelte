@@ -2,8 +2,9 @@
 	// The bar above the sheet, on the window's base: the menu button and where one is on the left;
 	// on the right, buttons that open pop-ups (the menu on the left is for moving between pages):
 	// the search, notifications, settings (the theme, and the way to all settings), the profile.
-	import { app, allSites, setTheme } from '../lib/state.svelte.js';
-	import { route, go, query } from '../lib/router.svelte.js';
+	import { saved } from '../lib/saved.js';
+	import { app, allSites, setTheme, isAdmin, ROLE } from '../lib/state.svelte.js';
+	import { route, go, query, to } from '../lib/router.svelte.js';
 	import { api } from '../lib/api.js';
 	import { ago, plural } from '../lib/format.js';
 	import { fly } from 'svelte/transition';
@@ -116,7 +117,7 @@
 	let seen = $state(
 		(() => {
 			try {
-				return new Set(JSON.parse(localStorage.getItem('seen') || '[]'));
+				return new Set(JSON.parse(saved.get('seen') || '[]'));
 			} catch {
 				return new Set();
 			}
@@ -134,11 +135,7 @@
 		menu = menu === m ? '' : m;
 		if (menu === 'notes') {
 			seen = new Set([...seen, ...notes.map((n) => n.id)]);
-			try {
-				localStorage.setItem('seen', JSON.stringify([...seen].slice(-200)));
-			} catch {
-				/* private mode */
-			}
+			saved.set('seen', JSON.stringify([...seen].slice(-200)));
 		}
 	}
 	function open(href) {
@@ -174,10 +171,10 @@
 	<span class="sep" aria-hidden="true"></span>
 	<div class="mid">
 		<nav class="crumbs" aria-label="Где вы" aria-hidden={searching} inert={searching}>
-			{#if back?.href}<a class="back" href={back.href} aria-label="Назад: {back.label}" title="Назад: {back.label}"><Icon d={I.left} size={18} stroke={2.2} /></a>{/if}
+			{#if back?.href}<a class="back" href={to(back.href)} aria-label="Назад: {back.label}" title="Назад: {back.label}"><Icon d={I.left} size={18} stroke={2.2} /></a>{/if}
 			{#each crumbs as c, i (i)}
 				{#if i}<Icon d={I.right} size={14} stroke={2} class="crumb-sep" />{/if}
-				{#if c.href}<a href={c.href} class="crumb">{c.label}</a>{:else}<span class="crumb here">{c.label}</span>{/if}
+				{#if c.href}<a href={to(c.href)} class="crumb">{c.label}</a>{:else}<span class="crumb here">{c.label}</span>{/if}
 			{/each}
 		</nav>
 		{#if searching}<Search bind:this={field} {siteKey} onclose={closeSearch} />{/if}
@@ -222,7 +219,7 @@
 					<div class="pop-sep"></div>
 					<button class="pop-item" onclick={() => open('/settings')}>
 						<Icon d={I.sliders} size={16} />
-						<span class="item-text"><span>Все настройки</span><span class="sub">серверы сайтов, Google Search Console, ключи входа</span></span>
+						<span class="item-text"><span>{isAdmin() ? 'Все настройки' : 'Настройки'}</span><span class="sub">{isAdmin() ? 'серверы, Google Search Console, участники, ключи' : 'мои ключи входа'}</span></span>
 					</button>
 				</div>
 			{/if}
@@ -233,9 +230,9 @@
 				<div class="pop me" transition:fly={{ y: -6, duration: 160, easing: cubicOut }}>
 					<div class="me-head">
 						<span class="avatar big">{initials}</span>
-						<span class="me-text"><b class="ellipsis">{who || 'Администратор'}</b><span class="sub ellipsis">{app.auth?.key ?? 'вход по ключу доступа'}</span></span>
+						<span class="me-text"><b class="ellipsis">{who || 'Администратор'}</b><span class="sub ellipsis">{[ROLE[app.auth?.role], app.auth?.key].filter(Boolean).join(' · ') || 'вход по ключу доступа'}</span></span>
 					</div>
-					<button class="pop-item" onclick={() => open('/settings#keys')}><Icon d={I.key} size={16} />Ключи входа и серверы</button>
+					<button class="pop-item" onclick={() => open('/settings#keys')}><Icon d={I.key} size={16} />Мои ключи входа</button>
 					<button class="pop-item danger" onclick={logout}><Icon d={I.logout} size={16} />Выйти</button>
 				</div>
 			{/if}

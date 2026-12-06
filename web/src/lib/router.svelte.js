@@ -1,7 +1,22 @@
 // The page's own addresses (no reloads): /, /traffic/1/pdf, /articles/1/pdf/12, /seo/1/pdf.
 // /settings is not a page but a dialog over the current one (`overlays.settings`).
+// Under a path (BASE_PATH, pdfmx.com/webadmin/traffic/1/pdf) the addresses here stay the page's
+// own (/traffic/1/pdf): `to()` makes a link of one, the router adds and strips the path itself.
 
-export const route = $state({ path: location.pathname, search: location.search });
+/** The path the admin lives under (`/webadmin`), or '' at the domain's root. */
+export const BASE = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+/** A page's address → the link to it: `to('/seo/1/pdf')` → `/webadmin/seo/1/pdf`. */
+export const to = (/** @type {string} */ path) => BASE + path;
+
+/** The browser's address → the page's own, or null when it is not the admin's. */
+function own(/** @type {string} */ pathname) {
+	if (!BASE) return pathname;
+	if (pathname === BASE) return '/';
+	return pathname.startsWith(BASE + '/') ? pathname.slice(BASE.length) : null;
+}
+
+export const route = $state({ path: own(location.pathname) ?? '/', search: location.search });
 
 /** Addresses that open something over the page instead of leaving it: `/settings#google` → `settings('google')`. */
 export const overlays = { settings: /** @type {((part: string) => void) | null} */ (null) };
@@ -30,13 +45,13 @@ export function go(url, { replace = false } = {}) {
 		overlays.settings(u.hash.slice(1));
 		return;
 	}
-	if (u.pathname + u.search === location.pathname + location.search) {
+	if (u.pathname + u.search === route.path + route.search) {
 		// the same page: only its anchor
 		if (u.hash) document.getElementById(u.hash.slice(1))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 		return;
 	}
 	if (!mayLeave(u.pathname)) return;
-	history[replace ? 'replaceState' : 'pushState'](null, '', u.pathname + u.search + u.hash);
+	history[replace ? 'replaceState' : 'pushState'](null, '', to(u.pathname) + u.search + u.hash);
 	route.path = u.pathname;
 	route.search = u.search;
 	if (!replace) {
@@ -62,12 +77,13 @@ export function query() {
 }
 
 window.addEventListener('popstate', () => {
-	if (!mayLeave(location.pathname)) {
+	const path = own(location.pathname) ?? '/';
+	if (!mayLeave(path)) {
 		// stay: the address goes back to the page
-		history.pushState(null, '', route.path + route.search);
+		history.pushState(null, '', to(route.path) + route.search);
 		return;
 	}
-	route.path = location.pathname;
+	route.path = path;
 	route.search = location.search;
 });
 
@@ -77,7 +93,10 @@ document.addEventListener('click', (e) => {
 	const a = /** @type {HTMLElement} */ (e.target).closest?.('a[href]');
 	if (!(a instanceof HTMLAnchorElement) || a.target || a.hasAttribute('download')) return;
 	const href = a.getAttribute('href') || '';
-	if (!href.startsWith('/') || href.startsWith('//') || href.startsWith('/api/')) return;
+	if (!href.startsWith('/') || href.startsWith('//')) return;
+	// the admin's own pages only (under its path), not its API or the site beside it
+	const path = own(href.split(/[?#]/)[0]);
+	if (path === null || path.startsWith('/api/')) return;
 	e.preventDefault();
-	go(href);
+	go(path + href.slice(href.split(/[?#]/)[0].length));
 });

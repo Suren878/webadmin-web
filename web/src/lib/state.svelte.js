@@ -1,5 +1,6 @@
 // What the whole page shares: who is signed in, the servers with their sites, a message.
 import { api } from './api.js';
+import { saved } from './saved.js';
 import { softly } from './motion.js';
 
 export const app = $state({
@@ -23,14 +24,14 @@ export const app = $state({
 	title: '',
 	/** the system's own choice, kept current */
 	systemDark: typeof matchMedia === 'function' ? !matchMedia('(prefers-color-scheme: light)').matches : true,
-	theme: (() => {
-		try {
-			return localStorage.getItem('theme') || '';
-		} catch {
-			return '';
-		}
-	})()
+	theme: saved.get('theme') || ''
 });
+
+/** The roles of the people in the admin. */
+export const ROLE = /** @type {Record<string, string>} */ ({ admin: 'Админ', manager: 'Менеджер' });
+
+/** An admin (servers, Google, people) — or a manager, who works with the sites only. */
+export const isAdmin = () => app.auth?.role === 'admin';
 
 let toastTimer = 0;
 /** @param {string} text @param {'ok' | 'error' | ''} [kind] */
@@ -125,31 +126,19 @@ export function findSite(serverId, id) {
 
 /** The site last looked at (kept in this browser), else the first. */
 export function currentSiteKey() {
-	try {
-		const k = localStorage.getItem('site');
-		if (k && allSites().some((s) => s.key === k)) return k;
-	} catch {
-		/* private mode */
-	}
+	const k = saved.get('site');
+	if (k && allSites().some((s) => s.key === k)) return k;
 	return allSites()[0]?.key ?? '';
 }
 
 export function rememberSite(key) {
-	try {
-		localStorage.setItem('site', key);
-	} catch {
-		/* private mode */
-	}
+	saved.set('site', key);
 }
 
 export function setTheme(t) {
 	app.theme = t;
-	try {
-		if (t) localStorage.setItem('theme', t);
-		else localStorage.removeItem('theme');
-	} catch {
-		/* private mode */
-	}
+	if (t) saved.set('theme', t);
+	else saved.remove('theme');
 	softly(applyTheme);
 }
 

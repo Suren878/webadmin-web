@@ -1,10 +1,11 @@
 <script>
+	import { saved } from './lib/saved.js';
 	import { onMount } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
 	import Loading from './components/Loading.svelte';
-	import { app, loadAuth, loadSites, loadGsc, applyTheme, currentSiteKey, rememberSite, allSites } from './lib/state.svelte.js';
-	import { route, go, overlays } from './lib/router.svelte.js';
+	import { app, loadAuth, loadSites, loadGsc, applyTheme, currentSiteKey, rememberSite, allSites, isAdmin, toast } from './lib/state.svelte.js';
+	import { route, go, overlays, to } from './lib/router.svelte.js';
 	import Login from './components/Login.svelte';
 	import Sidebar from './components/Sidebar.svelte';
 	import Toast from './components/Toast.svelte';
@@ -18,15 +19,7 @@
 	import { startMarks, reduced } from './lib/motion.js';
 
 	/** The panel folded to icons (kept in this browser). */
-	let mini = $state(
-		(() => {
-			try {
-				return localStorage.getItem('panel') === 'mini';
-			} catch {
-				return false;
-			}
-		})()
-	);
+	let mini = $state(saved.get('panel') === 'mini');
 	/** On a phone the menu is a drawer over the page. */
 	let drawer = $state(false);
 	const phone = () => matchMedia('(max-width: 760px)').matches;
@@ -36,11 +29,7 @@
 			return;
 		}
 		mini = !mini;
-		try {
-			localStorage.setItem('panel', mini ? 'mini' : '');
-		} catch {
-			/* private mode */
-		}
+		saved.set('panel', mini ? 'mini' : '');
 	}
 	// a choice in the drawer closes it
 	$effect(() => {
@@ -76,14 +65,21 @@
 			const k = currentSiteKey();
 			if (k) go(`/${section}/${k}`, { replace: true });
 			else {
-				// nothing to show yet: the overview, and the dialog that connects a server
+				// nothing to show yet: the overview, and (for an admin) the dialog that connects a server
 				go('/', { replace: true });
-				app.settings = '';
+				if (isAdmin()) app.settings = '';
 			}
 		}
 	});
 	$effect(() => {
 		document.title = (site && section ? `${site.name} · ` : '') + 'WebAdmin';
+	});
+
+	// a link that makes a passkey, opened where someone is signed in already: it is for a new device
+	$effect(() => {
+		if (app.signedIn && /(^|[#&])(invite|setup)=/.test(location.hash)) {
+			toast(`Вы уже вошли (${app.auth?.person ?? ''}). Ссылка создаёт ключ на новом устройстве: откройте её там — или выйдите и откройте снова.`);
+		}
 	});
 
 	// settings are a dialog over the page; an old address /settings opens it over the overview
@@ -119,7 +115,7 @@
 			{:else if section === ''}
 				<Overview />
 			{:else if urlSite && !site}
-				<div class="page"><div class="empty">Такого сайта нет среди подключённых. <a class="link" href="/settings">Настройки →</a></div></div>
+				<div class="page"><div class="empty">Такого сайта нет среди подключённых. <a class="link" href={to('/settings')}>Настройки →</a></div></div>
 			{:else if site && section === 'traffic'}
 				{#key site.key}<Traffic {site} />{/key}
 			{:else if site && section === 'articles' && parts[3]}
@@ -129,7 +125,7 @@
 			{:else if site && section === 'seo'}
 				{#key site.key}<Seo {site} />{/key}
 			{:else if !['traffic', 'articles', 'seo', 'settings'].includes(section)}
-				<div class="page"><div class="empty">Такой страницы нет. <a class="link" href="/">На обзор →</a></div></div>
+				<div class="page"><div class="empty">Такой страницы нет. <a class="link" href={to('/')}>На обзор →</a></div></div>
 			{/if}
 			</div>
 			{/key}

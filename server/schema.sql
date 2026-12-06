@@ -1,7 +1,16 @@
 -- The admin's own data. Applied at start; every statement is idempotent.
 
--- Passkeys that open the admin; `person` is who holds the key (written into the sites' revisions).
-CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, used TEXT);
+-- The people who may open the admin. `role`: 'admin' (everything) or 'manager' (articles, visits,
+-- SEO; not the servers, Google or the people). `handle` is the passkey user handle, one per
+-- person, so a device keeps the keys of two people apart. The name goes into the sites' revisions.
+CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL, handle BLOB NOT NULL, created TEXT NOT NULL);
+
+-- Passkeys that open the admin, each of one person (`owner`).
+CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, owner INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, used TEXT);
+
+-- Invitations: the SHA-256 of the code in a person's link (`#invite=…`), which makes their
+-- passkey once, until `until` (unix seconds).
+CREATE TABLE IF NOT EXISTS invites (person INTEGER PRIMARY KEY, code BLOB NOT NULL UNIQUE, until INTEGER NOT NULL);
 
 -- Site servers the admin manages: their address and the ADMIN_API_KEY they were started with.
 CREATE TABLE IF NOT EXISTS servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL, key TEXT NOT NULL, created TEXT NOT NULL);

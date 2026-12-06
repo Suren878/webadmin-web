@@ -6,7 +6,7 @@
 	import { opening } from '../../lib/motion.js';
 	import { num, country, flag, langName, plural } from '../../lib/format.js';
 	import { position, share, REASON } from '../../lib/seo.js';
-	import { setQuery } from '../../lib/router.svelte.js';
+	import { setQuery, to } from '../../lib/router.svelte.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 	import Num from '../../components/Num.svelte';
 
@@ -145,7 +145,7 @@
 							</div>
 						{/if}
 						<div class="acts">
-							{#if editor(x)}<a class="btn small primary" href={editor(x)}><Icon d={I.edit} size={14} />Изменить статью</a>
+							{#if editor(x)}<a class="btn small primary" href={to(editor(x))}><Icon d={I.edit} size={14} />Изменить статью</a>
 							{:else}<span class="faint small">Title и description страницы инструмента — в файлах перевода сайта (messages/{x.lang}.json).</span>{/if}
 							<a class="btn small ghost" href={site.base + x.path} target="_blank" rel="noopener"><Icon d={I.external} size={14} />Открыть</a>
 						</div>

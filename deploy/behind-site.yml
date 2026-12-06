@@ -1,0 +1,12 @@
+# The admin behind a site's Caddy running in Docker (pdfmx.com/webadmin): it joins that Caddy's
+# network, where the Caddy reaches it as webadmin:8090 (see deploy/site-caddy.txt).
+services:
+  webadmin:
+    networks:
+      - default
+      - site
+
+networks:
+  site:
+    external: true
+    name: "${SITE_NETWORK:?SITE_NETWORK is not set, the network of the site Caddy container}"

@@ -2,11 +2,12 @@
 	// SEO of a site: Google's own numbers (Search Console) turned into what to do, the searches,
 	// the pages, indexing, the changes made and what they did, and the site walked the way a search
 	// engine walks it. The tab, period, filters and the open page live in the address.
+	import { saved } from '../lib/saved.js';
 	import { onMount, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { api, serverApi } from '../lib/api.js';
-	import { app, loadGsc } from '../lib/state.svelte.js';
-	import { route, setQuery, query } from '../lib/router.svelte.js';
+	import { app, loadGsc, isAdmin } from '../lib/state.svelte.js';
+	import { route, setQuery, query, to } from '../lib/router.svelte.js';
 	import { num, ago, langName, country, flag } from '../lib/format.js';
 	import { SEO_PERIODS, position, share, shortDate, posChange } from '../lib/seo.js';
 	import Chart from '../components/Chart.svelte';
@@ -92,12 +93,7 @@
 	async function loadVisits(r, signal) {
 		visits = null;
 		if (!r?.from) return;
-		let goal = 'download';
-		try {
-			goal = localStorage.getItem('goal:' + site.key) || goal;
-		} catch {
-			/* private mode */
-		}
+		const goal = saved.get('goal:' + site.key) || 'download';
 		const from = Date.parse(r.from + 'T00:00:00Z') / 1000;
 		const to = Date.parse(r.to + 'T00:00:00Z') / 1000 + 86400;
 		const p = new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', goal, channel: 'search' });
@@ -212,14 +208,14 @@
 					Тогда здесь появится то, что видит сам Google: по каким запросам находят сайт, на каком месте страницы, сколько кликают — и список дел: запросы почти в топе, страницы,
 					которые видят, но не открывают, падения и их причины, языки, на которых показывают не ту версию, и проиндексирована ли каждая страница.
 				</p>
-				<a class="btn primary" href="/settings#google">Подключить</a>
+				{#if isAdmin()}<a class="btn primary" href={to('/settings#google')}>Подключить</a>{:else}<p class="faint">Подключить Search Console может админ.</p>{/if}
 			{:else}
 				<h2>Сайт не связан с ресурсом Search Console</h2>
 				<p class="muted">
 					Среди ресурсов, доступных {account.email}, нет {site.origin}. Добавьте этот адрес в пользователи ресурса в Search Console («Настройки» → «Пользователи и разрешения»,
 					достаточно ограниченного доступа) или выберите ресурс вручную.
 				</p>
-				<a class="btn primary" href="/settings#google">Выбрать ресурс</a>
+				{#if isAdmin()}<a class="btn primary" href={to('/settings#google')}>Выбрать ресурс</a>{:else}<p class="faint">Связать сайт с ресурсом может админ.</p>{/if}
 			{/if}
 		</div>
 	{:else if usesGoogle && mine && !mine.last && (tab !== 'index' || pagePath)}

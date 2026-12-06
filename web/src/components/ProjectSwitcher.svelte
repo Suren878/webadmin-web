@@ -2,9 +2,10 @@
 	// Which project the admin looks at: all of them (the overview) or one. A plate with the
 	// current choice opens a list: «Все проекты», every project with who is on it now, and a way
 	// to connect another server. Another project opens in the same section.
+	import { saved } from '../lib/saved.js';
 	import { fly } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
-	import { app, allSites } from '../lib/state.svelte.js';
+	import { app, allSites, isAdmin } from '../lib/state.svelte.js';
 	import { route, go } from '../lib/router.svelte.js';
 	import { reduced } from '../lib/motion.js';
 	import Icon, { I } from './Icon.svelte';
@@ -26,20 +27,12 @@
 	// the section looked at last, for a project chosen from the overview
 	$effect(() => {
 		if (SECTIONS.includes(section)) {
-			try {
-				localStorage.setItem('section', section);
-			} catch {
-				/* private mode */
-			}
+			saved.set('section', section);
 		}
 	});
 	function lastSection() {
-		try {
-			const s = localStorage.getItem('section');
-			if (s && SECTIONS.includes(s)) return s;
-		} catch {
-			/* private mode */
-		}
+		const s = saved.get('section');
+		if (s && SECTIONS.includes(s)) return s;
 		return 'traffic';
 	}
 
@@ -97,11 +90,13 @@
 					{#if current?.key === s.key}<Icon d={I.check} size={15} stroke={2.4} class="tick" />{/if}
 				</button>
 			{/each}
-			<div class="sep"></div>
-			<button class="opt add" onclick={() => ((open = false), go('/settings'))}>
-				<span class="avatar plus"><Icon d={I.plus} size={14} stroke={2.2} /></span>
-				<span class="words"><b>Подключить сервер</b></span>
-			</button>
+			{#if isAdmin()}
+				<div class="sep"></div>
+				<button class="opt add" onclick={() => ((open = false), go('/settings'))}>
+					<span class="avatar plus"><Icon d={I.plus} size={14} stroke={2.2} /></span>
+					<span class="words"><b>Подключить сервер</b></span>
+				</button>
+			{/if}
 		</div>
 	{/if}
 </div>

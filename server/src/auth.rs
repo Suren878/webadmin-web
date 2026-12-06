@@ -1,7 +1,9 @@
-//! Who may use the admin: whoever signs in with a passkey saved for the admin's domain (Face ID,
-//! Touch ID, or a phone nearby). The first passkey is made with a one-time link the server prints
-//! at start while it has none (`/#setup=…`); more are added from inside the admin. A browser that
-//! signed in gets a session cookie for 30 days, kept in memory: after a restart one signs in again.
+//! Who may use the admin: the people in it (`people`), each signing in with their own passkeys
+//! saved for the admin's domain (Face ID, Touch ID, or a phone nearby). The first person, an
+//! admin, makes their passkey with a one-time link the server prints at start while there is no
+//! key (`/webadmin/#setup=…`); an admin invites the others with a link of their own
+//! (`#invite=…`, `people.rs`), as an admin or a manager. A browser that signed in gets a session
+//! cookie for 30 days, kept in memory: after a restart one signs in again.
 
 use std::{
     collections::HashMap,
@@ -10,6 +12,7 @@ use std::{
 };
 
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -30,21 +33,33 @@ use crate::{
     util::{blocking, db_error, error, json_ok, now_rfc3339, same_origin},
 };
 /// Session cookie: `__Host-` (HTTPS only, this host only) behind TLS, a plain name on local HTTP.
+/// Under a path (`BASE_PATH`, e.g. pdfmx.com/webadmin) it is `__Secure-admin` and is sent only to
+/// that path: the site on the same domain never gets it.
 const SESSION_TLS: &str = "__Host-admin";
+const SESSION_TLS_UNDER: &str = "__Secure-admin";
 const SESSION_PLAIN: &str = "admin";
 const SESSION_DAYS: u64 = 30;
 /// How long a passkey prompt may stay open.
 const CHALLENGE_WAIT: Duration = Duration::from_secs(300);
 const MAX_SESSIONS: usize = 200;
 const MAX_CHALLENGES: usize = 500;
-/// The user handle every admin passkey gets: one account, so a provider keeps one key for it.
-const USER_ID: &[u8] = b"admin";
+/// The passkey user handle of the first admin (and of the keys made before there were people).
+const FIRST_HANDLE: &[u8] = b"admin";
 
 // ---------------------------------------------------------------- state
 
+/// Who a signed-in browser is: the passkey it signed in with and the person who holds it.
+#[derive(Clone, Debug)]
+pub struct Who {
+    pub key: String,
+    pub person: i64,
+    /// An admin (servers, Google, people) or a manager.
+    pub admin: bool,
+}
+
 struct Session {
-    /// The passkey it was opened with, so removing the key ends the session too.
-    key: String,
+    /// Removing the key or the person ends the session; a new role applies at once.
+    who: Who,
     until: Instant,
 }
 
@@ -57,6 +72,8 @@ struct Challenge {
 pub struct Auth {
     /// The admin's domain (`admin.pdfmx.com`); `None`: whatever host is asked, over HTTPS.
     pub host: Option<String>,
+    /// The path the admin is served under (`/webadmin`), or empty: the whole domain.
+    base: String,
     /// SHA-256 of the cookie value → session.
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     challenges: Mutex<HashMap<String, Challenge>>,
@@ -69,6 +86,7 @@ impl Auth {
     pub fn new(host: Option<String>) -> Self {
         Self {
             host,
+            base: String::new(),
             sessions: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
             setup: Mutex::new(None),
@@ -76,7 +94,40 @@ impl Auth {
         }
     }
 
-    fn token(&self, bytes: usize) -> String {
+    /// Served under a path (`/webadmin`): the session cookie goes only there.
+    pub fn under(mut self, base: &str) -> Self {
+        self.base = base.to_owned();
+        self
+    }
+
+    /// The path the admin is served under, or empty.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// This browser's session cookie, if it sent one.
+    fn session_of<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        let tls = if self.base.is_empty() { SESSION_TLS } else { SESSION_TLS_UNDER };
+        cookie(headers, tls).or_else(|| cookie(headers, SESSION_PLAIN))
+    }
+
+    /// `Set-Cookie` for a session (`Some(token)`) or for its end (`None`).
+    fn session_cookie(&self, headers: &HeaderMap, token: Option<&str>) -> Vec<String> {
+        let (tls, path) = if self.base.is_empty() { (SESSION_TLS, "/") } else { (SESSION_TLS_UNDER, self.base.as_str()) };
+        match token {
+            Some(t) if https(headers) => vec![format!("{tls}={t}; Path={path}; Max-Age={}; HttpOnly; Secure; SameSite=Lax", SESSION_DAYS * 86_400)],
+            Some(t) => vec![format!("{SESSION_PLAIN}={t}; Path={path}; Max-Age={}; HttpOnly; SameSite=Lax", SESSION_DAYS * 86_400)],
+            None => {
+                let mut out = vec![format!("{SESSION_PLAIN}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Lax")];
+                if https(headers) {
+                    out.push(format!("{tls}=; Path={path}; Max-Age=0; HttpOnly; Secure; SameSite=Lax"));
+                }
+                out
+            }
+        }
+    }
+
+    pub(crate) fn token(&self, bytes: usize) -> String {
         let mut buf = vec![0u8; bytes];
         self.rng.fill(&mut buf).expect("system random");
         URL_SAFE_NO_PAD.encode(buf)
@@ -98,20 +149,15 @@ impl Auth {
         *self.setup.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Signed in in this browser.
-    pub fn signed_in(&self, headers: &HeaderMap) -> bool {
-        self.session_key(headers).is_some()
-    }
-
-    /// The passkey this browser signed in with.
-    pub fn session_key(&self, headers: &HeaderMap) -> Option<String> {
-        let hash = cookie(headers, SESSION_TLS).or_else(|| cookie(headers, SESSION_PLAIN)).map(hash)?;
+    /// Who is signed in in this browser.
+    pub fn who(&self, headers: &HeaderMap) -> Option<Who> {
+        let hash = self.session_of(headers).map(hash)?;
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(&hash).filter(|s| s.until > Instant::now()).map(|s| s.key.clone())
+        sessions.get(&hash).filter(|s| s.until > Instant::now()).map(|s| s.who.clone())
     }
 
     /// A new session; returns the cookie value.
-    fn start(&self, key: &str) -> String {
+    fn start(&self, who: Who) -> String {
         let token = self.token(32);
         let now = Instant::now();
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,17 +168,31 @@ impl Auth {
             sessions.remove(&oldest);
         }
         let until = now + Duration::from_secs(SESSION_DAYS * 86_400);
-        sessions.insert(hash(&token), Session { key: key.to_owned(), until });
+        sessions.insert(hash(&token), Session { who, until });
         token
     }
 
     fn end(&self, headers: &HeaderMap) {
-        let Some(h) = cookie(headers, SESSION_TLS).or_else(|| cookie(headers, SESSION_PLAIN)).map(hash) else { return };
+        let Some(h) = self.session_of(headers).map(hash) else { return };
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
     }
 
     fn end_key(&self, key: &str) {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.key != key);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.who.key != key);
+    }
+
+    /// The person is gone: their sessions end.
+    pub fn end_person(&self, person: i64) {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.who.person != person);
+    }
+
+    /// The person's new role, in their open sessions too.
+    pub fn set_role(&self, person: i64, admin: bool) {
+        for s in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            if s.who.person == person {
+                s.who.admin = admin;
+            }
+        }
     }
 
     fn new_challenge(&self, making: bool) -> String {
@@ -169,7 +229,12 @@ impl Auth {
 
     #[cfg(test)]
     pub fn test_session(&self) -> String {
-        self.start("test-key")
+        self.test_session_as(0, true)
+    }
+
+    #[cfg(test)]
+    pub fn test_session_as(&self, person: i64, admin: bool) -> String {
+        self.start(Who { key: format!("test-key-{person}"), person, admin })
     }
 }
 
@@ -193,7 +258,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn hash(token: &str) -> [u8; 32] {
+/// SHA-256 of a code: what is kept of session cookies and invitation codes.
+pub(crate) fn hash(token: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest(&SHA256, token.as_bytes()).as_ref());
     out
@@ -219,15 +285,6 @@ fn https(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"))
 }
 
-fn session_cookie(headers: &HeaderMap, token: &str) -> String {
-    let max_age = SESSION_DAYS * 86_400;
-    if https(headers) {
-        format!("{SESSION_TLS}={token}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
-    } else {
-        format!("{SESSION_PLAIN}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax")
-    }
-}
-
 fn with_cookies(mut res: Response, cookies: &[String]) -> Response {
     for c in cookies {
         if let Ok(v) = HeaderValue::from_str(c) {
@@ -239,41 +296,54 @@ fn with_cookies(mut res: Response, cookies: &[String]) -> Response {
 
 // ---------------------------------------------------------------- what the page needs to know
 
-/// `GET /api/auth/state`: signed in or not; whether any passkey exists; who holds this one.
+/// `GET /api/auth/state`: signed in or not; whether any passkey exists; who this is.
 pub async fn state(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    let key = st.auth.session_key(&headers);
-    let st2 = st.clone();
-    let k2 = key.clone();
+    let who = st.auth.who(&headers);
+    let (st2, w2) = (st.clone(), who.clone());
     let res = blocking(move || {
         st2.db.with(|c| {
             let n = count_keys(c)?;
-            let who: Option<(String, String)> = match &k2 {
-                Some(id) => c.query_row("SELECT name, person FROM keys WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?,
+            let me: Option<(String, String)> = match &w2 {
+                Some(w) => c
+                    .query_row("SELECT k.name, p.name FROM keys k JOIN people p ON p.id = k.owner WHERE k.id = ?1 AND p.id = ?2", params![w.key, w.person], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?,
                 None => None,
             };
-            Ok((n, who))
+            Ok((n, me))
         })
     })
     .await;
     match res {
-        Ok(Ok((n, who))) => json_ok(&json!({
-            "signedIn": key.is_some() && who.is_some(), "hasKeys": n > 0,
-            "key": who.as_ref().map(|w| &w.0), "person": who.as_ref().map(|w| &w.1),
-            "passkeysHere": st.auth.place(&headers).is_some(),
-        })),
+        Ok(Ok((n, me))) => {
+            let me = me.zip(who);
+            json_ok(&json!({
+                "signedIn": me.is_some(), "hasKeys": n > 0,
+                "key": me.as_ref().map(|m| &m.0.0), "person": me.as_ref().map(|m| &m.0.1),
+                "personId": me.as_ref().map(|m| m.1.person),
+                "role": me.as_ref().map(|m| if m.1.admin { "admin" } else { "manager" }),
+                "passkeysHere": st.auth.place(&headers).is_some(),
+            }))
+        }
         Ok(Err(e)) => db_error(e),
         Err(r) => r,
     }
 }
 
-/// Who edits, for the sites' revisions: the person who holds the passkey, else its name.
+/// Who edits, for the sites' revisions: the name of the person signed in.
 pub fn person(st: &Shared, headers: &HeaderMap) -> String {
-    let Some(id) = st.auth.session_key(headers) else { return "admin".into() };
+    let Some(who) = st.auth.who(headers) else { return "admin".into() };
     st.db
-        .with(|c| c.query_row("SELECT CASE WHEN person != '' THEN person ELSE name END FROM keys WHERE id = ?1", [&id], |r| r.get::<_, String>(0)).optional())
+        .with(|c| c.query_row("SELECT name FROM people WHERE id = ?1", [who.person], |r| r.get::<_, String>(0)).optional())
         .ok()
         .flatten()
         .unwrap_or_else(|| "admin".into())
+}
+
+/// The name a person is shown by: no control characters, at most 60 letters.
+pub(crate) fn clean_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_owned()
 }
 
 /// The common start of the passkey requests: the admin is on, the page is ours, passkeys work here.
@@ -344,8 +414,8 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         Ok(Err(e)) => return db_error(e),
         Err(r) => return r,
     };
-    let Some(key) = key else {
-        return error(StatusCode::UNAUTHORIZED, "этого ключа нет в админке: войдите другим или добавьте его изнутри админки");
+    let Some((key, person, role)) = key else {
+        return error(StatusCode::UNAUTHORIZED, "этого ключа нет в админке: войдите другим или попросите админа прислать новое приглашение");
     };
     if let Err(e) = passkey::check_sign_in(&cd, &ad, &sig, &key, &ch, &Place { rp_id: &rp, origin: &origin }) {
         eprintln!("admin sign-in refused: {e}");
@@ -354,8 +424,8 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
     let (st2, id) = (st.clone(), input.id.clone());
     let _ = blocking(move || st2.db.with(|c| c.execute("UPDATE keys SET used = ?2 WHERE id = ?1", params![id, now_rfc3339()])))
         .await;
-    let token = auth.start(&input.id);
-    with_cookies(json_ok(&json!({ "ok": true })), &[session_cookie(&headers, &token)])
+    let token = auth.start(Who { key: input.id, person, admin: role == "admin" });
+    with_cookies(json_ok(&json!({ "ok": true })), &auth.session_cookie(&headers, Some(&token)))
 }
 
 /// `POST /admin/logout`
@@ -365,53 +435,124 @@ pub async fn logout(State(st): State<Shared>, headers: HeaderMap) -> Response {
         return error(StatusCode::FORBIDDEN, "запрос пришёл не со страницы админки");
     }
     auth.end(&headers);
-    let mut cookies = vec![format!("{SESSION_PLAIN}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")];
-    if https(&headers) {
-        cookies.push(format!("{SESSION_TLS}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"));
-    }
-    with_cookies(json_ok(&json!({ "ok": true })), &cookies)
+    with_cookies(json_ok(&json!({ "ok": true })), &auth.session_cookie(&headers, None))
 }
 
 // ---------------------------------------------------------------- making a passkey
 
+/// How a passkey is made: whose it will be.
 #[derive(Deserialize, Default)]
-struct SetupIn {
+struct MakeIn {
+    /// the code of the first key's link (`#setup=…`)
     #[serde(default)]
     setup: String,
+    /// the code of an invitation (`#invite=…`)
+    #[serde(default)]
+    invite: String,
+    /// with the first key's link: the name of its person
+    #[serde(default)]
+    who: String,
 }
 
-/// Who may make a key: someone signed in, or (while there is none) whoever has the one-time link.
-fn may_make(auth: &Auth, headers: &HeaderMap, setup: &str) -> Result<(), Response> {
-    if !setup.is_empty() {
-        return if auth.setup_is(setup) {
-            Ok(())
+/// Whose the new passkey is.
+enum For {
+    /// The first person, an admin, by the link the server printed.
+    First(String),
+    /// An invited person, by their link.
+    Invited(i64, [u8; 32]),
+    /// The person signed in, for another device.
+    Me(i64),
+}
+
+/// Who may make a key: whoever has the first key's link (while there is no key), whoever has an
+/// invitation, or someone signed in (for themselves).
+async fn may_make(st: &Shared, headers: &HeaderMap, input: &MakeIn) -> Result<For, Response> {
+    if !input.setup.is_empty() {
+        return if st.auth.setup_is(&input.setup) {
+            let name = clean_name(&input.who);
+            Ok(For::First(if name.is_empty() { "Администратор".into() } else { name }))
         } else {
             Err(error(StatusCode::FORBIDDEN, "ссылка для первого ключа уже не действует: ключ создан или сервер перезапущен (новая ссылка — в журнале сервера)"))
         };
     }
-    if auth.signed_in(headers) { Ok(()) } else { Err(error(StatusCode::UNAUTHORIZED, "сначала войдите")) }
+    if !input.invite.is_empty() {
+        let code = hash(&input.invite);
+        let st2 = st.clone();
+        return match blocking(move || st2.db.with(|c| invited(c, &code))).await {
+            Ok(Ok(Some((person, _, _, _)))) => Ok(For::Invited(person, code)),
+            Ok(Ok(None)) => Err(error(StatusCode::FORBIDDEN, GONE_INVITE)),
+            Ok(Err(e)) => Err(db_error(e)),
+            Err(r) => Err(r),
+        };
+    }
+    match st.auth.who(headers) {
+        Some(w) => Ok(For::Me(w.person)),
+        None => Err(error(StatusCode::UNAUTHORIZED, "сначала войдите")),
+    }
 }
 
-/// `POST /admin/passkey/new-options` `{ setup? }`: what the browser needs to make a passkey.
+const GONE_INVITE: &str = "приглашение не действует: оно уже использовано, отменено или устарело. Попросите у админа новое";
+
+/// The person an invitation (by the SHA-256 of its code) is for, while it is good: id, name, role, until.
+fn invited(c: &Connection, code: &[u8; 32]) -> rusqlite::Result<Option<(i64, String, String, i64)>> {
+    c.query_row(
+        "SELECT p.id, p.name, p.role, i.until FROM invites i JOIN people p ON p.id = i.person WHERE i.code = ?1 AND i.until > ?2",
+        params![code.as_slice(), crate::util::now_secs()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+}
+
+/// `POST /api/auth/invite` `{ code }`: whom an invitation is for, before they make their key.
+pub async fn invite_info(State(st): State<Shared>, body: Bytes) -> Response {
+    let input: MakeIn = match parse(&body) {
+        Ok(i) => i,
+        Err(r) => return r,
+    };
+    let code = hash(&input.invite);
+    match blocking(move || st.db.with(|c| invited(c, &code))).await {
+        Ok(Ok(Some((_, name, role, until)))) => json_ok(&json!({ "name": name, "role": role, "until": until })),
+        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, GONE_INVITE),
+        Ok(Err(e)) => db_error(e),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/auth/new-options` `{ setup?, invite?, who? }`: what the browser needs to make a passkey.
 pub async fn new_key_options(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
     let (auth, rp, _) = match begin(&st, &headers).await {
         Ok(x) => x,
         Err(r) => return r,
     };
-    let input: SetupIn = if body.is_empty() { SetupIn::default() } else { match parse(&body) { Ok(i) => i, Err(r) => return r } };
-    if let Err(r) = may_make(auth, &headers, &input.setup) {
-        return r;
-    }
+    let input: MakeIn = if body.is_empty() { MakeIn::default() } else { match parse(&body) { Ok(i) => i, Err(r) => return r } };
+    let whose = match may_make(&st, &headers, &input).await {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
+    // the person's name and user handle, and the keys they have here already
     let (st2, rp2) = (st.clone(), rp.clone());
-    let have = match blocking(move || st2.db.with(|c| key_ids(c, &rp2))).await {
-        Ok(Ok(ids)) => ids,
+    let found = blocking(move || {
+        st2.db.with(|c| match whose {
+            For::First(name) => Ok(Some((name, FIRST_HANDLE.to_vec(), Vec::new()))),
+            For::Invited(person, _) | For::Me(person) => {
+                let Some((name, handle)) = c.query_row("SELECT name, handle FROM people WHERE id = ?1", [person], |r| Ok((r.get(0)?, r.get(1)?))).optional()? else {
+                    return Ok(None);
+                };
+                Ok(Some((name, handle, key_ids(c, &rp2, person)?)))
+            }
+        })
+    })
+    .await;
+    let (name, handle, have): (String, Vec<u8>, Vec<String>) = match found {
+        Ok(Ok(Some(f))) => f,
+        Ok(Ok(None)) => return error(StatusCode::NOT_FOUND, "такого участника нет"),
         Ok(Err(e)) => return db_error(e),
         Err(r) => return r,
     };
     json_ok(&json!({
         "challenge": auth.new_challenge(true),
         "rp": { "id": rp, "name": "WebAdmin" },
-        "user": { "id": URL_SAFE_NO_PAD.encode(USER_ID), "name": "admin", "displayName": "WebAdmin" },
+        "user": { "id": URL_SAFE_NO_PAD.encode(handle), "name": name, "displayName": name },
         "timeout": CHALLENGE_WAIT.as_millis() as u64,
         "exclude": have,
     }))
@@ -429,11 +570,12 @@ struct NewKeyIn {
     /// What the page guessed (the device), when the key's maker is unknown.
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    setup: String,
+    #[serde(flatten)]
+    make: MakeIn,
 }
 
-/// `POST /admin/passkey/new`: the made passkey; with the one-time link it also signs in.
+/// `POST /api/auth/new`: the made passkey; with the first key's link or an invitation it also
+/// signs in.
 pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
     let (auth, rp, origin) = match begin(&st, &headers).await {
         Ok(x) => x,
@@ -443,9 +585,10 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         Ok(i) => i,
         Err(r) => return r,
     };
-    if let Err(r) = may_make(auth, &headers, &input.setup) {
-        return r;
-    }
+    let whose = match may_make(&st, &headers, &input.make).await {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let decoded = (|| Ok::<_, Response>((b64(&input.client_data_json)?, b64(&input.authenticator_data)?, b64(&input.public_key)?, b64(&input.id)?)))();
     let (cd, ad, spki, raw_id) = match decoded {
         Ok(x) => x,
@@ -465,60 +608,90 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
     let guess: String = input.name.chars().filter(|c| !c.is_control()).take(60).collect();
     let name = passkey::maker(&key.aaguid).map(str::to_owned).unwrap_or_else(|| if guess.trim().is_empty() { "Ключ".into() } else { guess.trim().to_owned() });
     let id = URL_SAFE_NO_PAD.encode(&key.id);
+    let signs_in = !matches!(whose, For::Me(_));
     let (st2, id2, name2, rp2) = (st.clone(), id.clone(), name.clone(), rp.clone());
+    // the key, of its person (the first one is made now; an invitation is used up)
     let saved = blocking(move || {
         st2.db.with(|c| {
-            c.execute(
-                "INSERT INTO keys (id, public_key, rp_id, name, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id2, key.public_key, rp2, name2, now_rfc3339()],
-            )
+            let tx = c.transaction()?;
+            let (person, role): (i64, String) = match whose {
+                For::First(who) => {
+                    if count_keys(&tx)? > 0 {
+                        return Ok(Err(StatusCode::FORBIDDEN));
+                    }
+                    tx.execute("INSERT INTO people (name, role, handle, created) VALUES (?1, 'admin', ?2, ?3)", params![who, FIRST_HANDLE, now_rfc3339()])?;
+                    (tx.last_insert_rowid(), "admin".into())
+                }
+                For::Invited(person, code) => {
+                    if tx.execute("DELETE FROM invites WHERE person = ?1 AND code = ?2", params![person, code.as_slice()])? == 0 {
+                        return Ok(Err(StatusCode::GONE));
+                    }
+                    (person, tx.query_row("SELECT role FROM people WHERE id = ?1", [person], |r| r.get(0))?)
+                }
+                For::Me(person) => (person, tx.query_row("SELECT role FROM people WHERE id = ?1", [person], |r| r.get(0))?),
+            };
+            // a key made by a link signs in right away: that is its first use
+            let now = now_rfc3339();
+            tx.execute(
+                "INSERT INTO keys (id, public_key, rp_id, name, owner, created, used) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id2, key.public_key, rp2, name2, person, now, signs_in.then_some(&now)],
+            )?;
+            tx.commit()?;
+            Ok(Ok((person, role)))
         })
     })
     .await;
-    match saved {
-        Ok(Ok(_)) => {}
+    let (person, role) = match saved {
+        Ok(Ok(Ok(p))) => p,
+        Ok(Ok(Err(StatusCode::GONE))) => return error(StatusCode::FORBIDDEN, GONE_INVITE),
+        Ok(Ok(Err(_))) => return error(StatusCode::FORBIDDEN, "первый ключ уже создан: войдите им"),
         Ok(Err(rusqlite::Error::SqliteFailure(e, _))) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
             return error(StatusCode::CONFLICT, "этот ключ уже добавлен");
         }
         Ok(Err(e)) => return db_error(e),
         Err(r) => return r,
-    }
-    if input.setup.is_empty() {
+    };
+    if !signs_in {
         return json_ok(&json!({ "ok": true, "name": name }));
     }
-    auth.close_setup();
-    let token = auth.start(&id);
-    with_cookies(json_ok(&json!({ "ok": true, "name": name })), &[session_cookie(&headers, &token)])
+    if !input.make.setup.is_empty() {
+        auth.close_setup();
+    }
+    let token = auth.start(Who { key: id, person, admin: role == "admin" });
+    with_cookies(json_ok(&json!({ "ok": true, "name": name })), &auth.session_cookie(&headers, Some(&token)))
 }
 
 // ---------------------------------------------------------------- the keys, in the admin
 
-fn public_key(c: &Connection, id: &str, rp: &str) -> rusqlite::Result<Option<Vec<u8>>> {
-    c.query_row("SELECT public_key FROM keys WHERE id = ?1 AND rp_id = ?2", [id, rp], |r| r.get(0)).optional()
+/// A key that opens the admin here: its public key, its person and their role.
+fn public_key(c: &Connection, id: &str, rp: &str) -> rusqlite::Result<Option<(Vec<u8>, i64, String)>> {
+    c.query_row("SELECT k.public_key, p.id, p.role FROM keys k JOIN people p ON p.id = k.owner WHERE k.id = ?1 AND k.rp_id = ?2", [id, rp], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .optional()
 }
 
-fn key_ids(c: &Connection, rp: &str) -> rusqlite::Result<Vec<String>> {
-    let mut q = c.prepare("SELECT id FROM keys WHERE rp_id = ?1")?;
-    q.query_map([rp], |r| r.get(0))?.collect()
+fn key_ids(c: &Connection, rp: &str, person: i64) -> rusqlite::Result<Vec<String>> {
+    let mut q = c.prepare("SELECT id FROM keys WHERE rp_id = ?1 AND owner = ?2")?;
+    q.query_map(params![rp, person], |r| r.get(0))?.collect()
 }
 
 pub fn count_keys(c: &Connection) -> rusqlite::Result<i64> {
     c.query_row("SELECT count(*) FROM keys", [], |r| r.get(0))
 }
 
-/// `GET /api/keys`: the passkeys that open the admin.
-pub async fn keys(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    let current = st.auth.session_key(&headers).unwrap_or_default();
+/// `GET /api/keys`: the passkeys of the person signed in.
+pub async fn keys(State(st): State<Shared>, Extension(who): Extension<Who>, headers: HeaderMap) -> Response {
     let here = st.auth.place(&headers).map(|p| p.0).unwrap_or_default();
     let st2 = st.clone();
     let rows = blocking(move || {
         st2.db.with(|c| {
-            let mut q = c.prepare("SELECT id, name, person, rp_id, created, used FROM keys ORDER BY created")?;
-            q.query_map([], |r| {
+            let mut q = c.prepare("SELECT id, name, rp_id, created, used FROM keys WHERE owner = ?1 ORDER BY created")?;
+            q.query_map([who.person], |r| {
                 let id: String = r.get(0)?;
-                let rp: String = r.get(3)?;
-                Ok(json!({ "id": id, "name": r.get::<_, String>(1)?, "person": r.get::<_, String>(2)?, "site": rp, "here": rp == here,
-                           "current": id == current, "created": r.get::<_, String>(4)?, "used": r.get::<_, Option<String>>(5)? }))
+                let rp: String = r.get(2)?;
+                Ok(json!({ "id": id, "name": r.get::<_, String>(1)?, "site": rp, "here": rp == here,
+                           "current": id == who.key, "created": r.get::<_, String>(3)?, "used": r.get::<_, Option<String>>(4)? }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })
@@ -533,37 +706,21 @@ pub async fn keys(State(st): State<Shared>, headers: HeaderMap) -> Response {
 
 #[derive(Deserialize)]
 struct KeyIn {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    person: Option<String>,
+    name: String,
 }
 
-/// `POST /api/keys/{id}` `{ name?, person? }`: renames a key or says whose it is.
-pub async fn update_key(State(st): State<Shared>, Path(id): Path<String>, body: Bytes) -> Response {
+/// `POST /api/keys/{id}` `{ name }`: renames one's own key.
+pub async fn update_key(State(st): State<Shared>, Extension(who): Extension<Who>, Path(id): Path<String>, body: Bytes) -> Response {
     let input: KeyIn = match parse(&body) {
         Ok(i) => i,
         Err(r) => return r,
     };
-    let clean = |s: Option<String>| s.map(|s| s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_owned());
-    let (name, person) = (clean(input.name), clean(input.person));
-    if name.as_deref() == Some("") {
+    let name = clean_name(&input.name);
+    if name.is_empty() {
         return error(StatusCode::BAD_REQUEST, "у ключа должно быть название");
     }
     let st2 = st.clone();
-    let done = blocking(move || {
-        st2.db.with(|c| {
-            let mut n = 0;
-            if let Some(name) = &name {
-                n += c.execute("UPDATE keys SET name = ?2 WHERE id = ?1", params![id, name])?;
-            }
-            if let Some(person) = &person {
-                n += c.execute("UPDATE keys SET person = ?2 WHERE id = ?1", params![id, person])?;
-            }
-            Ok(n)
-        })
-    })
-    .await;
+    let done = blocking(move || st2.db.with(|c| c.execute("UPDATE keys SET name = ?3 WHERE id = ?1 AND owner = ?2", params![id, who.person, name]))).await;
     match done {
         Ok(Ok(0)) => error(StatusCode::NOT_FOUND, "такого ключа нет"),
         Ok(Ok(_)) => json_ok(&json!({ "ok": true })),
@@ -572,15 +729,16 @@ pub async fn update_key(State(st): State<Shared>, Path(id): Path<String>, body: 
     }
 }
 
-/// `DELETE /api/keys/{id}`: the key no longer opens the admin; its sessions end. The last key stays.
-pub async fn remove_key(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+/// `DELETE /api/keys/{id}`: one's own key no longer opens the admin; its sessions end. One's last
+/// key stays (without it one could not come back).
+pub async fn remove_key(State(st): State<Shared>, Extension(who): Extension<Who>, Path(id): Path<String>) -> Response {
     let (st2, id2) = (st.clone(), id.clone());
     let done = blocking(move || {
         st2.db.with(|c| {
             let tx = c.transaction()?;
-            let rp: Option<String> = tx.query_row("SELECT rp_id FROM keys WHERE id = ?1", [&id2], |r| r.get(0)).optional()?;
+            let rp: Option<String> = tx.query_row("SELECT rp_id FROM keys WHERE id = ?1 AND owner = ?2", params![id2, who.person], |r| r.get(0)).optional()?;
             let Some(rp) = rp else { return Ok(Err(StatusCode::NOT_FOUND)) };
-            let left: i64 = tx.query_row("SELECT count(*) FROM keys WHERE rp_id = ?1", [&rp], |r| r.get(0))?;
+            let left: i64 = tx.query_row("SELECT count(*) FROM keys WHERE rp_id = ?1 AND owner = ?2", params![rp, who.person], |r| r.get(0))?;
             if left <= 1 {
                 return Ok(Err(StatusCode::CONFLICT));
             }
@@ -595,7 +753,7 @@ pub async fn remove_key(State(st): State<Shared>, Path(id): Path<String>) -> Res
             st.auth.end_key(&id);
             json_ok(&json!({ "ok": true }))
         }
-        Ok(Ok(Err(StatusCode::CONFLICT))) => error(StatusCode::CONFLICT, "это последний ключ: без него в админку не войти"),
+        Ok(Ok(Err(StatusCode::CONFLICT))) => error(StatusCode::CONFLICT, "это ваш последний ключ: без него вы не войдёте. Сначала добавьте другой"),
         Ok(Ok(Err(_))) => error(StatusCode::NOT_FOUND, "такого ключа нет"),
         Ok(Err(e)) => db_error(e),
         Err(r) => r,

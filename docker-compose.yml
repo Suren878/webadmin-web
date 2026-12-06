@@ -1,24 +1,37 @@
-# WebAdmin and its HTTPS. Set the domain in deploy/Caddyfile and here (ADMIN_HOST).
+# WebAdmin in Docker. ./install.sh <domain> writes .env and starts it; by hand:
+#   .env:  ADMIN_HOST=pdfmx.com  BASE_PATH=/webadmin  (+ the lines of one of the ways below)
 #   docker compose up -d --build
-#   docker compose logs webadmin  # the link that makes the first passkey
-# Caddy already running for the sites on this host? Start only `webadmin` and add the block from
-# deploy/Caddyfile to that Caddy (reverse_proxy 127.0.0.1:8090, and publish the port below).
+#   docker compose logs webadmin      # the one-time link that makes the first passkey
+#
+# Three ways to put it on the internet (install.sh picks one by what answers 443 here):
+#   - its own HTTPS (nothing else on this server):   COMPOSE_PROFILES=caddy
+#   - behind a site's Caddy in Docker (pdfmx.com/webadmin):
+#       COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml  SITE_NETWORK=<that Caddy's network>
+#   - behind a Caddy without Docker:  COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml
+name: webadmin
+
 services:
   webadmin:
-    build: .
+    build:
+      context: .
+      args:
+        BASE_PATH: ${BASE_PATH:-/webadmin}
     environment:
-      ADMIN_HOST: admin.pdfmx.com
+      ADMIN_HOST: "${ADMIN_HOST:?ADMIN_HOST is not set, run ./install.sh <domain> or put it in .env}"
     volumes:
       - webadmin_data:/data
     restart: unless-stopped
     expose:
       - "8090"
-    # ports: ["127.0.0.1:8090:8090"]
 
+  # HTTPS of its own, for a server where no site's Caddy answers 80/443 (COMPOSE_PROFILES=caddy)
   caddy:
+    profiles: [caddy]
     image: caddy:2
     depends_on:
       - webadmin
+    environment:
+      ADMIN_HOST: ${ADMIN_HOST}
     ports:
       - "80:80"
       - "443:443"

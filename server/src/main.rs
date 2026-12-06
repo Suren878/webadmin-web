@@ -3,12 +3,14 @@
 //! articles, visits (the servers count them themselves) and SEO checks (it crawls the sites).
 //!
 //! The interface is a single page (web/, Svelte + Vite) served from `WEB_DIR`; everything else
-//! is under `/api/`. API keys never leave this server.
+//! is under `/api/`. All of it can live under a path (`BASE_PATH=/webadmin`): then the admin
+//! opens at `https://pdfmx.com/webadmin/`, next to the site. API keys never leave this server.
 
 mod auth;
 mod db;
 mod gsc;
 mod passkey;
+mod people;
 mod proxy;
 mod seo;
 mod servers;
@@ -27,8 +29,8 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::Response,
-    routing::{any, get, post},
+    response::{Redirect, Response},
+    routing::{MethodRouter, any, get, post},
 };
 use tower_http::{
     services::{ServeDir, ServeFile},
@@ -57,6 +59,8 @@ struct Config {
     web_dir: PathBuf,
     /// The admin's domain (`ADMIN_HOST`): passkeys work there over HTTPS, and on localhost.
     admin_host: Option<String>,
+    /// The path it is served under (`BASE_PATH`, `/webadmin`), or empty: the domain's root.
+    base: String,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -79,8 +83,21 @@ impl Config {
             db_path,
             web_dir: var("WEB_DIR").map_or_else(|| here("web/dist", "../web/dist"), PathBuf::from),
             admin_host: var("ADMIN_HOST").map(|h| h.trim_end_matches('/').trim_start_matches("https://").to_ascii_lowercase()),
+            base: base_path(var("BASE_PATH").as_deref())?,
         })
     }
+}
+
+/// `webadmin/` → `/webadmin`, `/` → `` (the root); letters, digits, `-`, `_`, `.` between slashes.
+fn base_path(v: Option<&str>) -> Result<String, String> {
+    let inner = v.unwrap_or("").trim().trim_matches('/');
+    if inner.is_empty() {
+        return Ok(String::new());
+    }
+    let fine = inner.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    });
+    if fine { Ok(format!("/{inner}")) } else { Err(format!("invalid BASE_PATH: {inner} (like /webadmin)")) }
 }
 
 fn main() {
@@ -91,10 +108,38 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if env::args().nth(1).as_deref() == Some("reset-keys") {
+        std::process::exit(reset_keys(&cfg));
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
     if let Err(e) = rt.block_on(run(cfg)) {
         eprintln!("fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+/// `webadmin reset-keys`: forgets every person and passkey, so the next start prints a new link
+/// that makes the first admin's key (for when every admin lost theirs).
+fn reset_keys(cfg: &Config) -> i32 {
+    let gone = db::Db::open(&cfg.db_path).and_then(|db| {
+        db.with(|c| {
+            let tx = c.transaction()?;
+            let n = tx.execute("DELETE FROM keys", [])?;
+            tx.execute_batch("DELETE FROM invites; DELETE FROM people;")?;
+            tx.commit()?;
+            Ok(n)
+        })
+        .map_err(|e| e.to_string())
+    });
+    match gone {
+        Ok(n) => {
+            eprintln!("removed {n} passkey(s) and everyone in the admin. Restart it: its log will have the link that makes the first admin's key.");
+            0
+        }
+        Err(e) => {
+            eprintln!("cannot reset the passkeys in {}: {e}", cfg.db_path.display());
+            1
+        }
     }
 }
 
@@ -121,7 +166,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     let search = gsc::Store::open(&cfg.search_path).map_err(|e| format!("cannot open database {}: {e}", cfg.search_path.display()))?;
     let state: Shared = Arc::new(AppState {
         db,
-        auth: auth::Auth::new(cfg.admin_host.clone()),
+        auth: auth::Auth::new(cfg.admin_host.clone()).under(&cfg.base),
         http: http_client(),
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(search, gsc::google::API),
@@ -131,23 +176,31 @@ async fn run(cfg: Config) -> Result<(), String> {
         .parse()
         .map_err(|_| format!("invalid HOST/PORT: {}:{}", cfg.host, cfg.port))?;
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    let base = &cfg.base;
     eprintln!(
-        "admin on http://{addr}  db={}  web={}{}",
+        "admin on http://{addr}{base}/  db={}  web={}{}",
         std::fs::canonicalize(&cfg.db_path).unwrap_or(cfg.db_path.clone()).display(),
         cfg.web_dir.display(),
-        if cfg.web_dir.join("index.html").is_file() { "" } else { " (not built yet: npm run build in web/)" }
+        match std::fs::read_to_string(cfg.web_dir.join("index.html")) {
+            Err(_) => " (not built yet: npm run build in web/)".to_owned(),
+            // the page's own addresses are fixed when it is built
+            Ok(page) if !page.contains(&format!("\"{base}/assets/")) => {
+                format!(" (built for another BASE_PATH: BASE_PATH={} npm run build in web/)", if base.is_empty() { "\"\"" } else { base })
+            }
+            Ok(_) => String::new(),
+        }
     );
     if state.db.with(|c| auth::count_keys(c)).is_ok_and(|n| n == 0) {
         let code = state.auth.open_setup();
         let at = cfg.admin_host.as_deref().map_or_else(|| format!("http://localhost:{}", cfg.port), |h| format!("https://{h}"));
         eprintln!("no passkey yet. Open this link (it works once, until a restart) to make the first one:");
-        eprintln!("  {at}/#setup={code}");
+        eprintln!("  setup link: {at}{base}/#setup={code}");
         if cfg.admin_host.is_some() {
-            eprintln!("  on this computer: http://localhost:{}/#setup={code}", cfg.port);
+            eprintln!("  on this computer: http://localhost:{}{base}/#setup={code}", cfg.port);
         }
     }
     gsc::start(state.clone());
-    axum::serve(listener, router(state.clone()))
+    axum::serve(listener, under(&cfg.base, router(state.clone())))
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))?;
@@ -157,32 +210,47 @@ async fn run(cfg: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// `/api/*` other than signing in: only for a signed-in browser; changes only from the admin's
-/// own page (`Origin`), so other sites can not use a signed-in browser.
-async fn signed_in(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    if !st.auth.signed_in(req.headers()) {
+/// `/api/*` other than signing in: only for a signed-in browser (who it is goes along with the
+/// request); changes only from the admin's own page (`Origin`), so other sites can not use a
+/// signed-in browser.
+async fn signed_in(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
+    let Some(who) = st.auth.who(req.headers()) else {
         return util::error(StatusCode::UNAUTHORIZED, "нужно войти");
-    }
+    };
     if req.method() != Method::GET && req.method() != Method::HEAD && !util::same_origin(req.headers()) {
         return util::error(StatusCode::FORBIDDEN, "запрос пришёл не со страницы админки");
     }
+    req.extensions_mut().insert(who);
     next.run(req).await
+}
+
+/// For admins only: the servers, Google, the people. A manager gets 403.
+fn admin(m: MethodRouter<Shared>) -> MethodRouter<Shared> {
+    m.route_layer(middleware::from_fn(|req: Request, next: Next| async move {
+        match req.extensions().get::<auth::Who>() {
+            Some(w) if w.admin => next.run(req).await,
+            _ => util::error(StatusCode::FORBIDDEN, "это может только админ"),
+        }
+    }))
 }
 
 pub fn router(state: Shared) -> Router {
     let private = Router::new()
         .route("/api/keys", get(auth::keys))
         .route("/api/keys/{id}", post(auth::update_key).delete(auth::remove_key))
-        .route("/api/servers", get(servers::list).post(servers::add))
-        .route("/api/servers/{id}", post(servers::update).delete(servers::remove))
+        .route("/api/people", admin(get(people::list).post(people::add)))
+        .route("/api/people/{id}", admin(post(people::update).delete(people::remove)))
+        .route("/api/people/{id}/invite", admin(post(people::reinvite).delete(people::cancel_invite)))
+        .route("/api/servers", get(servers::list).merge(admin(post(servers::add))))
+        .route("/api/servers/{id}", admin(post(servers::update).delete(servers::remove)))
         .route("/api/sites", get(servers::sites))
         .route("/api/s/{server}/{*rest}", any(proxy::forward))
         .route("/api/seo", get(seo::summary))
         .route("/api/seo/{server}/{site}", get(seo::get_report))
         .route("/api/seo/{server}/{site}/run", post(seo::run))
         .route("/api/gsc", get(gsc::status))
-        .route("/api/gsc/account", post(gsc::connect).delete(gsc::disconnect))
-        .route("/api/gsc/{server}/{site}", get(gsc::report).post(gsc::set_property))
+        .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
+        .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))
         .route("/api/gsc/{server}/{site}/sync", post(gsc::sync_now))
         .route("/api/gsc/{server}/{site}/opportunities", get(gsc::opportunities))
         .route("/api/gsc/{server}/{site}/page", get(gsc::page))
@@ -199,6 +267,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/auth/sign-in", post(auth::sign_in))
         .route("/api/auth/new-options", post(auth::new_key_options))
         .route("/api/auth/new", post(auth::new_key))
+        .route("/api/auth/invite", post(auth::invite_info))
         .route("/api/auth/logout", post(auth::logout))
         .merge(private)
         .route("/api/{*rest}", any(|| async { util::error(StatusCode::NOT_FOUND, "нет такого адреса") }))
@@ -221,6 +290,15 @@ pub fn router(state: Shared) -> Router {
                  connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
             ),
         ))
+}
+
+/// The admin under a path (`/webadmin`): everything moves there, and the domain's root leads to it.
+pub fn under(base: &str, app: Router) -> Router {
+    if base.is_empty() {
+        return app;
+    }
+    let home = format!("{base}/");
+    Router::new().route("/", get(move || async move { Redirect::temporary(&home) })).nest_service(base, app)
 }
 
 /// Built files with a hash in their name are kept for a year; the page itself is always asked for.
@@ -258,3 +336,17 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod config_tests {
+    #[test]
+    fn base_paths() {
+        use super::base_path;
+        for (v, want) in [(None, ""), (Some(""), ""), (Some("/"), ""), (Some("webadmin"), "/webadmin"), (Some("/webadmin/"), "/webadmin"), (Some("/a/b-c_d.e"), "/a/b-c_d.e")] {
+            assert_eq!(base_path(v).as_deref(), Ok(want), "{v:?}");
+        }
+        for bad in ["/a//b", "/../x", "/a b", "/a?b", "/./a", "/адм"] {
+            assert!(base_path(Some(bad)).is_err(), "{bad}");
+        }
+    }
+}

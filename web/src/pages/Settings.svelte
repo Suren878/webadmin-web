@@ -1,13 +1,15 @@
 <script>
-	// The servers the admin manages, Google Search Console, and the passkeys that open it; shown in
-	// the settings dialog (`part` scrolls to a section: 'google', 'keys').
+	// The servers the admin manages, Google Search Console, the people (these three for admins) and
+	// one's own passkeys; shown in the settings dialog (`part` scrolls to a section: 'google', 'keys').
+	import { to } from '../lib/router.svelte.js';
 	import { onMount } from 'svelte';
 	import { api } from '../lib/api.js';
-	import { app, loadSites, toast } from '../lib/state.svelte.js';
+	import { app, loadSites, toast, isAdmin, ROLE } from '../lib/state.svelte.js';
 	import { makeKey, why } from '../lib/passkey.js';
 	import { ago, date, plural } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
 	import GoogleSettings from './seo/GoogleSettings.svelte';
+	import People from './People.svelte';
 
 	/** @type {{ part?: string }} */
 	let { part = '' } = $props();
@@ -86,12 +88,12 @@
 		}
 	}
 
-	async function updateKey(k, body) {
+	async function renameKey(k, name) {
+		if (!name.trim() || name.trim() === k.name) return;
 		try {
-			await api(`/keys/${encodeURIComponent(k.id)}`, { method: 'POST', body });
+			await api(`/keys/${encodeURIComponent(k.id)}`, { method: 'POST', body: { name } });
 			await loadKeys();
-			const st = await api('/auth/state');
-			app.auth = st;
+			if (k.current) app.auth = await api('/auth/state');
 		} catch (e) {
 			toast(e.message, 'error');
 		}
@@ -110,7 +112,7 @@
 </script>
 
 <div class="settings">
-
+	{#if isAdmin()}
 	<section class="panel">
 		<div class="panel-head">
 			<h2>Серверы сайтов</h2>
@@ -156,7 +158,7 @@
 						{:else}
 							<div class="sites">
 								{#each s.sites as site (site.host + (site.manifest?.id ?? ''))}
-									<a class="site" href="/traffic/{s.id}/{site.manifest?.id ?? site.host}">
+									<a class="site" href={to(`/traffic/${s.id}/${site.manifest?.id ?? site.host}`)}>
 										<span class="dot ok"></span>
 										<span class="strong">{site.manifest?.name ?? site.host}</span>
 										<span class="faint">{site.host || site.base}</span>
@@ -175,21 +177,26 @@
 
 	<GoogleSettings focus={part === 'google'} />
 
+	<People />
+	{/if}
+
 	<section class="panel" id="keys">
 		<div class="panel-head">
-			<h2>Ключи входа</h2>
+			<h2>Мои ключи входа</h2>
 			<button class="btn small" disabled={busy === 'key'} onclick={newKey}><Icon d={I.key} size={14} />Добавить ключ</button>
 		</div>
 		<div class="panel-body">
-			<p class="muted small">Ключ доступа (passkey) живёт в связке ключей устройства или менеджере паролей. Добавьте ключ с каждого устройства, с которого входите. Имя владельца попадает в историю правок статей.</p>
+			<p class="muted small">
+				{app.auth?.person ?? ''} · {ROLE[app.auth?.role] ?? ''}. Ключ доступа (passkey) живёт в связке ключей устройства или менеджере паролей: добавьте ключ с каждого устройства, с которого
+				входите.{#if !isAdmin()} Серверы, Google Search Console и участников настраивает админ.{/if}
+			</p>
 			{#each keys ?? [] as k (k.id)}
 				<div class="key">
 					<Icon d={I.key} size={16} />
 					<div class="grow">
-						<div class="strong">{k.name} {#if k.current}<span class="pill accent">этот браузер</span>{/if}</div>
-						<div class="faint small">создан {date(k.created)}{k.used ? ` · входили ${ago(k.used)}` : ''}{k.here ? '' : ` · для ${k.site}`}</div>
+						<div class="strong"><input class="name" value={k.name} maxlength="60" size={Math.max(6, k.name.length + 1)} aria-label="Название ключа" title="Переименовать" onchange={(e) => renameKey(k, e.currentTarget.value)} /> {#if k.current}<span class="pill accent">этот браузер</span>{/if}</div>
+						<div class="faint small">создан {date(k.created)}{k.used ? ` · последний вход ${ago(k.used)}` : ''}{k.here ? '' : ` · для ${k.site}`}</div>
 					</div>
-					<input class="input person" placeholder="Чей ключ" value={k.person} onchange={(e) => updateKey(k, { person: e.currentTarget.value })} title="Имя владельца, для истории правок" />
 					<button class="btn ghost icon danger" title="Удалить ключ" onclick={() => removeKey(k)}><Icon d={I.trash} size={15} /></button>
 				</div>
 			{/each}
@@ -199,7 +206,8 @@
 
 <style>
 	section.panel,
-	.settings :global(#google) {
+	.settings :global(#google),
+	.settings :global(#people) {
 		margin-bottom: 16px;
 	}
 	.small {
@@ -261,9 +269,23 @@
 		padding: 10px 0;
 		border-top: 1px solid var(--hairline);
 	}
-	.person {
-		width: 160px;
-		height: 30px;
+	.name {
+		max-width: 70%;
+		padding: 2px 6px;
+		margin-left: -6px;
+		border: 1px solid transparent;
+		border-radius: 6px;
+		background: none;
+		color: inherit;
+		font: inherit;
+	}
+	.name:hover {
+		border-color: var(--line);
+	}
+	.name:focus {
+		outline: none;
+		border-color: var(--accent);
+		background: var(--field-bg);
 	}
 	@media (max-width: 600px) {
 		.srv-head {
@@ -276,8 +298,6 @@
 		.srv-head .btn:first-of-type {
 			margin-left: 20px;
 		}
-		.person {
-			width: 110px;
-		}
+
 	}
 </style>

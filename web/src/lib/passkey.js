@@ -27,9 +27,12 @@ export async function signIn() {
 	});
 }
 
-/** @param {string} [setup] the one-time code of the first key's link */
-export async function makeKey(setup = '') {
-	const o = await api('/auth/new-options', { method: 'POST', body: { setup } });
+/**
+ * A new passkey: for oneself (signed in), by the first admin's link, or by an invitation.
+ * @param {{ setup?: string, invite?: string, who?: string }} [how] who — the first admin's name
+ */
+export async function makeKey(how = {}) {
+	const o = await api('/auth/new-options', { method: 'POST', body: how });
 	const cred = /** @type {any} */ (
 		await navigator.credentials.create({
 			publicKey: {
@@ -49,7 +52,7 @@ export async function makeKey(setup = '') {
 	return api('/auth/new', {
 		method: 'POST',
 		body: {
-			setup,
+			...how,
 			id: enc(cred.rawId),
 			clientDataJSON: enc(r.clientDataJSON),
 			authenticatorData: enc(r.getAuthenticatorData()),

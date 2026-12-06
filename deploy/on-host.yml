@@ -1,0 +1,6 @@
+# The admin behind a Caddy (or nginx) running on the server itself, not in Docker: the port is
+# open on this machine only, and the proxy forwards to 127.0.0.1:8090.
+services:
+  webadmin:
+    ports:
+      - "127.0.0.1:8090:8090"

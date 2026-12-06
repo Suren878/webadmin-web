@@ -1,6 +1,7 @@
 <script>
 	// Visits of one site: totals against the period before, the chart, and the reports. Pages open
 	// into their language versions; a click on any row narrows the whole page to it.
+	import { saved } from '../lib/saved.js';
 	import { onMount } from 'svelte';
 	import { serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
@@ -23,22 +24,10 @@
 	const metric = $derived(q.get('metric') || 'visitors');
 
 	/** The event that counts as a target action on this site (kept in this browser). */
-	let goal = $state(
-		(() => {
-			try {
-				return localStorage.getItem('goal:' + site.key) || 'download';
-			} catch {
-				return 'download';
-			}
-		})()
-	);
+	let goal = $state(saved.get('goal:' + site.key) || 'download');
 	function setGoal(g) {
 		goal = g;
-		try {
-			localStorage.setItem('goal:' + site.key, g);
-		} catch {
-			/* private mode */
-		}
+		saved.set('goal:' + site.key, g);
 	}
 
 	let data = $state(/** @type {any} */ (null));

@@ -4,7 +4,7 @@
 	// check read it, and its changes with what followed.
 	import { num, country, flag, langName, DEVICE } from '../../lib/format.js';
 	import { position, share, coverage, shortDate, width, FIELD, VERDICT, posChange } from '../../lib/seo.js';
-	import { setQuery } from '../../lib/router.svelte.js';
+	import { setQuery, to } from '../../lib/router.svelte.js';
 	import Chart from '../../components/Chart.svelte';
 	import Delta from '../../components/Delta.svelte';
 	import Num from '../../components/Num.svelte';
@@ -39,8 +39,8 @@
 		</div>
 	</div>
 	<div class="acts">
-		{#if data.article}<a class="btn small" href="/articles/{site.key}/{data.article}"><Icon d={I.edit} size={14} />Статья</a>{/if}
-		<a class="btn small ghost" href="/traffic/{site.key}?period=30d&page={encodeURIComponent(data.route)}&lang={encodeURIComponent(data.lang)}"><Icon d={I.chart} size={14} />Посещаемость</a>
+		{#if data.article}<a class="btn small" href={to(`/articles/${site.key}/${data.article}`)}><Icon d={I.edit} size={14} />Статья</a>{/if}
+		<a class="btn small ghost" href={to(`/traffic/${site.key}?period=30d&page=${encodeURIComponent(data.route)}&lang=${encodeURIComponent(data.lang)}`)}><Icon d={I.chart} size={14} />Посещаемость</a>
 	</div>
 </div>
 

@@ -1,6 +1,7 @@
 // Talking to the admin's server. Errors carry the server's own words (Russian, ready to show).
 import { untrack } from 'svelte';
 import { app } from './state.svelte.js';
+import { BASE } from './router.svelte.js';
 
 export class ApiError extends Error {
 	constructor(status, message) {
@@ -26,7 +27,7 @@ export async function api(path, { method = 'GET', body, signal, quiet = false } 
 async function request(path, method, body, signal) {
 	let res;
 	try {
-		res = await fetch('/api' + path, {
+		res = await fetch(BASE + '/api' + path, {
 			method,
 			signal,
 			cache: 'no-store',
