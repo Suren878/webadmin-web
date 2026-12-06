@@ -282,6 +282,7 @@ pub async fn remove(State(st): State<Shared>, Path(id): Path<i64>) -> Response {
         st2.db.with(|c| {
             c.execute("DELETE FROM seo WHERE server = ?1", [id])?;
             c.execute("DELETE FROM seo_changes WHERE server = ?1", [id])?;
+            c.execute("DELETE FROM notes WHERE server = ?1", [id])?;
             c.execute("DELETE FROM servers WHERE id = ?1", [id])
         })
     })

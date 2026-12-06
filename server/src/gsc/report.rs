@@ -437,7 +437,42 @@ fn brand_of(origin: &str) -> String {
 
 type ByQuery = HashMap<String, HashMap<String, Agg>>;
 
-pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Meta>) -> rusqlite::Result<Value> {
+/// The site's own funnel by page and language, from its server's visit counter (the last 28
+/// days): visits, a file chosen, the tool run, the result saved. With it, what search sends to a
+/// page meets what then happens on it.
+#[derive(Default)]
+pub struct Funnel {
+    /// `(route, lang)` → `[visits, file, run, saved]`
+    pub by: HashMap<(String, String), [i64; 4]>,
+    pub total: [i64; 4],
+    /// which steps the site reports at all (a site without files to choose has no `file`)
+    pub seen: [bool; 3],
+}
+
+impl Funnel {
+    /// From the site server's report (`parts=funnel`).
+    pub fn of(v: &Value) -> Self {
+        let n = |x: &Value| -> [i64; 4] {
+            let mut out = [0; 4];
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = x[i].as_i64().unwrap_or(0);
+            }
+            out
+        };
+        let f = &v["funnel"];
+        let mut by = HashMap::new();
+        for r in f["pageLang"].as_array().into_iter().flatten() {
+            by.insert((r["key"].as_str().unwrap_or("").to_owned(), r["lang"].as_str().unwrap_or("").to_owned()), n(&r["n"]));
+        }
+        let seen = [0, 1, 2].map(|i| f["seen"][i].as_bool().unwrap_or(false));
+        Self { by, total: n(&f["total"]), seen }
+    }
+}
+
+/// The funnel's steps after a visit began, as `Funnel` counts them.
+const STEP: [&str; 3] = ["file", "tool_run", "download"];
+
+pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Meta>, funnel: &Funnel) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(empty(row)) };
     let range = Range::new(last, p.days.unwrap_or(28));
     let scale = 30.0 / range.days as f64;
@@ -554,6 +589,55 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
             )
         })
         .collect();
+
+    // what search sends and what then happens on the page (the site's own funnel)
+    let conv = |n: &[i64; 4]| if n[0] > 0 { n[3] as f64 / n[0] as f64 } else { 0.0 };
+    let site_conv = conv(&funnel.total);
+    // the first step the site reports: a file chosen, else the tool run
+    let first = (1..=2).find(|&k| funnel.seen[k - 1]).unwrap_or(0);
+    let site_first = if first > 0 && funnel.total[0] > 0 { funnel.total[first] as f64 / funnel.total[0] as f64 } else { 0.0 };
+    let (mut snippet, mut content): (Vec<(f64, Value)>, Vec<(f64, Value)>) = (Vec::new(), Vec::new());
+    for (path, a) in &pg {
+        let (lang, route) = row.split(path);
+        let Some(n) = funnel.by.get(&(route, lang)) else { continue };
+        // the page does its job, but search skips it: the snippet is what to change
+        let pos = a.position();
+        if site_conv > 0.0 && n[0] >= 10 && conv(n) >= site_conv && (a.impressions as f64) >= min * 3.0 && pos > 0.0 && pos <= 10.5 {
+            let expected = curve.at(pos);
+            let clicks = a.impressions as f64 * (expected - a.ctr()) * scale;
+            if a.ctr() < expected * 0.8 && clicks >= 2.0 {
+                let m = meta.get(path);
+                snippet.push((
+                    clicks * conv(n),
+                    with(
+                        place(path),
+                        json!({ "position": r1(pos), "impressions": a.impressions, "clicks": a.clicks, "ctr": r4(a.ctr()), "expected": r4(expected),
+                                "visits": n[0], "conversion": r4(conv(n)), "siteConversion": r4(site_conv), "gain": clicks.round(), "saves": (clicks * conv(n)).round(),
+                                "pageTitle": m.map(|m| &m.title), "description": m.map(|m| &m.description) }),
+                    ),
+                ));
+            }
+        }
+        // search sends people, but few of them get to the tool: the text and the tool block
+        if first > 0 && site_first > 0.0 && a.clicks >= 10 && n[0] >= 15 {
+            let rate = n[first] as f64 / n[0] as f64;
+            if rate < site_first * 0.6 {
+                let lost = n[0] as f64 * (site_first - rate);
+                content.push((
+                    lost,
+                    with(
+                        place(path),
+                        json!({ "clicks": a.clicks, "visits": n[0], "step": STEP[first - 1], "reached": n[first], "rate": r4(rate), "siteRate": r4(site_first),
+                                "conversion": r4(conv(n)), "lost": lost.round() }),
+                    ),
+                ));
+            }
+        }
+    }
+    for l in [&mut snippet, &mut content] {
+        l.sort_by(|a, b| b.0.total_cmp(&a.0));
+        l.truncate(20);
+    }
 
     // lost clicks, and why
     let mut drops: Vec<(i64, Value)> = Vec::new();
@@ -728,6 +812,9 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         "curve": (1..=10).map(|p| r4(curve.at(p as f64))).collect::<Vec<_>>(),
         "striking": striking.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "lowCtr": low_json,
+        "snippet": snippet.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "content": content.into_iter().map(|x| x.1).collect::<Vec<_>>(),
+        "funnel": (funnel.total[0] > 0).then(|| json!({ "visits": funnel.total[0], "conversion": r4(site_conv), "step": (first > 0).then(|| STEP[first - 1]), "rate": r4(site_first) })),
         "drops": drops.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "wrongLang": wrong.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "missingLang": missing.into_iter().map(|(lang, (n, mut cs))| {

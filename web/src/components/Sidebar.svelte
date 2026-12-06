@@ -1,8 +1,8 @@
 <script>
-	// The admin's menu, on the window's dark base: the name in line with the top bar; the project
-	// switcher (all projects, or one) in line with the sheet's top; then the pages of the chosen
-	// scope — the overview for all projects, the sections of one project. Settings are a dialog
-	// from the top bar.
+	// The admin's menu, on the window's dark base. Its head, in line with the top bar, is the admin's
+	// name with what it looks at under it (all projects or one) and opens the list of projects;
+	// from the sheet's top down, the pages of that choice — the overview for all projects, the
+	// sections of one project. Settings are a dialog from the top bar.
 	// A lit plate slides to the open page. The menu folds into a rail of icons without moving them.
 	import { onMount, tick } from 'svelte';
 	import { app, allSites, loadSeo, loadLive } from '../lib/state.svelte.js';
@@ -87,13 +87,6 @@
 
 <aside class="side" class:mini={mini && !drawer} class:drawer inert={phone && !drawer}>
 	<div class="rail">
-		<div class="brand-row">
-			<a class="brand" href={to('/')} title="Все проекты">
-				<img src={to('/favicon.svg')} alt="" width="30" height="30" />
-				<span class="name fade">WebAdmin</span>
-			</a>
-		</div>
-
 		<ProjectSwitcher {siteKey} {global} mini={mini && !drawer} />
 
 		<nav class="menu" bind:this={menu} aria-label="Меню">
@@ -140,35 +133,6 @@
 		pointer-events: none;
 	}
 
-	/* as high as the top bar beside it, so the name sits in line with the bar's buttons */
-	.brand-row {
-		position: relative;
-		display: flex;
-		align-items: center;
-		height: 62px;
-		flex: none;
-		padding-left: 9px;
-		overflow: hidden;
-	}
-	.brand {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		min-width: 0;
-	}
-	.brand img {
-		/* the mark is a rounded square of its own: a soft violet glow under it */
-		border-radius: 8px;
-		box-shadow: 0 6px 16px -6px var(--accent-glow);
-		flex: none;
-	}
-	.name {
-		font-size: 17px;
-		font-weight: 700;
-		letter-spacing: -0.015em;
-		white-space: nowrap;
-	}
-
 	.menu {
 		position: relative;
 		display: flex;
@@ -178,7 +142,7 @@
 		overflow-y: auto;
 		overflow-x: hidden;
 		scrollbar-width: none;
-		margin: 18px -12px 0 -16px;
+		margin: 0 -12px 0 -16px;
 		padding: 0 12px 0 16px;
 	}
 	.plate {

@@ -22,5 +22,10 @@ CREATE TABLE IF NOT EXISTS seo (server INTEGER NOT NULL, site TEXT NOT NULL, fin
 -- 1970-01-01): the search data before and after shows what the change did.
 CREATE TABLE IF NOT EXISTS seo_changes (server INTEGER NOT NULL, site TEXT NOT NULL, path TEXT NOT NULL, day INTEGER NOT NULL, field TEXT NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL, PRIMARY KEY (server, site, path, day, field));
 
+-- Notes people put on a site's charts (an ad started, a page redesigned): when (unix seconds),
+-- what, and who (the name, and the person for who may remove it).
+CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL, author TEXT NOT NULL, person INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS notes_by_site ON notes (server, site, at);
+
 -- The Google service account that reads Search Console (its JSON key), one row.
 CREATE TABLE IF NOT EXISTS google (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL, email TEXT NOT NULL, added TEXT NOT NULL);

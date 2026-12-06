@@ -500,3 +500,45 @@ async fn people_roles_and_invitations() {
     assert_eq!(nobody.sign_in(st, &phone).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(nobody.sign_in(st, &suren_mac).await.status(), StatusCode::OK);
 }
+
+/// A request as `cookie`'s session.
+async fn as_session(st: &Shared, cookie: &str, method: Method, path: &str, body: Option<Value>) -> Response {
+    let req = Request::builder().method(method).uri(path).header(header::HOST, "localhost:8090").header(header::ORIGIN, "http://localhost:8090").header(header::COOKIE, format!("admin={cookie}"));
+    router(st.clone()).oneshot(req.body(body.map_or_else(Body::empty, |b| Body::from(b.to_string()))).unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn notes_on_the_charts() {
+    let st = state();
+    let (admin, anna, boris) = (st.auth.test_session_as(1, true), st.auth.test_session_as(2, false), st.auth.test_session_as(3, false));
+    let at = crate::util::now_secs() - 3 * 86_400;
+    let add = |who: String, text: &'static str| {
+        let st = st.clone();
+        async move { as_session(&st, &who, Method::POST, "/api/marks/9/pdf", Some(json!({ "at": at, "text": text }))).await }
+    };
+    assert_eq!(add(anna.clone(), "Запустили рекламу").await.status(), StatusCode::OK, "a manager may add notes");
+    assert_eq!(add(admin.clone(), "Новая главная").await.status(), StatusCode::OK);
+    assert_eq!(add(anna.clone(), "  ").await.status(), StatusCode::BAD_REQUEST);
+    let bad = as_session(&st, &anna, Method::POST, "/api/marks/9/pdf", Some(json!({ "at": 5, "text": "x" }))).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "a date long ago");
+
+    // the period's marks (a server that is not there adds none), oldest first; who may remove
+    let list = |who: String, q: String| {
+        let st = st.clone();
+        async move { json_of(as_session(&st, &who, Method::GET, &format!("/api/marks/9/pdf{q}"), None).await).await["marks"].as_array().unwrap().clone() }
+    };
+    let marks = list(boris.clone(), String::new()).await;
+    assert_eq!(marks.iter().map(|m| m["text"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Запустили рекламу", "Новая главная"]);
+    assert!(marks.iter().all(|m| m["kind"] == "note" && m["mine"] == false), "not Boris's");
+    assert!(list(anna.clone(), String::new()).await[0]["mine"].as_bool().unwrap());
+    assert!(list(admin.clone(), String::new()).await.iter().all(|m| m["mine"] == true), "an admin may remove any");
+    assert!(list(admin.clone(), format!("?from={}", at + 10)).await.is_empty(), "outside the period");
+    let anna_note = marks[0]["id"].as_i64().unwrap();
+    let admin_note = marks[1]["id"].as_i64().unwrap();
+    assert_eq!(as_session(&st, &boris, Method::DELETE, &format!("/api/marks/note/{anna_note}"), None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(as_session(&st, &anna, Method::DELETE, &format!("/api/marks/note/{admin_note}"), None).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(as_session(&st, &anna, Method::DELETE, &format!("/api/marks/note/{anna_note}"), None).await.status(), StatusCode::OK);
+    assert_eq!(as_session(&st, &admin, Method::DELETE, &format!("/api/marks/note/{admin_note}"), None).await.status(), StatusCode::OK);
+    assert!(list(admin, String::new()).await.is_empty());
+    assert_eq!(call(&st, Method::GET, "/api/marks/9/pdf", None, false).await.status(), StatusCode::UNAUTHORIZED);
+}

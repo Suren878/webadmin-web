@@ -1,12 +1,35 @@
 <script>
 	// One line over time with its area; the hovered point shows every number of that bucket.
 	// `formats` writes a metric's numbers (shares, positions); `invert` puts small values on top
-	// (a position: 1 is the best); a missing value (null) breaks the line.
+	// (a position: 1 is the best); a missing value (null) breaks the line. `marks` are what
+	// happened (an article published, a title changed, a note): a dot under their bucket, and the
+	// list in its tip.
 	import { bucketLabel } from '../lib/period.js';
 	import { num, compact } from '../lib/format.js';
 
-	/** @type {{ series: any[], metric: string, step: string, labels: Record<string, string>, formats?: Record<string, (v: number) => string>, invert?: boolean, minTop?: number }} */
-	let { series, metric, step, labels, formats = {}, invert = false, minTop = 4 } = $props();
+	/**
+	 * @type {{ series: any[], metric: string, step: string, labels: Record<string, string>, formats?: Record<string, (v: number) => string>,
+	 *   invert?: boolean, minTop?: number, marks?: { t: number, kind: string, text: string }[] }}
+	 */
+	let { series, metric, step, labels, formats = {}, invert = false, minTop = 4, marks = [] } = $props();
+
+	/** the marks under each bucket (a mark belongs to the last bucket that began before it) */
+	const marked = $derived.by(() => {
+		/** @type {Map<number, { t: number, kind: string, text: string }[]>} */
+		const at = new Map();
+		if (!series.length) return at;
+		for (const m of marks) {
+			if (m.t < series[0].t) continue;
+			let i = series.length - 1;
+			while (i > 0 && series[i].t > m.t) i--;
+			if (!at.has(i)) at.set(i, []);
+			at.get(i)?.push(m);
+		}
+		return at;
+	});
+	const KIND_ORDER = ['note', 'publish', 'seo', 'translation', 'tool', 'slug', 'edit'];
+	/** the colour of a bucket's dot: its most telling mark */
+	const lead = (/** @type {{ kind: string }[]} */ list) => [...list].sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind))[0].kind;
 
 	let width = $state(600);
 	const height = 220;
@@ -73,6 +96,10 @@
 				{#if v != null}<circle cx={x(i)} cy={y(v)} r="2.4" class="pt" />{/if}
 			{/each}
 		{/if}
+		{#each [...marked] as [i, list] (i)}
+			<line x1={x(i)} x2={x(i)} y1={pad.top} y2={pad.top + h} class="mark-line" />
+			<circle cx={x(i)} cy={pad.top + h} r={list.length > 1 ? 5 : 4} class="mark {lead(list)}" />
+		{/each}
 		{#if hover >= 0 && series[hover]}
 			<line x1={x(hover)} x2={x(hover)} y1={pad.top} y2={pad.top + h} class="cursor" />
 			{#if raw[hover] != null}<circle cx={x(hover)} cy={y(values[hover])} r="4.5" class="hot" />{/if}
@@ -80,11 +107,20 @@
 	</svg>
 	{#if hover >= 0 && series[hover]}
 		{@const p = series[hover]}
-		<div class="tip" style:left="{Math.min(Math.max(x(hover), 90), width - 90)}px">
+		{@const half = marked.get(hover) ? 145 : 90}
+		<div class="tip" style:left="{Math.min(Math.max(x(hover), half), width - half)}px">
 			<div class="when">{bucketLabel(p.t, step, true)}</div>
 			{#each Object.entries(labels) as [k, label] (k)}
 				<div class="row" class:on={k === metric}><span>{label}</span><b class="num">{fmt(k, p[k])}</b></div>
 			{/each}
+			{#if marked.get(hover)}
+				<div class="marks">
+					{#each (marked.get(hover) ?? []).slice(0, 6) as m, j (j)}
+						<div class="m"><span class="dot {m.kind}"></span><span>{m.text}</span></div>
+					{/each}
+					{#if (marked.get(hover)?.length ?? 0) > 6}<div class="faint">и ещё {(marked.get(hover)?.length ?? 0) - 6}</div>{/if}
+				</div>
+			{/if}
 		</div>
 	{/if}
 </div>
@@ -172,5 +208,59 @@
 	}
 	.row.on {
 		color: var(--text);
+	}
+	/* marks: a thin line up the chart and a dot on its floor, coloured by what happened */
+	.mark-line {
+		stroke: var(--line);
+		stroke-dasharray: 2 4;
+		opacity: 0.7;
+	}
+	.mark,
+	.dot {
+		--c: var(--accent);
+	}
+	.mark {
+		fill: var(--c);
+		stroke: var(--card);
+		stroke-width: 2;
+	}
+	.publish {
+		--c: var(--ok);
+	}
+	.seo {
+		--c: var(--warn);
+	}
+	.translation {
+		--c: #60a5fa;
+	}
+	.note {
+		--c: var(--accent);
+	}
+	.edit,
+	.tool,
+	.slug {
+		--c: var(--muted);
+	}
+	.marks {
+		display: grid;
+		gap: 3px;
+		margin-top: 6px;
+		padding-top: 6px;
+		border-top: 1px solid var(--hairline);
+		max-width: 280px;
+	}
+	.m {
+		display: flex;
+		gap: 6px;
+		align-items: baseline;
+		line-height: 1.3;
+	}
+	.dot {
+		flex: none;
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: var(--c);
+		transform: translateY(-1px);
 	}
 </style>

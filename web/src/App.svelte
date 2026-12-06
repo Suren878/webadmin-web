@@ -152,6 +152,10 @@
 	.shell :global(.side) {
 		z-index: 5;
 	}
+	/* the list of projects of the folded menu opens over the top bar */
+	.shell :global(.side:has(.switch .list)) {
+		z-index: 45;
+	}
 	.work {
 		display: flex;
 		flex-direction: column;

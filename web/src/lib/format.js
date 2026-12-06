@@ -110,4 +110,4 @@ export function langName(code) {
 
 export const DEVICE = { desktop: 'Компьютер', phone: 'Телефон', tablet: 'Планшет' };
 export const CHANNEL = { direct: 'Прямые заходы', search: 'Поиск', social: 'Соцсети', ai: 'ИИ-ассистенты', email: 'Почта', referral: 'Ссылки с сайтов' };
-export const EVENT = { tool_run: 'Открыли инструмент', download: 'Скачали файл', language: 'Сменили язык', outbound: 'Перешли на другой сайт' };
+export const EVENT = { file: 'Выбрали файл', tool_run: 'Запустили инструмент', download: 'Скачали файл', language: 'Сменили язык', outbound: 'Перешли на другой сайт' };

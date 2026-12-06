@@ -4,7 +4,7 @@
 	import Chevron from '../../components/Chevron.svelte';
 	import { slide } from 'svelte/transition';
 	import { opening } from '../../lib/motion.js';
-	import { num, country, flag, langName, plural } from '../../lib/format.js';
+	import { num, pct, country, flag, langName, plural } from '../../lib/format.js';
 	import { position, share, REASON } from '../../lib/seo.js';
 	import { setQuery, to } from '../../lib/router.svelte.js';
 	import Icon, { I } from '../../components/Icon.svelte';
@@ -22,6 +22,8 @@
 		[
 			{ id: 'striking', title: 'Почти в топе', n: data.striking?.length },
 			{ id: 'lowCtr', title: 'Видят, но не кликают', n: data.lowCtr?.length },
+			{ id: 'snippet', title: 'Сохраняют, но мало кликают', n: data.snippet?.length },
+			{ id: 'content', title: 'До инструмента не доходят', n: data.content?.length },
 			{ id: 'drops', title: 'Потеряли клики', n: data.drops?.length },
 			{ id: 'langs', title: 'Языковые версии', n: (data.wrongLang?.length ?? 0) + (data.missingLang?.length ?? 0) + (data.scripts?.length ?? 0) },
 			{ id: 'conflicts', title: 'Две страницы на запрос', n: data.conflicts?.length },
@@ -33,6 +35,9 @@
 	const detail = (path) => setQuery({ page: path }, { replace: false });
 	const pageName = (x) => x.title || x.route;
 	const editor = (x) => (x.article ? `/articles/${site.key}/${x.article}` : '');
+	const STEP = { file: 'выбрали файл', tool_run: 'запустили инструмент', download: 'скачали' };
+	/** the page's own funnel on the visits page */
+	const funnelOf = (x) => to(`/traffic/${site.key}?period=30d&page=${encodeURIComponent(x.route)}&lang=${encodeURIComponent(x.lang)}`);
 
 	function jump(id) {
 		document.getElementById('opp-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -154,6 +159,60 @@
 			{/each}
 		</div>
 		{@render moreButton('lowCtr')}
+	</section>
+{/if}
+
+{#if data.snippet?.length}
+	<section class="panel" id="opp-snippet">
+		<div class="panel-head"><h2>Сохраняют, но мало кликают</h2><span class="faint small">страница работает, сниппет — нет</span></div>
+		<p class="hint">
+			Кто приходит на эти страницы, сохраняет результат не реже, чем в среднем по сайту ({pct(data.funnel?.conversion ?? 0, 1)} визитов), а в выдаче их открывают реже обычного для такой
+			позиции. Лишний клик здесь почти наверняка станет сохранением: перепишите title и description под главные запросы — это первые кандидаты на правку сниппета.
+		</p>
+		<div class="rows">
+			<div class="row head"><span>Страница</span><span>Позиция</span><span>CTR</span><span>Сохраняют</span><span>Если CTR обычный</span></div>
+			{#each list('snippet') as x (x.path)}
+				<div class="row">
+					<span class="main">{@render where(x)}</span>
+					<span class="num" data-l="Позиция"><span class="pos">{position(x.position)}</span></span>
+					<span class="num" data-l="CTR"><span class="bad">{share(x.ctr)}</span> <span class="faint">из {share(x.expected)}</span></span>
+					<span class="num" data-l="Сохраняют" title="Из {num(x.visits)} визитов за 28 дней">{pct(x.conversion, 1)}</span>
+					<span class="num up" data-l="Прирост" title="≈ {num(x.saves)} сохранений в месяц">+{num(x.gain)}/мес</span>
+				</div>
+				<div class="acts inline">
+					{#if editor(x)}<a class="btn small ghost" href={to(editor(x))}><Icon d={I.edit} size={14} />Изменить статью</a>{/if}
+					<a class="btn small ghost" href={funnelOf(x)}><Icon d={I.chart} size={14} />Воронка страницы</a>
+				</div>
+			{/each}
+		</div>
+		{@render moreButton('snippet')}
+	</section>
+{/if}
+
+{#if data.content?.length}
+	<section class="panel" id="opp-content">
+		<div class="panel-head"><h2>Из поиска приходят, до инструмента не доходят</h2><span class="faint small">текст и блок инструмента</span></div>
+		<p class="hint">
+			Клики из поиска на эти страницы есть, но до шага «{STEP[data.content[0].step] ?? data.content[0].step}» доходит заметно меньше людей, чем в среднем по сайту ({pct(data.content[0].siteRate, 1)}).
+			Проверьте, что инструмент виден на первом экране, начало текста отвечает на запрос, а кнопка выбора файла не теряется в тексте.
+		</p>
+		<div class="rows">
+			<div class="row head"><span>Страница</span><span>Клики</span><span>Визиты</span><span>Дошли</span><span>Недобор</span></div>
+			{#each list('content') as x (x.path)}
+				<div class="row">
+					<span class="main">{@render where(x)}</span>
+					<span class="num" data-l="Клики" title="Клики из поиска за период">{num(x.clicks)}</span>
+					<span class="num" data-l="Визиты" title="Визиты, начавшиеся на странице, за 28 дней">{num(x.visits)}</span>
+					<span class="num" data-l="Дошли"><span class="bad">{pct(x.rate)}</span> <span class="faint">из {pct(x.siteRate)}</span></span>
+					<span class="num" data-l="Недобор" title="Столько человек дошли бы до шага, будь страница как сайт в среднем">−{num(x.lost)}</span>
+				</div>
+				<div class="acts inline">
+					{#if editor(x)}<a class="btn small ghost" href={to(editor(x))}><Icon d={I.edit} size={14} />Изменить статью</a>{/if}
+					<a class="btn small ghost" href={funnelOf(x)}><Icon d={I.chart} size={14} />Воронка страницы</a>
+				</div>
+			{/each}
+		</div>
+		{@render moreButton('content')}
 	</section>
 {/if}
 
@@ -579,6 +638,16 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
+	}
+	/* a row's own actions, right under it */
+	.acts.inline {
+		gap: 6px;
+		padding: 0 8px 8px;
+		margin-top: -6px;
+	}
+	.acts.inline .btn {
+		height: 26px;
+		font-size: 12px;
 	}
 	.qline {
 		display: grid;

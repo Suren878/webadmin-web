@@ -3,11 +3,15 @@
 	// into their language versions; a click on any row narrows the whole page to it.
 	import { saved } from '../lib/saved.js';
 	import { onMount } from 'svelte';
-	import { serverApi } from '../lib/api.js';
+	import { api, serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
 	import { PERIODS, range, tz } from '../lib/period.js';
 	import { num, pct, dur, durShort, country, flag, langName, DEVICE, CHANNEL, EVENT } from '../lib/format.js';
 	import Chart from '../components/Chart.svelte';
+	import Funnel from './traffic/Funnel.svelte';
+	import Paths from './traffic/Paths.svelte';
+	import Speed from './traffic/Speed.svelte';
+	import Marks from './traffic/Marks.svelte';
 	import BarRow from '../components/BarRow.svelte';
 	import Delta from '../components/Delta.svelte';
 	import Num from '../components/Num.svelte';
@@ -52,6 +56,67 @@
 		} finally {
 			// a newer request runs on: its spinner stays
 			if (ctl === mine) loading = false;
+		}
+	}
+
+	// what happened in the period, for the chart: articles, titles changed, people's notes
+	let marks = $state(/** @type {any[]} */ ([]));
+	async function loadMarks() {
+		const r = range(period);
+		try {
+			const v = await api(`/marks/${site.serverId}/${encodeURIComponent(site.id)}?from=${r.from}&to=${r.to}`, { quiet: true });
+			marks = sameDay(v.marks).map((m) => ({ ...m, text: markText(m) }));
+		} catch {
+			marks = [];
+		}
+	}
+	$effect(() => {
+		void period;
+		void site.key;
+		loadMarks();
+	});
+	/** the translations of one article made on one day are one mark (a site with 30 languages) */
+	function sameDay(list) {
+		const out = [];
+		const at = new Map();
+		for (const m of list) {
+			if (m.kind !== 'translation') {
+				out.push(m);
+				continue;
+			}
+			const k = `${m.page}|${Math.floor(m.t / 86400)}`;
+			const seen = at.get(k);
+			if (seen) seen.langs.push(m.lang);
+			else {
+				const g = { ...m, langs: [m.lang] };
+				at.set(k, g);
+				out.push(g);
+			}
+		}
+		return out;
+	}
+	const SEO_FIELD = { title: 'Title', description: 'Description', h1: 'H1' };
+	/** a mark in words */
+	function markText(m) {
+		const name = m.title ? `«${m.title}»` : m.page;
+		const lang = m.lang ? ` (${m.lang.toUpperCase()})` : '';
+		switch (m.kind) {
+			case 'publish':
+				return `Опубликована ${name}`;
+			case 'translation':
+				return m.langs?.length > 1 ? `Переводы (${m.langs.length} яз.): ${name}` : `Новый перевод${lang}: ${name}`;
+			case 'edit':
+				return `Правка текста${lang}: ${name}`;
+			case 'tool':
+				return `Сменился блок инструмента: ${name}`;
+			case 'slug':
+				return `Новый адрес: ${name}`;
+			case 'seo':
+				return `${SEO_FIELD[m.field] ?? m.field} изменён на ${m.page}: «${m.after}»`;
+			case 'note':
+				return `${m.text}${m.author ? ` — ${m.author}` : ''}`;
+			default:
+				return m.text ?? m.kind;
 		}
 	}
 
@@ -103,7 +168,7 @@
 		if (k === 'source') return v === 'direct' ? 'Прямые заходы' : v;
 		if (k === 'event') {
 			const [n, d] = v.split(':');
-			return eventLabel(n) + (d ? `: ${n === 'tool_run' || n === 'download' ? toolName(d) : d}` : '');
+			return eventLabel(n) + (d ? `: ${n === 'tool_run' || n === 'download' || n === 'file' ? toolName(d) : d}` : '');
 		}
 		if (k === 'page') return title(v) || v;
 		if (k === 'visitor') return VISITOR[v]?.toLowerCase() ?? v;
@@ -236,8 +301,11 @@
 		</section>
 
 		<section class="panel chart-panel">
-			<Chart series={data.series ?? []} metric={CHART_LABELS[metric] ? metric : 'visitors'} step={data.step} labels={CHART_LABELS} />
+			<Chart series={data.series ?? []} metric={CHART_LABELS[metric] ? metric : 'visitors'} step={data.step} labels={CHART_LABELS} {marks} />
+			<Marks {marks} {site} onchange={loadMarks} />
 		</section>
+
+		{#if data.funnel}<Funnel funnel={data.funnel} {title} {lname} {filter} />{/if}
 
 		<!-- pages -->
 		<section class="panel">
@@ -323,6 +391,8 @@
 			</div>
 			{/key}
 		</section>
+
+		{#if data.paths}<Paths paths={data.paths} {title} {filter} />{/if}
 
 		<div class="grid-2">
 			<!-- sources -->
@@ -514,6 +584,8 @@
 			</section>
 		</div>
 
+		{#if data.vitals}<Speed vitals={data.vitals} {title} {filter} />{/if}
+
 		<p class="foot faint">
 			Счётчик сайта: без cookies и без сохранения IP. Посетитель — браузер со случайным номером (хранится в нём 13 месяцев; без него считается по дням). Чтобы не считать свои визиты, откройте сайт один раз с адресом
 			<a class="link" href="{site.base}/#no-stats" target="_blank" rel="noopener">{site.host}/#no-stats</a>.
@@ -663,7 +735,7 @@
 	.grid-2 {
 		margin-bottom: 14px;
 	}
-	.cols {
+	.page :global(.cols) {
 		display: flex;
 		gap: 6px;
 		padding: 0 0 4px 28px;
@@ -671,21 +743,21 @@
 		font-weight: 550;
 		color: var(--faint);
 	}
-	.cols span:first-child {
+	.page :global(.cols span:first-child) {
 		flex: 1;
 		padding-left: 9px;
 	}
-	.cols span:not(:first-child) {
+	.page :global(.cols span:not(:first-child)) {
 		width: 72px;
 		text-align: right;
 		white-space: nowrap;
 	}
-	.path {
+	.page :global(.path) {
 		color: var(--faint);
 		font-size: 12px;
 		flex: 0 1 auto;
 	}
-	.lang-code {
+	.page :global(.lang-code) {
 		display: inline-grid;
 		place-items: center;
 		min-width: 28px;
@@ -698,14 +770,14 @@
 		text-transform: uppercase;
 		color: var(--muted);
 	}
-	.share {
+	.page :global(.share) {
 		margin-left: auto;
 		font-size: 12px;
 	}
 	.small {
 		font-size: 12px;
 	}
-	.more {
+	.page :global(.more) {
 		margin: 6px 0 0 28px;
 		border: 0;
 		background: none;
@@ -734,7 +806,7 @@
 	.small-top {
 		margin: 8px 0 0 28px !important;
 	}
-	.hint {
+	.page :global(.hint) {
 		margin: 0 0 10px;
 		font-size: 13px;
 		color: var(--muted);
@@ -781,7 +853,7 @@
 		}
 	}
 	@container (max-width: 360px) {
-		.cols span:not(:first-child):not(:nth-child(2)) {
+		.page :global(.cols span:not(:first-child):not(:nth-child(2))) {
 			display: none;
 		}
 	}

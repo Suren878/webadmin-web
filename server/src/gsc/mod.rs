@@ -593,6 +593,19 @@ impl Params {
 }
 
 /// Runs a report off the async threads, with the site's row and the cache.
+/// The funnel of the last 28 days by page and language, from the site's server (none when it
+/// does not answer or counts no visits).
+async fn funnel_of(st: &Shared, server: i64, site: &str) -> report::Funnel {
+    let Ok(s) = crate::servers::find(st, server).await else { return report::Funnel::default() };
+    let to = crate::util::now_secs();
+    let site_q = percent_encoding::utf8_percent_encode(site, percent_encoding::NON_ALPHANUMERIC);
+    let path = format!("stats?site={site_q}&from={}&to={to}&parts=funnel&limit=300", to - 28 * 86_400);
+    match crate::servers::call(st, &s, axum::http::Method::GET, &path, "", None).await {
+        Ok((axum::http::StatusCode::OK, _, body)) => serde_json::from_slice::<Value>(&body).map(|v| report::Funnel::of(&v)).unwrap_or_default(),
+        _ => report::Funnel::default(),
+    }
+}
+
 async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Params) -> Response {
     let key = key_of(server, site);
     let ck = p.cache_key(what, &key);
@@ -602,6 +615,8 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
     // what the last SEO check read on each page (titles), for the reports that show it
     let meta = if matches!(what, "opportunities" | "page") { crate::seo::page_meta(st, server, site).await } else { HashMap::new() };
     let changes = if matches!(what, "changes" | "page") { crate::seo::changes(st, server, site).await } else { Vec::new() };
+    // the site's own funnel by page, for what to do with pages that search sends people to
+    let funnel = if what == "opportunities" { funnel_of(st, server, site).await } else { report::Funnel::default() };
     let st2 = st.clone();
     let generation = st.gsc.generation();
     let res = blocking(move || {
@@ -609,7 +624,7 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
             let Some(row) = read_site(c, &key)? else { return Ok(None) };
             let v = match what {
                 "report" => report::report(c, &row, &p)?,
-                "opportunities" => report::opportunities(c, &row, &p, &meta)?,
+                "opportunities" => report::opportunities(c, &row, &p, &meta, &funnel)?,
                 "page" => report::page(c, &row, &p, &meta, &changes)?,
                 "index" => report::index(c, &row)?,
                 _ => report::changes(c, &row, &changes)?,

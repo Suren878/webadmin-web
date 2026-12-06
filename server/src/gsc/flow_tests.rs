@@ -303,7 +303,21 @@ async fn from_google_to_what_to_do() {
     assert_eq!(de["totals"]["impressions"], 28 * (8 + 12));
 
     // what to do
-    let o = st.gsc.store.with(|c| report::opportunities(c, &row, &p, &Default::default())).unwrap();
+    // with the site's own funnel: pages that save well but are skipped in search, and pages that
+    // search sends people to who do not get to the tool
+    let funnel = report::Funnel::of(&serde_json::json!({ "funnel": {
+        "seen": [true, true, true], "total": [1000, 500, 400, 300],
+        "pageLang": [{ "key": "/split/", "lang": "en", "n": [40, 30, 25, 20] }, { "key": "/compress/", "lang": "en", "n": [100, 10, 8, 5] }]
+    } }));
+    let o = st.gsc.store.with(|c| report::opportunities(c, &row, &p, &Default::default(), &funnel)).unwrap();
+    let snippet = o["snippet"].as_array().unwrap();
+    assert!(snippet.iter().any(|x| x["path"] == "/split/" && x["conversion"] == 0.5), "{snippet:?}");
+    let content = o["content"].as_array().unwrap();
+    let c = content.iter().find(|x| x["path"] == "/compress/").unwrap_or_else(|| panic!("{content:?}"));
+    assert_eq!((c["step"].as_str(), c["rate"].as_f64(), c["siteRate"].as_f64()), (Some("file"), Some(0.1), Some(0.5)));
+    assert_eq!(o["funnel"]["conversion"], 0.3);
+    let without = st.gsc.store.with(|c| report::opportunities(c, &row, &p, &Default::default(), &report::Funnel::default())).unwrap();
+    assert!(without["snippet"].as_array().unwrap().is_empty() && without["content"].as_array().unwrap().is_empty() && without["funnel"].is_null());
     let striking = o["striking"].as_array().unwrap();
     assert!(striking.iter().any(|s| s["query"] == "compress pdf" && s["route"] == "/compress/"), "{striking:?}");
     let low = o["lowCtr"].as_array().unwrap();

@@ -8,7 +8,8 @@ This repository is WebAdmin (https://github.com/Suren878/webadmin), the one admi
 - `server/src/proxy.rs` — `/api/s/{server}/{path}` → the server's `/admin/api/{path}` with the key and `X-Admin-User`.
 - `server/src/seo.rs` — the SEO walk (robots.txt, sitemap, links) and its checks; daily walks; titles, descriptions and H1 that changed between walks (`seo_changes`).
 - `server/src/gsc/` — Google Search Console: `google.rs` (service account JWT, the API), `sync.rs` (daily loads into `search.sqlite`, URL Inspection), `report.rs` (reports and what to do), `countries.rs`. Tests against a stand-in Google: `flow_tests.rs`.
-- `web/src/pages/` — Overview, Traffic (visits), Articles, Article (editor), Seo (tabs in `pages/seo/`), Settings; `web/src/lib/` — api, router, state, formatting, periods, passkeys, seo words.
+- `server/src/marks.rs` — marks on the charts: the site server's `/admin/api/marks` (articles), the SEO checks' changes, people's notes (`notes`).
+- `web/src/pages/` — Overview, Traffic (visits; its funnel, paths, speed and marks in `pages/traffic/`), Articles, Article (editor), Seo (tabs in `pages/seo/`), Settings; `web/src/lib/` — api, router, state, formatting, periods, passkeys, seo words.
 
 The site servers live in other repositories (`../pdf/server`, `../office/server`): their API is documented in their `server/README.md`. Visits are counted there (`server/src/stats/`), not here.
 
