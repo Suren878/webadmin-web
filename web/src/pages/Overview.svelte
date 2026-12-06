@@ -2,13 +2,13 @@
 	// Every project in one short table: who is on it now, the last 24 hours and the last 30 days
 	// (visitors and target actions, against the period before), and Google's clicks of the last
 	// 28 days where Search Console is connected. A row opens the project.
-	import { saved } from '../lib/saved.js';
+	import { goalOf, withGoal, actionName } from '../lib/actions.js';
 	import { to } from '../lib/router.svelte.js';
 	import { onMount } from 'svelte';
 	import { app, allSites, loadSites, loadGsc, loadSeo, isAdmin } from '../lib/state.svelte.js';
 	import { api, serverApi } from '../lib/api.js';
 	import { tz } from '../lib/period.js';
-	import { num, pct, plural, country, flag, EVENT } from '../lib/format.js';
+	import { num, pct, plural, country, flag } from '../lib/format.js';
 	import { position, share } from '../lib/seo.js';
 	import Spark from '../components/Spark.svelte';
 	import Delta from '../components/Delta.svelte';
@@ -37,13 +37,12 @@
 		);
 	}
 
-	const goalOf = (s) => saved.get('goal:' + s.key) || 'download';
 
 	let quietRefresh = false;
 	/** when the 30 days were last asked for: they hardly change in a minute */
 	let monthAt = 0;
 	async function report(s, from, to, step, parts = 'totals,series') {
-		const p = new URLSearchParams({ site: s.id, from: String(from), to: String(to), tz: String(tz()), step, goal: goalOf(s), parts, limit: '5' });
+		const p = withGoal(new URLSearchParams({ site: s.id, from: String(from), to: String(to), tz: String(tz()), step, parts, limit: '5' }), s);
 		return serverApi(s.serverId, `stats?${p}`, { quiet: quietRefresh });
 	}
 
@@ -84,7 +83,8 @@
 
 	const seoOf = (s) => (app.seo ?? []).find((r) => String(r.server) === String(s.serverId) && r.site === s.id);
 	const sum = (which, field) => sites.reduce((n, s) => n + ((which === 'day' ? day : month)[s.key]?.totals?.[field] ?? 0), 0);
-	const goalWord = (s) => (EVENT[goalOf(s)] ?? goalOf(s)).toLowerCase();
+	/** the goal of a site's numbers, in words */
+	const goalWord = (s) => actionName(s, goalOf(s, month[s.key] ?? day[s.key]), month[s.key] ?? day[s.key]).toLowerCase();
 </script>
 
 <div class="page">

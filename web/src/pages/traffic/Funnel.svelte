@@ -1,16 +1,15 @@
 <script>
-	// The funnel of a site: of the visits, how many chose a file, ran the tool, saved the result —
+	// The funnel of a site: of the visits, how many got to each step the site counts (chose a
+	// file, ran the tool, saved the result — or the site's own steps, named as it names them) —
 	// in all and by entry page, language, source or device, with the step where each loses people
 	// most. A row narrows the whole page to it.
 	import { num, pct, DEVICE } from '../../lib/format.js';
 	import BarRow from '../../components/BarRow.svelte';
+	import { funnelSteps } from '../../lib/actions.js';
 
-	/** @type {{ funnel: any, title: (page: string) => string, lname: (code: string) => string, filter: (k: string, v: string) => void }} */
-	let { funnel, title, lname, filter } = $props();
-
-	const NAMES = { file: 'Выбрали файл', tool_run: 'Запустили', download: 'Скачали' };
-	/** the table's narrow columns */
-	const SHORT = { file: 'Файл', tool_run: 'Запуск', download: 'Скачали' };
+	/** @type {{ site: any, report: any, title: (page: string) => string, lname: (code: string) => string, filter: (k: string, v: string) => void }} */
+	let { site, report, title, lname, filter } = $props();
+	const funnel = $derived(report?.funnel);
 	const SLICES = [
 		{ id: 'page', label: 'Страницы входа', filter: 'page' },
 		{ id: 'lang', label: 'Языки', filter: 'lang' },
@@ -21,10 +20,8 @@
 	let all = $state(false);
 	const LIMIT = 12;
 
-	/** the steps this site has: a step never seen (a site without files to choose) is left out */
-	const steps = $derived(
-		[{ i: 0, name: 'Пришли', short: 'Визиты' }, ...(funnel?.steps ?? []).map((s, k) => ({ i: k + 1, name: NAMES[s] ?? s, short: SHORT[s] ?? s, seen: funnel.seen?.[k] }))].filter((s) => s.i === 0 || s.seen)
-	);
+	/** the steps this site has, named as it names them: a step never seen (a site without files to choose) is left out */
+	const steps = $derived([{ i: 0, id: '', name: 'Пришли', short: 'Визиты' }, ...funnelSteps(site, report)]);
 	const total = $derived(funnel?.total ?? [0, 0, 0, 0]);
 	const rows = $derived(funnel?.[slice] ?? []);
 	const shown = $derived(all ? rows : rows.slice(0, LIMIT));

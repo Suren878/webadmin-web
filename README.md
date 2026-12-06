@@ -149,6 +149,41 @@ The admin does not hold sites: it connects to **site servers** (the server in a 
 | The SEO check | once a day the admin walks the site's public pages, the way a search engine does |
 | Search Console | the admin ↔ Google; the sites take no part |
 
+### A site's own goal and funnel steps
+
+Sites count different things: on Online PDF Tools the goal is a downloaded file, on TagWipe it is a save that was started. A site says what its actions are, and every screen (the overview, visits, SEO → Pages, SEO → AI) takes the goal from one place, `web/src/lib/actions.js`. A new site needs no change in the page.
+
+In its entry of `/admin/api/sites` a site may give `stats` (next to `manifest`, or inside it):
+
+```json
+{ "host": "tagwipe.com", "manifest": { "id": "tagwipe", "…": "…" },
+  "stats": { "goal": "save_initiated",
+             "funnel": ["files_selected", "clean_started", "save_initiated"],
+             "events": { "files_selected": { "ru": "Выбрали файлы", "en": "Files selected" },
+                         "clean_started": { "ru": "Запустили очистку" },
+                         "save_initiated": "Начали сохранение" } } }
+```
+
+and its reports (`/admin/api/stats`) name the steps they count, in order, each row as `[visits, step 1, step 2, …]`:
+
+```json
+{ "goal": "save_initiated",
+  "funnel": { "steps": ["files_selected", "clean_started", "save_initiated"], "seen": [true, true, true],
+              "total": [593, 381, 334, 324], "page": [{ "key": "/", "n": [410, 300, 270, 262] }] },
+  "labels": { "save_initiated": { "ru": "Начали сохранение" } } }
+```
+
+- **The goal.** The admin asks for `goal=<id>` when a person chose one for the site (kept in the browser, per site) or the site names one in `stats.goal`. Otherwise it sends no `goal`: the site's server uses its own and says which in `goal` of the answer.
+- **Names.** A step or an event is named by `labels` of the report, else by `stats.events` of the site, else by the admin's own words for the common ones, else by its id. A name is a string or a map by language (`ru` is shown, then `en`).
+- **A site that says nothing** is the older kind and keeps working: the goal is `download`, the steps are the ones its report lists (`file`, `tool_run`, `download`):
+
+```json
+{ "goal": "download",
+  "funnel": { "steps": ["file", "tool_run", "download"], "seen": [true, true, true], "total": [12, 3, 3, 1] } }
+```
+
+A period never reaches past the present moment by more than a minute, and can be as long as 16 months (486 days): a site's API should accept both.
+
 - Every request goes **from the admin** to the site servers and to Google over https, with the header `Authorization: Bearer <key>`. Site servers never call the admin and do not need its port: the admin can be anywhere, as long as it can reach their addresses.
 - A key is kept only in the admin's database and never reaches the browser: the admin's page calls `/api/s/{server}/…`, and the admin server adds the key and the name of the person editing (it is written into the articles' edit history).
 - A key can be changed at any time: a new `ADMIN_API_KEY` on the site server, then «Изменить» (Edit) for that server in the admin.

@@ -4,7 +4,7 @@
 	// search engines', the AI services' indexes, and the fetches at the moment a person asked an
 	// assistant about a page. All from the site's own counter.
 	import { serverApi } from '../../lib/api.js';
-	import { saved } from '../../lib/saved.js';
+	import { withGoal, goalOf, actionName } from '../../lib/actions.js';
 	import { num, pct, plural } from '../../lib/format.js';
 	import { shortDate } from '../../lib/seo.js';
 	import Chart from '../../components/Chart.svelte';
@@ -32,10 +32,10 @@
 		ctl?.abort();
 		ctl = new AbortController();
 		const signal = ctl.signal;
-		const to = Math.floor(Date.now() / 86_400_000) * 86400 + 86400;
-		const from = to - days * 86400;
-		const goal = saved.get('goal:' + site.key) || 'download';
-		const p = (extra) => new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', goal, ...extra });
+		// up to this moment, never past it: a report's period does not reach into the future
+		const to = Math.floor(Date.now() / 1000);
+		const from = (Math.floor(to / 86400) + 1 - days) * 86400;
+		const p = (extra) => withGoal(new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', ...extra }), site);
 		error = '';
 		try {
 			const [a, t, b] = await Promise.all([
@@ -78,7 +78,7 @@
 			<span class="faint small">{pct(share, 1)} всех визитов</span>
 		</div>
 		<div class="kpi">
-			<span class="k-label">Дошли до цели</span>
+			<span class="k-label" title="Цель: {actionName(site, goalOf(site, ai), ai).toLowerCase()}">Дошли до цели</span>
 			<span class="k-num num">{ai.totals.visits ? pct(ai.totals.conversion, 1) : '—'}</span>
 			<span class="faint small">по сайту в целом {pct(all.totals.conversion, 1)}</span>
 		</div>

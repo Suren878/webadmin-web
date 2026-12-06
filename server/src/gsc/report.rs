@@ -447,6 +447,8 @@ pub struct Funnel {
     pub total: [i64; 4],
     /// which steps the site reports at all (a site without files to choose has no `file`)
     pub seen: [bool; 3],
+    /// the steps' names as the site's report gives them (its own, when it has its own)
+    pub steps: Vec<String>,
 }
 
 impl Funnel {
@@ -465,12 +467,20 @@ impl Funnel {
             by.insert((r["key"].as_str().unwrap_or("").to_owned(), r["lang"].as_str().unwrap_or("").to_owned()), n(&r["n"]));
         }
         let seen = [0, 1, 2].map(|i| f["seen"][i].as_bool().unwrap_or(false));
-        Self { by, total: n(&f["total"]), seen }
+        let steps = f["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        Self { by, total: n(&f["total"]), seen, steps }
     }
 }
 
-/// The funnel's steps after a visit began, as `Funnel` counts them.
+/// The funnel's steps after a visit began, for a site whose report does not name its own.
 const STEP: [&str; 3] = ["file", "tool_run", "download"];
+
+impl Funnel {
+    /// The name of step `k` (1-based).
+    fn step(&self, k: usize) -> &str {
+        self.steps.get(k - 1).map_or(STEP[k - 1], String::as_str)
+    }
+}
 
 pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Meta>, funnel: &Funnel) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(empty(row)) };
@@ -627,7 +637,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
                     lost,
                     with(
                         place(path),
-                        json!({ "clicks": a.clicks, "visits": n[0], "step": STEP[first - 1], "reached": n[first], "rate": r4(rate), "siteRate": r4(site_first),
+                        json!({ "clicks": a.clicks, "visits": n[0], "step": funnel.step(first), "reached": n[first], "rate": r4(rate), "siteRate": r4(site_first),
                                 "conversion": r4(conv(n)), "lost": lost.round() }),
                     ),
                 ));
@@ -814,7 +824,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         "lowCtr": low_json,
         "snippet": snippet.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "content": content.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "funnel": (funnel.total[0] > 0).then(|| json!({ "visits": funnel.total[0], "conversion": r4(site_conv), "step": (first > 0).then(|| STEP[first - 1]), "rate": r4(site_first) })),
+        "funnel": (funnel.total[0] > 0).then(|| json!({ "visits": funnel.total[0], "conversion": r4(site_conv), "step": (first > 0).then(|| funnel.step(first)), "rate": r4(site_first) })),
         "drops": drops.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "wrongLang": wrong.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "missingLang": missing.into_iter().map(|(lang, (n, mut cs))| {

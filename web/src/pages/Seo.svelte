@@ -2,7 +2,7 @@
 	// SEO of a site: Google's own numbers (Search Console) turned into what to do, the searches,
 	// the pages, indexing, the changes made and what they did, and the site walked the way a search
 	// engine walks it. The tab, period, filters and the open page live in the address.
-	import { saved } from '../lib/saved.js';
+	import { withGoal } from '../lib/actions.js';
 	import { onMount, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { api, serverApi } from '../lib/api.js';
@@ -97,10 +97,9 @@
 	async function loadVisits(r, signal) {
 		visits = null;
 		if (!r?.from) return;
-		const goal = saved.get('goal:' + site.key) || 'download';
 		const from = Date.parse(r.from + 'T00:00:00Z') / 1000;
 		const to = Date.parse(r.to + 'T00:00:00Z') / 1000 + 86400;
-		const p = new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', goal, channel: 'search' });
+		const p = withGoal(new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', channel: 'search' }), site);
 		if (filters.lang) p.set('lang', filters.lang);
 		if (filters.country) p.set('country', filters.country);
 		try {

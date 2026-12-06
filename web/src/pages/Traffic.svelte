@@ -1,12 +1,12 @@
 <script>
 	// Visits of one site: totals against the period before, the chart, and the reports. Pages open
 	// into their language versions; a click on any row narrows the whole page to it.
-	import { saved } from '../lib/saved.js';
+	import { goalParam, goalOf, chooseGoal, withGoal, actionName, goalChoices } from '../lib/actions.js';
 	import { onMount } from 'svelte';
 	import { api, serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
 	import { PERIODS, range, tz } from '../lib/period.js';
-	import { num, pct, dur, durShort, country, flag, langName, DEVICE, CHANNEL, EVENT } from '../lib/format.js';
+	import { num, pct, dur, durShort, country, flag, langName, DEVICE, CHANNEL } from '../lib/format.js';
 	import Chart from '../components/Chart.svelte';
 	import Funnel from './traffic/Funnel.svelte';
 	import Paths from './traffic/Paths.svelte';
@@ -27,11 +27,11 @@
 	const filters = $derived(Object.fromEntries(FILTERS.map((k) => [k, q.get(k)]).filter(([, v]) => v !== null)));
 	const metric = $derived(q.get('metric') || 'visitors');
 
-	/** The event that counts as a target action on this site (kept in this browser). */
-	let goal = $state(saved.get('goal:' + site.key) || 'download');
+	/** The goal asked for: a person's choice for this site, else the site's own ('' leaves it to the site's server). */
+	let asked = $state(goalParam(site));
 	function setGoal(g) {
-		goal = g;
-		saved.set('goal:' + site.key, g);
+		chooseGoal(site, g);
+		asked = goalParam(site);
 	}
 
 	let data = $state(/** @type {any} */ (null));
@@ -44,7 +44,7 @@
 		ctl?.abort();
 		ctl = new AbortController();
 		const r = range(period);
-		const p = new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), tz: String(tz()), step: r.step, goal });
+		const p = withGoal(new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), tz: String(tz()), step: r.step }), site);
 		for (const [k, v] of Object.entries(filters)) p.set(k, v);
 		loading = true;
 		const mine = ctl;
@@ -125,7 +125,7 @@
 	$effect(() => {
 		// reload when the period or a filter changes (not the chart's metric)
 		void period;
-		void goal;
+		void asked;
 		void filterKey;
 		load();
 	});
@@ -148,7 +148,9 @@
 	const lname = (code) => (code ? languages[code]?.name || langName(code) : 'Без языка');
 	const pageUrl = (page, lang) => (data?.origin ? data.origin + (languages[lang]?.prefix ?? '') + page : '');
 	const title = (page) => data?.titles?.[page] || '';
-	const eventLabel = (e) => EVENT[e] ?? e;
+	const eventLabel = (e) => actionName(site, e, data);
+	/** the goal the numbers on the page are of */
+	const goal = $derived(goalOf(site, data));
 	/** A tool's id as its page is called: `word-online` → «Word online, free»; `x:pdf` → «… · PDF» */
 	function toolName(detail) {
 		const [id, format] = detail.split(':');
@@ -168,7 +170,7 @@
 		if (k === 'source') return v === 'direct' ? 'Прямые заходы' : v;
 		if (k === 'event') {
 			const [n, d] = v.split(':');
-			return eventLabel(n) + (d ? `: ${n === 'tool_run' || n === 'download' || n === 'file' ? toolName(d) : d}` : '');
+			return eventLabel(n) + (d ? `: ${n === 'tool_run' || n === 'download' || n === 'file' || data?.funnel?.steps?.includes(n) ? toolName(d) : d}` : '');
 		}
 		if (k === 'page') return title(v) || v;
 		if (k === 'visitor') return VISITOR[v]?.toLowerCase() ?? v;
@@ -185,7 +187,7 @@
 		{ id: 'duration', label: 'Время на сайте', fmt: (v) => dur(v), hint: 'Среднее время, когда страница была перед глазами' }
 	];
 	const CHART_LABELS = { visitors: 'Посетители', visits: 'Визиты', pageviews: 'Просмотры', goals: 'Целевые действия' };
-	const goalOptions = $derived([...new Set(['download', 'tool_run', goal, ...(data?.events ?? []).map((e) => e.name)])]);
+	const goalOptions = $derived(goalChoices(site, data));
 
 	// pages: the most visited, entries, exits, missing
 	let pagesTab = $state('top');
@@ -305,7 +307,7 @@
 			<Marks {marks} {site} onchange={loadMarks} />
 		</section>
 
-		{#if data.funnel}<Funnel funnel={data.funnel} {title} {lname} {filter} />{/if}
+		{#if data.funnel}<Funnel {site} report={data} {title} {lname} {filter} />{/if}
 
 		<!-- pages -->
 		<section class="panel">

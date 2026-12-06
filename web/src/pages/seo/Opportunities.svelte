@@ -9,6 +9,7 @@
 	import { setQuery, to } from '../../lib/router.svelte.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 	import Num from '../../components/Num.svelte';
+	import { actionName } from '../../lib/actions.js';
 
 	/** @type {{ site: any, data: any }} */
 	let { site, data } = $props();
@@ -35,7 +36,8 @@
 	const detail = (path) => setQuery({ page: path }, { replace: false });
 	const pageName = (x) => x.title || x.route;
 	const editor = (x) => (x.article ? `/articles/${site.key}/${x.article}` : '');
-	const STEP = { file: 'выбрали файл', tool_run: 'запустили инструмент', download: 'скачали' };
+	/** a funnel step in words, as the site names it */
+	const stepName = (id) => actionName(site, id).toLowerCase();
 	/** the page's own funnel on the visits page */
 	const funnelOf = (x) => to(`/traffic/${site.key}?period=30d&page=${encodeURIComponent(x.route)}&lang=${encodeURIComponent(x.lang)}`);
 
@@ -193,7 +195,7 @@
 	<section class="panel" id="opp-content">
 		<div class="panel-head"><h2>Из поиска приходят, до инструмента не доходят</h2><span class="faint small">текст и блок инструмента</span></div>
 		<p class="hint">
-			Клики из поиска на эти страницы есть, но до шага «{STEP[data.content[0].step] ?? data.content[0].step}» доходит заметно меньше людей, чем в среднем по сайту ({pct(data.content[0].siteRate, 1)}).
+			Клики из поиска на эти страницы есть, но до шага «{stepName(data.content[0].step)}» доходит заметно меньше людей, чем в среднем по сайту ({pct(data.content[0].siteRate, 1)}).
 			Проверьте, что инструмент виден на первом экране, начало текста отвечает на запрос, а кнопка выбора файла не теряется в тексте.
 		</p>
 		<div class="rows">
