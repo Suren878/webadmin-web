@@ -326,6 +326,25 @@ async fn build_internals_are_never_served() {
     }
 }
 
+#[tokio::test]
+async fn missing_pages_answer_in_the_language_of_the_address() {
+    let f = fixture(false);
+    write(&f.pdf.0, "_shell/404/index.html", "pdf 404 en");
+    write(&f.pdf.0, "ru/_shell/404/index.html", "pdf 404 ru");
+    for (path, want) in [
+        ("/nope/", "pdf 404 en"),
+        ("/ru/nope/", "pdf 404 ru"),
+        ("/ru/_shell/article/index.html", "pdf 404 ru"),
+        // not one of the site's languages
+        ("/de/nope/", "pdf 404 en"),
+        ("/russian/", "pdf 404 en"),
+    ] {
+        let res = get(&f.st, "pdfmx.com", path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(text_of(res).await, want, "{path}");
+    }
+}
+
 // ---------------------------------------------------------------- articles
 
 #[tokio::test]

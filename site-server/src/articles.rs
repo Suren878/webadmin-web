@@ -369,7 +369,7 @@ fn og(head: &mut String, m: &Manifest, l: &Language, kind: &str, title: &str, de
         "<meta property=\"og:type\" content=\"{kind}\">\n<meta property=\"og:site_name\" content=\"{}\">\n\
          <meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n\
          <meta property=\"og:url\" content=\"{}\">\n<meta property=\"og:locale\" content=\"{}\">\n\
-         <meta name=\"twitter:card\" content=\"summary\">\n<meta name=\"twitter:title\" content=\"{}\">\n\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">\n<meta name=\"twitter:title\" content=\"{}\">\n\
          <meta name=\"twitter:description\" content=\"{}\">\n",
         escape(&m.name),
         escape(title),

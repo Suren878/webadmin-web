@@ -1,0 +1,20 @@
+# CI for a site repository: copy to .github/workflows/ci.yml there.
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  sites:
+    runs-on: ubuntu-latest
+    steps:
+      # platform/ (the kit and the site server) is a submodule; its own tests run in its repository
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm run translate:verify -- --dry

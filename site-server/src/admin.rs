@@ -60,7 +60,7 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + '
 /// the API does not exist (the site's 404 page).
 pub(crate) async fn check(st: &Shared, headers: &HeaderMap) -> Result<String, Response> {
     match &st.api {
-        None => Err(statics::not_found_page(st.site_for(headers)).await),
+        None => Err(statics::not_found_page(st.site_for(headers), "").await),
         Some(key) if key.allows(headers) => Ok(access::author(headers)),
         Some(_) => {
             let mut res = error(StatusCode::UNAUTHORIZED, "нужен ключ API: Authorization: Bearer <ADMIN_API_KEY>");
@@ -99,7 +99,7 @@ fn valid_redirect(s: &str) -> bool {
 
 /// Any other `/admin/*` path.
 pub async fn not_found(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    statics::not_found_page(st.site_for(&headers)).await
+    statics::not_found_page(st.site_for(&headers), "").await
 }
 
 /// `GET /admin/preview/{id}/{lang}?until=…&sig=…`: the article as it will look, drafts
@@ -110,7 +110,7 @@ pub async fn preview(
     Path((id, lang)): Path<(i64, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let Some(key) = &st.api else { return statics::not_found_page(st.site_for(&headers)).await };
+    let Some(key) = &st.api else { return statics::not_found_page(st.site_for(&headers), "").await };
     if !key.preview_ok(id, &lang, query.as_deref().unwrap_or("")) {
         let page = "<!doctype html><meta charset=utf-8><title>Ссылка устарела</title>\
                     <p style=\"font:16px system-ui;margin:40px\">Ссылка на предпросмотр устарела: откройте его из админки ещё раз.";

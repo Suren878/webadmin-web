@@ -41,6 +41,8 @@ export function prerenderEntries(site, root = process.cwd()) {
 	if (Object.values(site.types ?? {}).some((c) => c.section === 'articles')) {
 		for (const lang of langs) out.push(`${lang === def ? '' : `/${lang}`}/_shell/article/`, `${lang === def ? '' : `/${lang}`}/_shell/list/`);
 	}
+	// the page the server answers a missing address with, in the language of the address
+	for (const lang of langs) out.push(`${lang === def ? '' : `/${lang}`}/_shell/404/`);
 	return out;
 }
 

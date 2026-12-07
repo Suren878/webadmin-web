@@ -101,7 +101,8 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `{prefix}{route}` | a published article. Without the trailing `/`: 301 |
 | `…/index.html` | 301 to the folder (`/guides/index.html` → `/guides/`) on any site |
 | `{prefix}{index}`, `{prefix}{index}page/{n}/` | the list of articles of a type, newest first. If the language has no articles: the default language's articles, `noindex`. `page/1/` → 301 to the list |
-| a deleted or renamed article address | 301 to the redirect, or 410 (the body is the site's `404.html`). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
+| a deleted or renamed article address | 301 to the redirect, or 410 (the body is the 404 page, below). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
+| any other missing address | 404 with the site's `{prefix}/_shell/404/index.html` in the language of the address (its first segment, when it is one of the site's language prefixes), else the default language's, else the build's `404.html` |
 | `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited). The first file also has the list pages in every language that has published articles |
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
 | `/_site.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |

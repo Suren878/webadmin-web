@@ -8,7 +8,7 @@ A single admin for every site and server: [Online PDF Tools](https://pdfmx.com),
 |--------|------------|
 | `server/`, `web/` | **the admin**: a Rust server and a page built with Svelte 5 and Vite |
 | `site-server/` | **the site server**: one binary for any number of sites — serves their builds by domain, keeps and renders their articles, counts their visits, answers the admin ([its README](site-server/README.md)) |
-| `kit/` | **the kit** (`@sites/kit`) for building a site with SvelteKit: languages, content, SEO, the translation and article scripts, the counter's door |
+| `kit/` | **the kit** (`@sites/kit`) for building a site with SvelteKit: one look for every site (header, footer, articles, styles), languages, content, SEO, the translation and article scripts, the counter's door |
 
 A site says what it is in one file, `site.config.js` (name, address, languages, page types, the actions it counts); nothing about a site is written in the code here. See [Building a site on the platform](#building-a-site-on-the-platform).
 
@@ -168,7 +168,31 @@ docker compose up -d --build                 # the site server from platform/sit
 git submodule update --remote platform       # later: take the platform's newest version, then commit
 ```
 
-The kit's commands are `site-translate plan|verify|status` and `site-articles list|import|remove`; they find the sites in the folder they are run from and the database in `data/sites.sqlite` (`DB_PATH`).
+The kit's commands are `site-translate plan|verify|status`, `site-articles list|import|remove` and `site-indexnow <site>` (tells Bing, Yandex and the other IndexNow engines about every page after a deploy); they find the sites in the folder they are run from and the database in `data/sites.sqlite` (`DB_PATH`).
+
+**One look for every site.** The kit has the parts every site shows, in `kit/src/ui/`: the shared styles (`base.css`; `workspace.css` for sites with an editor), the frame of every page (`Frame.svelte`: the header with the language menu and the light/dark switch, the footer with the platform's other sites from `kit/src/sites.js`, the language banner, the visit counter), the FAQ, the newest articles, the drop zone, the error page, and the article and article-list pages the site server fills (`ArticlePage.svelte` with a contents column and a call to action, `ArticleList.svelte`). A site keeps only what is its own: its logo, its tools, its accent color (`--accent`, `--accent-press`, `--accent-text` per theme in its `app.css`). Its build is `siteConfig(site, { plugins, csp })` from `@sites/kit/vite.js` (one CSP, prerendering, `/theme.js`). Its language layout is a few lines:
+
+```svelte
+<script>
+	import Frame from '@sites/kit/ui/Frame.svelte';
+	import { provideI18n } from '@sites/kit/i18n.js';
+	let { data, children } = $props();            // data: { ...layoutData(params.lang), … } from @sites/kit/server/layout.js
+	provideI18n(() => data, (id) => …);           // the page's language, and where a tool is
+</script>
+
+<Frame {data} links={(path) => […]} columns={(path) => […]}>
+	{#snippet logo(copy)}<Logo {copy} />{/snippet}   <!-- copy: in the footer, may <use> the header's drawing -->
+	{@render children()}
+</Frame>
+```
+
+The shared parts read these keys from the site's `messages/<lang>.json`: `nav` (`tools`, `articles`, `privacy`, `faq`, `language`, `theme`, `home`), `footer` (`tagline`, `tools`, `project`, `privacy`, `source`, `sisters`, `note`, where `{count}` is the number of the site's languages), `faq.title`, `notFound` (`title`, `text`, `home`), `articles` (`title`, `lead`, `updated`, `toolTitle`, `fallback`, `pages`, `prev`, `next`, `forTool`, `latest`, `all`, `readTime`, `toc`, `related`), `meta.articlesTitle`, `meta.articlesDescription`, and `lang` (`banner`, `open`, `close`).
+
+Every site also has `[[lang=locale]]/_shell/404/` (`<ErrorPage />` from `@sites/kit/ui/`, data `{ route: '/', noindex: true }`): the server answers a missing address with it, in the language of the address, with the site's header and footer.
+
+The routes every site has are two lines each, from `@sites/kit/routes/`: `robots.txt`, `sitemap-pages.xml`, `lang.js`, `_site.json`, `llms.txt` (what the site is, for AI assistants), `manifest.webmanifest` and `[key=indexnow].txt`. They take from `site.config.js`, besides the name, address, languages and page types: `ogImage` (the picture shared links show, 1200×630: `/og.jpg`, or `/og/{lang}.png` for one per language), `themeColor`, `indexNowKey` (32 hex characters), `about` (`summary` and `facts` for `llms.txt`; else the home page's description), `repo`. The site's `static/` has `favicon.svg`, `icon-192.png`, `icon-512.png` and `apple-touch-icon.png`.
+
+The translation run on a server (an AI agent under a subscription, from a systemd timer) and a CI workflow for GitHub are the same for every site: `deploy/sites/translate.sh` and `deploy/sites/github-ci.yml`.
 
 What a site counts is in its `site.config.js`, and the build passes it to the site server (`_site.json`), which accepts only these events and tells the admin their names:
 

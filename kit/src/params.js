@@ -9,3 +9,8 @@ export function localeParam(site) {
 	const codes = new Set((site.languages ?? LANGUAGES.map((l) => l.code)).filter((c) => c !== def));
 	return (param) => (codes.has(param) ? param : undefined);
 }
+
+/** Matcher for the IndexNow key file's name, /<key>.txt (none without `indexNowKey`). */
+export function indexNowParam(site) {
+	return (param) => (site.indexNowKey && param === site.indexNowKey ? param : undefined);
+}

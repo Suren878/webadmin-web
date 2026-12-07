@@ -27,7 +27,7 @@ pub async fn handler(State(st): State<Shared>, req: Request) -> Response {
     let site = &st.sites[idx];
     let path = req.uri().path().to_owned();
     if is_private(&path) {
-        return not_found_page(site).await;
+        return not_found_page(site, &path).await;
     }
     let readable = matches!(*req.method(), Method::GET | Method::HEAD);
     // `/x/index.html` → `/x/` (one address per page)
@@ -100,10 +100,10 @@ async fn gone_or_404(st: &Shared, idx: usize, path: &str) -> Response {
                 (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, loc), (header::CACHE_CONTROL, HeaderValue::from_static(NO_CACHE))])
                     .into_response()
             }
-            Err(_) => error_page(site, StatusCode::GONE).await,
+            Err(_) => error_page(site, path, StatusCode::GONE).await,
         },
-        Some(None) => error_page(site, StatusCode::GONE).await,
-        None => not_found_page(site).await,
+        Some(None) => error_page(site, path, StatusCode::GONE).await,
+        None => not_found_page(site, path).await,
     }
 }
 
@@ -128,7 +128,7 @@ pub fn is_private(path: &str) -> bool {
 async fn finish(site: &Site, path: &str, mut res: Response) -> Response {
     let status = res.status();
     if status == StatusCode::NOT_FOUND {
-        return not_found_page(site).await;
+        return not_found_page(site, path).await;
     }
     if status == StatusCode::TEMPORARY_REDIRECT {
         // ServeDir redirects `/dir` → `/dir/` with 307; the canonical form is permanent.
@@ -182,25 +182,40 @@ fn utf8_type(ct: &str) -> Option<&'static str> {
     })
 }
 
-/// The site's own `404.html` with status 404, or a plain-text fallback.
-pub async fn not_found_page(site: &Site) -> Response {
-    error_page(site, StatusCode::NOT_FOUND).await
+/// The site's 404 page with status 404, or a plain-text fallback (see `error_page`).
+pub async fn not_found_page(site: &Site, path: &str) -> Response {
+    error_page(site, path, StatusCode::NOT_FOUND).await
 }
 
-/// The site's `404.html` body with the given status (404, or 410 for removed articles).
-pub async fn error_page(site: &Site, status: StatusCode) -> Response {
-    match tokio::fs::read(site.dir.join("404.html")).await {
-        Ok(html) => (
+/// The site's 404 page with the given status (404, or 410 for removed articles): its
+/// `_shell/404` page in the language of the address (the first segment, when it is one of the
+/// site's language prefixes), else in the default language, else the build's `404.html`.
+pub async fn error_page(site: &Site, path: &str, status: StatusCode) -> Response {
+    match error_html(site, path).await {
+        Some(html) => (
             status,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, NO_CACHE)],
             html,
         )
             .into_response(),
-        Err(_) => (
+        None => (
             status,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, NO_CACHE)],
             if status == StatusCode::GONE { "410 Gone" } else { "404 Not Found" },
         )
             .into_response(),
     }
+}
+
+async fn error_html(site: &Site, path: &str) -> Option<Vec<u8>> {
+    if let Ok(m) = site.manifest.get() {
+        let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+        let lang = m.languages.iter().find(|l| l.code != m.default_lang && l.code == first).map_or(m.default_lang.as_str(), |l| l.code.as_str());
+        for lang in [lang, m.default_lang.as_str()] {
+            if let Ok(html) = tokio::fs::read(crate::manifest::shell_path(&site.dir, &m, lang, "404")).await {
+                return Some(html);
+            }
+        }
+    }
+    tokio::fs::read(site.dir.join("404.html")).await.ok()
 }
