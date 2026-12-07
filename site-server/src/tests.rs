@@ -53,7 +53,7 @@ fn write(dir: &Path, rel: &str, body: &str) {
 
 const MANIFEST: &str = r#"{ "id": "pdf", "name": "Online PDF Tools", "origin": "https://pdfmx.com", "defaultLang": "en",
   "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},{"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"}],
-  "betterlytics": {"dashboard": "an old build's key, ignored"},
+  "unknown": {"note": "a key the server does not know, ignored"},
   "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":2},
                 "blog": {"route":"/blog/{slug}/","index":"/blog/","perPage":20} },
   "tools": { "compress": {"route":"/compress-pdf/","langs":["en","ru"]} },
@@ -108,7 +108,6 @@ fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
     write(&pdf.0, "ru/_shell/article/index.html", &article_shell("ru"));
     write(&pdf.0, "_shell/list/index.html", &list_shell("en", "Guides &amp; tips"));
     write(&pdf.0, "ru/_shell/list/index.html", &list_shell("ru", "Гайды"));
-    write(&pdf.0, "_admin/notes.txt", "secret");
     write(&tag.0, "index.html", "tagwipe home");
     write(&tag.0, "404.html", "tagwipe 404");
     let db_path = dbdir.0.join("sites.sqlite");
@@ -280,13 +279,13 @@ fn sites_env() {
 #[test]
 fn private_paths() {
     for p in [
-        "/_admin", "/_admin/", "/_admin/index.json", "/%5Fadmin/index.json", "/%5fadmin/x", "//_admin/x", "/./_admin/x",
-        "/_ADMIN/index.json", "/_admin%2Findex.json", "/_site.json", "/_site.json.br", "/%5Fsite.json", "/_SITE.JSON",
-        "/_shell/article/index.html", "/ru/_shell/list/index.html", "/ru/%5Fshell/list/", "/guides/_admin/",
+        "/_shell", "/_shell/", "/%5Fshell/x", "/%5fshell/x", "//_shell/x", "/./_shell/x", "/_SHELL/x", "/_shell%2Fx",
+        "/_site.json", "/_site.json.br", "/%5Fsite.json", "/_SITE.JSON",
+        "/_shell/article/index.html", "/ru/_shell/list/index.html", "/ru/%5Fshell/list/", "/guides/_shell/",
     ] {
         assert!(statics::is_private(p), "{p}");
     }
-    for p in ["/", "/admin", "/_app/x.js", "/_administrator/", "/site.json", "/shell/", "/guides/x/"] {
+    for p in ["/", "/admin", "/_app/x.js", "/_shells/", "/site.json", "/shell/", "/guides/x/"] {
         assert!(!statics::is_private(p), "{p}");
     }
 }
@@ -317,8 +316,8 @@ async fn each_host_gets_its_own_site() {
 async fn build_internals_are_never_served() {
     let f = fixture(true);
     for path in [
-        "/_site.json", "/_site.json.br", "/_shell/article/index.html", "/ru/_shell/list/index.html", "/_admin/notes.txt",
-        "/%5Fsite.json", "//_shell/article/index.html", "/./_admin/notes.txt",
+        "/_site.json", "/_site.json.br", "/_shell/article/index.html", "/ru/_shell/list/index.html",
+        "/%5Fsite.json", "//_shell/article/index.html", "/./_shell/list/index.html",
     ] {
         // with valid admin credentials too: these files are only read by the server itself
         let res = send(&f.st, Req::get("pdfmx.com", path).auth()).await;

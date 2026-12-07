@@ -200,11 +200,6 @@ async fn run(cfg: Config) -> Result<(), String> {
             ),
         },
     );
-    for old in ["ADMIN_PASSWORD", "ADMIN_USER", "APPLE_CLIENT_ID", "ADMIN_HOST", "ADMIN"] {
-        if var(old).is_some() {
-            eprintln!("  note: {old} is not used any more: the admin is a separate app that connects with ADMIN_API_KEY");
-        }
-    }
     for (i, site) in state.sites.iter().enumerate() {
         let host = if site.host.is_empty() { "*" } else { &site.host };
         let note = if i == 0 { "  (also unknown hosts)" } else { "" };
@@ -271,8 +266,8 @@ fn router(state: Shared) -> Router {
         // and the script that sends them: `<script defer src="/api/e.js">` on any page
         .route("/api/e.js", get(stats::client))
         .merge(admin)
-        // article/list pages, then the static build; `/_site.json`, `_shell/` and `_admin/` are
-        // refused there in any spelling (`/%5Fadmin/`, `//_shell/`…)
+        // article/list pages, then the static build; `/_site.json` and `_shell/` are refused there
+        // in any spelling (`/%5Fshell/`, `//_site.json`…)
         .fallback(statics::handler)
         .with_state(state)
         .layer(SetResponseHeaderLayer::overriding(

@@ -104,7 +104,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | a deleted or renamed article address | 301 to the redirect, or 410 (the body is the site's `404.html`). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
 | `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited). The first file also has the list pages in every language that has published articles |
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
-| `/_site.json`, `…/_shell/*`, `/_admin/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
+| `/_site.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
 | `GET /healthz` | `ok` |
 | `POST /api/e` | a counter beacon from a site's page; always 204 (400 if it is not a counter beacon) |
 | `GET /api/e.js` | the counter's script for the pages (empty with `STATS=off`) |

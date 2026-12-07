@@ -220,12 +220,12 @@ mod tests {
 
     #[test]
     fn stored_hosts() {
-        let own = ["doxel.app"];
+        let own = ["example.com"];
         assert_eq!(referrer_host("https://www.google.com/", &own), "www.google.com");
         assert_eq!(referrer_host("https://Example.ORG:8443/path?q=secret#x", &own), "example.org");
         assert_eq!(referrer_host("android-app://org.telegram.messenger/", &own), "org.telegram.messenger");
-        assert_eq!(referrer_host("https://doxel.app/word/", &own), "", "this site");
-        assert_eq!(referrer_host("https://www.doxel.app/", &own), "");
+        assert_eq!(referrer_host("https://example.com/word/", &own), "", "this site");
+        assert_eq!(referrer_host("https://www.example.com/", &own), "");
         assert_eq!(referrer_host("http://localhost:5173/", &own), "");
         assert_eq!(referrer_host("", &own), "");
         assert_eq!(referrer_host("javascript:alert(1)", &own), "");
