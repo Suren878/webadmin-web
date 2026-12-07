@@ -1,0 +1,25 @@
+{
+  "name": "@sites/kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "description": "The kit of the WebAdmin platform for building sites: languages, content, SEO, translation, the visit counter's door",
+  "bin": {
+    "site-translate": "scripts/translate.mjs",
+    "site-articles": "scripts/articles.mjs"
+  },
+  "exports": {
+    "./vite.js": "./vite.js",
+    "./scripts/*": "./scripts/*",
+    "./*": "./src/*"
+  },
+  "dependencies": {
+    "marked": "^18.3.0",
+    "yaml": "^2.9.1"
+  },
+  "peerDependencies": {
+    "@sveltejs/kit": "^3.4.1",
+    "svelte": "^5.59.2"
+  }
+}

@@ -1,0 +1,1349 @@
+//! Router-level tests: throwaway site folders and database, requests through the real router.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{AppState, Shared, access, articles::PageCache, db, router, sites, statics, stats};
+
+/// The admin API key in the tests.
+const KEY: &str = "test-key-0123456789abcdef0123456789";
+
+/// A fresh folder under the system temp dir, removed on drop.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "site-server-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(dir: &Path, rel: &str, body: &str) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+const MANIFEST: &str = r#"{ "id": "pdf", "name": "Online PDF Tools", "origin": "https://pdfmx.com", "defaultLang": "en",
+  "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},{"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"}],
+  "betterlytics": {"dashboard": "an old build's key, ignored"},
+  "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":2},
+                "blog": {"route":"/blog/{slug}/","index":"/blog/","perPage":20} },
+  "tools": { "compress": {"route":"/compress-pdf/","langs":["en","ru"]} },
+  "pages": [ {"id":"tools/compress","type":"tools","title":"Compress PDF","route":"/compress-pdf/","paths":{"en":"/compress-pdf/","ru":"/ru/compress-pdf/"}} ] }"#;
+
+fn article_shell(lang: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"{lang}\"><head><!--@@head@@--></head><body><h1>@@h1@@</h1><p class=\"lead\">@@lead@@</p>\
+         <!--@@if:draft--><p class=\"draft\">DRAFT</p><!--@@end:draft-->\
+         <!--@@if:toc--><nav class=\"toc\"><!--@@each:toc--><a href=\"#@@toc.id@@\">@@toc.text@@</a><!--@@end:toc--></nav><!--@@end:toc-->\
+         <article><!--@@body@@--></article>\
+         <!--@@cut:tool-slot--><div class=\"tool\" data-tool=\"@@tool@@\"></div><!--@@end:tool-slot-->\
+         <ul class=\"langs\"><!--@@each:langs--><li><a href=\"@@langs.href@@\" data-current=\"@@langs.current@@\">@@langs.name@@</a></li><!--@@end:langs--></ul>\
+         <!--@@each:faq--><dl><dt>@@faq.q@@</dt><dd><!--@@faq.a@@--></dd></dl><!--@@end:faq-->\
+         <!--@@each:related--><a class=\"rel\" href=\"@@related.href@@\" data-t=\"@@related.tool@@\">@@related.title@@</a><!--@@end:related-->\
+         <!--@@unknown-marker--><!--@@nope@@-->\
+         <a class=\"list\" href=\"@@list@@\">list</a><span class=\"min\">@@minutes@@ min</span></body></html>"
+    )
+}
+
+fn list_shell(lang: &str, title: &str) -> String {
+    format!(
+        "<html lang=\"{lang}\"><head><!--@@head@@--></head><body><!--@@cut:title-guides-->{title}<!--@@end:title-guides-->\
+         <h1>@@title@@</h1><!--@@if:fallback--><p class=\"fallback\">fallback</p><!--@@end:fallback-->\
+         <!--@@each:items--><a class=\"item\" href=\"@@items.href@@\" lang=\"@@items.lang@@\">@@items.title@@</a><!--@@end:items-->\
+         <a class=\"prev\" href=\"@@prev@@\"></a><a class=\"next\" href=\"@@next@@\"></a><span class=\"page\">@@page@@/@@pages@@</span></body></html>"
+    )
+}
+
+pub struct Fixture {
+    pub st: Shared,
+    pub pdf: TempDir,
+    _tag: TempDir,
+    _db: TempDir,
+    pub db_path: PathBuf,
+}
+
+/// Site "pdf" (with `_site.json` and shells) and site "tagwipe" (a plain static build).
+/// Two sites; with `admin`, the admin API (key [`KEY`]).
+fn fixture(admin: bool) -> Fixture {
+    fixture_with(admin, stats::geo::Source::Off)
+}
+
+fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
+    let (pdf, tag, dbdir) = (TempDir::new(), TempDir::new(), TempDir::new());
+    write(&pdf.0, "index.html", "pdf home");
+    write(&pdf.0, "404.html", "pdf 404");
+    write(&pdf.0, "sitemap-pages.xml", "<urlset/>");
+    write(&pdf.0, "_site.json", MANIFEST);
+    write(&pdf.0, "_site.json.br", "compressed");
+    write(&pdf.0, "_shell/article/index.html", &article_shell("en"));
+    write(&pdf.0, "ru/_shell/article/index.html", &article_shell("ru"));
+    write(&pdf.0, "_shell/list/index.html", &list_shell("en", "Guides &amp; tips"));
+    write(&pdf.0, "ru/_shell/list/index.html", &list_shell("ru", "Гайды"));
+    write(&pdf.0, "_admin/notes.txt", "secret");
+    write(&tag.0, "index.html", "tagwipe home");
+    write(&tag.0, "404.html", "tagwipe 404");
+    let db_path = dbdir.0.join("sites.sqlite");
+    let st = Arc::new(AppState {
+        sites: vec![sites::Site::new("pdfmx.com", &pdf.0), sites::Site::new("tagwipe.com", &tag.0)],
+        api: admin.then(|| access::ApiKey::new(KEY).unwrap()),
+        db: db::Db::open(&db_path).unwrap(),
+        stats: Some(stats::Stats::open(&dbdir.0.join("visits.sqlite"), geo, 730).unwrap()),
+        pages: PageCache::new(8 * 1024 * 1024),
+    });
+    Fixture { st, pdf, _tag: tag, _db: dbdir, db_path }
+}
+
+fn text(title: &str, body: &str) -> db::TextInput {
+    db::TextInput {
+        title: title.into(),
+        description: format!("About {title}"),
+        h1: format!("{title} H1"),
+        lead: "Lead".into(),
+        body: body.into(),
+        faq: "[]".into(),
+    }
+}
+
+/// Publishes in order, so the last one is the newest.
+fn add(st: &AppState, kind: &str, slug: &str, tool: Option<&str>, t: &db::TextInput, publish: bool) -> i64 {
+    st.db
+        .with(|c| {
+            let id = db::create(c, &db::NewArticle { site: "pdf", kind, slug, tool, lang: "en", text: t }, "test")?;
+            if publish {
+                let a = db::article_by_id(c, id)?.unwrap();
+                db::set_status(c, &a, "published", &[])?;
+                // distinct, increasing publication times
+                c.execute("UPDATE articles SET published = ?2 WHERE id = ?1", rusqlite::params![id, format!("2026-11-{:02}T10:00:00Z", 10 + id)])?;
+            }
+            Ok(id)
+        })
+        .unwrap()
+}
+
+const BODY: &str = "Intro with [merge guide](article:second) and [the tool](tool:compress).\n\n\
+                    ## One\n\nText.\n\n## Two\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n## Three\n\n> Tip\n";
+
+/// en: main (tool, ru text, faq), second, third (guides); post (blog); draft-one (draft).
+fn seed(st: &AppState) -> (i64, i64, i64, i64, i64) {
+    let mut main = text("Compress for email", BODY);
+    main.faq = json!([{ "q": "Is it free?", "a": "Yes, **free**." }]).to_string();
+    let a1 = add(st, "guides", "compress-pdf-for-email", Some("compress"), &main, true);
+    st.db
+        .with(|c| db::save_text(c, a1, "ru", "en", &text("Сжать для почты", "Текст.\n\n## Раз\n"), true, "test"))
+        .unwrap();
+    let a2 = add(st, "guides", "second", None, &text("Second", "Second body."), true);
+    let a3 = add(st, "guides", "third", None, &text("Third", "Third body."), true);
+    let post = add(st, "blog", "post", None, &text("Post", "Post body."), true);
+    let draft = add(st, "guides", "draft-one", None, &text("Draft", "Draft body."), false);
+    (a1, a2, a3, draft, post)
+}
+
+struct Req<'a> {
+    method: Method,
+    host: &'a str,
+    path: &'a str,
+    auth: bool,
+    body: Option<Value>,
+}
+
+impl<'a> Req<'a> {
+    fn get(host: &'a str, path: &'a str) -> Self {
+        Self { method: Method::GET, host, path, auth: false, body: None }
+    }
+    fn auth(mut self) -> Self {
+        self.auth = true;
+        self
+    }
+    fn write(method: Method, path: &'a str, body: Value) -> Self {
+        Self { method, host: "pdfmx.com", path, auth: true, body: Some(body) }
+    }
+}
+
+async fn send(st: &Shared, r: Req<'_>) -> Response {
+    let mut req = Request::builder().method(r.method).uri(r.path).header(header::HOST, r.host);
+    if r.auth {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {KEY}"));
+    }
+    let body = r.body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+    router(st.clone()).oneshot(req.body(body).unwrap()).await.unwrap()
+}
+
+/// A request to `host` with any headers and a body.
+async fn raw(st: &Shared, method: Method, host: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut req = Request::builder().method(method).uri(path).header(header::HOST, host);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    router(st.clone()).oneshot(req.body(Body::from(body.to_owned())).unwrap()).await.unwrap()
+}
+
+async fn get(st: &Shared, host: &str, path: &str) -> Response {
+    send(st, Req::get(host, path)).await
+}
+
+async fn text_of(res: Response) -> String {
+    String::from_utf8(to_bytes(res.into_body(), 1 << 22).await.unwrap().to_vec()).unwrap()
+}
+
+async fn json_of(res: Response) -> Value {
+    serde_json::from_str(&text_of(res).await).unwrap()
+}
+
+fn location(res: &Response) -> &str {
+    res.headers().get(header::LOCATION).map_or("", |v| v.to_str().unwrap())
+}
+
+// ---------------------------------------------------------------- hosts and static files
+
+fn host_headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+        h.insert(*k, HeaderValue::from_static(v));
+    }
+    h
+}
+
+#[test]
+fn host_selection() {
+    let f = fixture(false);
+    let pick = |pairs: &[(&'static str, &'static str)]| f.st.site_for(&host_headers(pairs)).host.clone();
+    assert_eq!(pick(&[("host", "pdfmx.com")]), "pdfmx.com");
+    assert_eq!(pick(&[("host", "tagwipe.com")]), "tagwipe.com");
+    // port, case, trailing dot and www. are ignored
+    assert_eq!(pick(&[("host", "tagwipe.com:8443")]), "tagwipe.com");
+    assert_eq!(pick(&[("host", "TagWipe.COM.")]), "tagwipe.com");
+    assert_eq!(pick(&[("host", "www.tagwipe.com")]), "tagwipe.com");
+    // unknown or missing host → first site
+    assert_eq!(pick(&[("host", "127.0.0.1:8080")]), "pdfmx.com");
+    assert_eq!(pick(&[("host", "[::1]:8080")]), "pdfmx.com");
+    assert_eq!(pick(&[("host", "evil.example")]), "pdfmx.com");
+    assert_eq!(pick(&[]), "pdfmx.com");
+    // X-Forwarded-Host only when Host names no site
+    assert_eq!(pick(&[("host", "127.0.0.1:8080"), ("x-forwarded-host", "tagwipe.com")]), "tagwipe.com");
+    assert_eq!(pick(&[("host", "pdfmx.com"), ("x-forwarded-host", "tagwipe.com")]), "pdfmx.com");
+}
+
+#[test]
+fn host_normalization() {
+    assert_eq!(sites::normalize_host("PDFMX.com.:443"), "pdfmx.com");
+    assert_eq!(sites::normalize_host(" localhost:5173 "), "localhost");
+    assert_eq!(sites::normalize_host("[::1]:8080"), "[::1]");
+    assert_eq!(sites::normalize_host(""), "");
+}
+
+#[test]
+fn sites_env() {
+    let s = sites::parse_sites(" pdfmx.com=/app/sites/pdf , TagWipe.com=/app/sites/tagwipe ,").unwrap();
+    assert_eq!(
+        s,
+        vec![
+            ("pdfmx.com".to_owned(), PathBuf::from("/app/sites/pdf")),
+            ("tagwipe.com".to_owned(), PathBuf::from("/app/sites/tagwipe")),
+        ]
+    );
+    assert!(sites::parse_sites("pdfmx.com").is_err());
+    assert!(sites::parse_sites("=/x").is_err());
+    assert!(sites::parse_sites("a.com=").is_err());
+    assert!(sites::parse_sites("a.com=/x,A.com=/y").is_err());
+    assert!(sites::parse_sites(" , ").is_err());
+}
+
+#[test]
+fn private_paths() {
+    for p in [
+        "/_admin", "/_admin/", "/_admin/index.json", "/%5Fadmin/index.json", "/%5fadmin/x", "//_admin/x", "/./_admin/x",
+        "/_ADMIN/index.json", "/_admin%2Findex.json", "/_site.json", "/_site.json.br", "/%5Fsite.json", "/_SITE.JSON",
+        "/_shell/article/index.html", "/ru/_shell/list/index.html", "/ru/%5Fshell/list/", "/guides/_admin/",
+    ] {
+        assert!(statics::is_private(p), "{p}");
+    }
+    for p in ["/", "/admin", "/_app/x.js", "/_administrator/", "/site.json", "/shell/", "/guides/x/"] {
+        assert!(!statics::is_private(p), "{p}");
+    }
+}
+
+#[tokio::test]
+async fn each_host_gets_its_own_site() {
+    let f = fixture(false);
+    let res = get(&f.st, "pdfmx.com", "/").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(res.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(res.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
+    assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(text_of(res).await, "pdf home");
+
+    assert_eq!(text_of(get(&f.st, "tagwipe.com:443", "/").await).await, "tagwipe home");
+    assert_eq!(text_of(get(&f.st, "127.0.0.1:8080", "/").await).await, "pdf home");
+
+    let res = get(&f.st, "tagwipe.com", "/nope/").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(res.headers()["cross-origin-opener-policy"], "same-origin");
+    assert_eq!(text_of(res).await, "tagwipe 404");
+    // a site without _site.json has no article routes
+    assert_eq!(get(&f.st, "tagwipe.com", "/guides/").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn build_internals_are_never_served() {
+    let f = fixture(true);
+    for path in [
+        "/_site.json", "/_site.json.br", "/_shell/article/index.html", "/ru/_shell/list/index.html", "/_admin/notes.txt",
+        "/%5Fsite.json", "//_shell/article/index.html", "/./_admin/notes.txt",
+    ] {
+        // with valid admin credentials too: these files are only read by the server itself
+        let res = send(&f.st, Req::get("pdfmx.com", path).auth()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(text_of(res).await, "pdf 404", "{path}");
+    }
+}
+
+// ---------------------------------------------------------------- articles
+
+#[tokio::test]
+async fn article_page() {
+    let f = fixture(false);
+    seed(&f.st);
+    let res = get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    let h = text_of(res).await;
+    assert!(h.starts_with("<!doctype html><html lang=\"en\"><head><title>Compress for email | Online PDF Tools</title>"), "{h}");
+    assert!(!h.contains("<!--@@") && !h.contains("@@"), "no marker left: {h}");
+    assert!(h.contains("<meta name=\"description\" content=\"About Compress for email\">"), "{h}");
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\">"));
+    assert!(h.contains("hreflang=\"en\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("hreflang=\"x-default\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("<meta property=\"og:type\" content=\"article\">"));
+    assert!(h.contains("\"@type\":\"BlogPosting\"") && h.contains("\"@type\":\"BreadcrumbList\"") && h.contains("\"@type\":\"FAQPage\""));
+    assert!(h.contains("\"name\":\"Guides & tips\"") || h.contains("\"name\":\"Guides \\u0026 tips\""), "{h}");
+    assert!(!h.contains("DRAFT") && !h.contains("noindex"));
+    assert!(h.contains("<h1>Compress for email H1</h1>"));
+    // body: links resolved, table, callout; no `{{tool}}` in the body: the slot stays in the shell's place
+    assert!(h.contains("<a href=\"/guides/second/\">merge guide</a>"), "{h}");
+    assert!(h.contains("<a href=\"/compress-pdf/\">the tool</a>"), "{h}");
+    let slot = h.find("<div class=\"tool\" data-tool=\"compress\"></div>").expect("tool slot");
+    assert!(slot > h.find("</article>").unwrap());
+    assert_eq!(h.matches("data-tool=").count(), 1);
+    assert!(h.contains("<th scope=\"row\" data-label=\"A\">1</th>") && h.contains("<aside class=\"callout\">"));
+    // toc (3 h2), languages, FAQ, related (newest first), list link
+    assert!(h.contains("<nav class=\"toc\"><a href=\"#one\">One</a><a href=\"#two\">Two</a><a href=\"#three\">Three</a></nav>"));
+    assert!(h.contains("<a href=\"/guides/compress-pdf-for-email/\" data-current=\"true\">English</a>"));
+    assert!(h.contains("<a href=\"/ru/guides/compress-pdf-for-email/\" data-current=\"false\">Русский</a>"));
+    assert!(h.contains("<dt>Is it free?</dt><dd><p>Yes, <strong>free</strong>.</p>\n</dd>"), "{h}");
+    let (third, second) = (h.find("class=\"rel\" href=\"/guides/third/\"").unwrap(), h.find("class=\"rel\" href=\"/guides/second/\"").unwrap());
+    assert!(third < second);
+    assert!(h.contains("href=\"/guides/third/\" data-t=\"\">"), "related.tool: {h}");
+    assert!(h.contains("<a class=\"list\" href=\"/guides/\">list</a><span class=\"min\">1 min</span>"));
+
+    // the Russian text in the Russian shell; `langs` of a missing language → its list page
+    let h = text_of(get(&f.st, "pdfmx.com", "/ru/guides/compress-pdf-for-email/").await).await;
+    assert!(h.contains("<html lang=\"ru\">") && h.contains("<h1>Сжать для почты H1</h1>"));
+    assert!(!h.contains("<nav class=\"toc\">"), "one h2 only: no toc");
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/second/").await).await;
+    assert!(h.contains("<a href=\"/ru/guides/\" data-current=\"false\">Русский</a>"), "{h}");
+    assert!(!h.contains("hreflang=\"ru\""), "{h}");
+    assert!(!h.contains("data-tool"), "no tool: no slot");
+
+    // `{{tool}}` in the body: the slot moves there, once
+    let main = f.st.db.with(|c| db::article(c, "pdf", "guides", "compress-pdf-for-email")).unwrap().unwrap();
+    f.st.db
+        .with(|c| db::save_text(c, main.id, "en", "en", &text("Compress for email", "Intro\n\n{{tool}}\n\n## A\n\nText.\n"), false, "test"))
+        .unwrap();
+    f.st.pages.clear();
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await;
+    assert_eq!(h.matches("data-tool=").count(), 1, "{h}");
+    let slot = h.find("data-tool=\"compress\"").unwrap();
+    assert!(slot > h.find("Intro").unwrap() && slot < h.find("<h2 id=\"a\">").unwrap(), "{h}");
+    assert!(!h.contains("{{tool}}"));
+
+    // no Russian text → 404; missing slash → 301; unknown slug → 404
+    assert_eq!(get(&f.st, "pdfmx.com", "/ru/guides/second/").await.status(), StatusCode::NOT_FOUND);
+    let res = get(&f.st, "pdfmx.com", "/guides/second").await;
+    assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/second/"));
+    let res = get(&f.st, "pdfmx.com", "/guides/nope/").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(text_of(res).await, "pdf 404");
+}
+
+#[tokio::test]
+async fn drafts_only_through_signed_previews() {
+    let f = fixture(true);
+    let (a1, _, _, draft, _) = seed(&f.st);
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+    // the API key does not open drafts on the site
+    assert_eq!(send(&f.st, Req::get("pdfmx.com", "/guides/draft-one/").auth()).await.status(), StatusCode::NOT_FOUND);
+    // drafts are not listed
+    assert!(!text_of(get(&f.st, "pdfmx.com", "/guides/").await).await.contains("draft-one"));
+
+    // the article API hands out signed preview links, one per language with a text
+    let v = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{draft}")).auth()).await).await;
+    let link = v["previews"]["en"].as_str().unwrap().to_owned();
+    assert!(link.starts_with(&format!("/admin/preview/{draft}/en?until=")) && v["previews"]["ru"].is_null(), "{v}");
+    let res = get(&f.st, "pdfmx.com", &link).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    let h = text_of(res).await;
+    assert!(h.contains("<p class=\"draft\">DRAFT</p>") && h.contains("noindex"));
+    // on the other site's host too (the admin opens it on the article's own site)
+    assert_eq!(get(&f.st, "tagwipe.com", &link).await.status(), StatusCode::OK);
+    // the preview was not cached for everyone
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+
+    // without a signature, with someone else's, for another article or language, run out: no
+    let forged = |from: &str, to: &str| link.replace(from, to);
+    let until: i64 = link.split("until=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
+    for bad in [
+        format!("/admin/preview/{draft}/en"),
+        forged("sig=", "sig=00"),
+        forged(&format!("/{draft}/"), &format!("/{a1}/")),
+        forged("/en?", "/ru?"),
+        forged(&format!("until={until}"), &format!("until={}", until + 10)),
+        forged(&format!("until={until}"), "until=1000"),
+    ] {
+        let res = get(&f.st, "pdfmx.com", &bad).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{bad}");
+        assert!(text_of(res).await.contains("устарела"), "{bad}");
+    }
+    // a key made from another API key does not fit
+    let other = access::ApiKey::new("another-key-0123456789abcdef0123").unwrap();
+    assert_eq!(get(&f.st, "pdfmx.com", &other.preview_path(draft, "en")).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn list_pages() {
+    let f = fixture(false);
+    seed(&f.st);
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/").await).await;
+    // a list shell without its own <title>: the server gives it one, once
+    assert_eq!(h.matches("<title>").count(), 1, "{h}");
+    assert!(!h.contains("og:title"), "{h}");
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:url\" content=\"https://pdfmx.com/guides/\">"), "{h}");
+    assert!(h.contains("<h1>Guides &amp; tips</h1>"), "{h}");
+    let items: Vec<&str> = h.match_indices("class=\"item\" href=\"").map(|(i, _)| &h[i + 19..i + 40]).collect();
+    assert_eq!(items.len(), 2, "{h}");
+    assert!(items[0].starts_with("/guides/third/") && items[1].starts_with("/guides/second/"), "{items:?}");
+    assert!(h.contains("<a class=\"prev\" href=\"\"></a><a class=\"next\" href=\"/guides/page/2/\"></a><span class=\"page\">1/2</span>"));
+    assert!(h.contains("hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/\"") && h.contains("hreflang=\"x-default\""));
+
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/page/2/").await).await;
+    assert!(h.contains("href=\"/guides/compress-pdf-for-email/\"") && h.contains("<span class=\"page\">2/2</span>"));
+    assert!(h.contains("<a class=\"prev\" href=\"/guides/\"></a><a class=\"next\" href=\"\"></a>"));
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/page/2/\">") && !h.contains("hreflang"));
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/page/3/").await.status(), StatusCode::NOT_FOUND);
+    let res = get(&f.st, "pdfmx.com", "/guides/page/1/").await;
+    assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/"));
+
+    // Russian: its own article; the blog has none in Russian → the English ones, noindex
+    let h = text_of(get(&f.st, "pdfmx.com", "/ru/guides/").await).await;
+    assert!(h.contains("<h1>Гайды</h1>") && h.contains("href=\"/ru/guides/compress-pdf-for-email/\" lang=\"ru\""));
+    assert!(!h.contains("fallback"));
+    let h = text_of(get(&f.st, "pdfmx.com", "/ru/blog/").await).await;
+    assert!(h.contains("<p class=\"fallback\">fallback</p>") && h.contains("href=\"/blog/post/\" lang=\"en\""), "{h}");
+    assert!(h.contains("noindex, follow") && !h.contains("hreflang"), "{h}");
+    assert!(h.contains("<h1>blog</h1>"), "no title anywhere: the type name");
+
+    // a list shell with its own <title> and description: kept once, and its title names the list
+    let own = list_shell("en", "x").replace(
+        "<head><!--@@head@@-->",
+        "<head><meta name=\"description\" content=\"All guides\"><!--@@head@@--><title>PDF guides | Online PDF Tools</title>",
+    );
+    write(&f.pdf.0, "_shell/list/index.html", &own);
+    f.st.pages.clear();
+    let h = text_of(get(&f.st, "pdfmx.com", "/blog/").await).await;
+    assert_eq!(h.matches("<title>").count(), 1, "{h}");
+    assert_eq!(h.matches("name=\"description\"").count(), 1, "{h}");
+    assert!(h.contains("<h1>PDF guides</h1>"), "{h}");
+}
+
+#[tokio::test]
+async fn removed_articles_redirect_or_are_gone() {
+    let f = fixture(true);
+    let (a1, a2, a3, draft, post) = seed(&f.st);
+    let del = |id: i64, body: Value| {
+        let st = f.st.clone();
+        async move { json_of(send(&st, Req::write(Method::DELETE, &format!("/admin/api/articles/{id}"), body)).await).await }
+    };
+    let redirects = |path: &'static str, to: &'static str| {
+        let st = f.st.clone();
+        async move {
+            let res = get(&st, "pdfmx.com", path).await;
+            assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, to), "{path}");
+        }
+    };
+    // warm the cache: deleting must drop it
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await.status(), StatusCode::OK);
+
+    // default: each language goes to the tool's page in that language…
+    let v = del(a1, json!({})).await;
+    assert_eq!(v["gone"], 2, "en and ru");
+    assert_eq!(v["targets"]["/ru/guides/compress-pdf-for-email/"], "/ru/compress-pdf/");
+    redirects("/guides/compress-pdf-for-email/", "/compress-pdf/").await;
+    redirects("/ru/guides/compress-pdf-for-email/", "/ru/compress-pdf/").await;
+    // …or, without a tool, to the type's list
+    del(a2, json!({})).await;
+    redirects("/guides/second/", "/guides/").await;
+    // 410 only when asked for
+    assert_eq!(del(post, json!({ "gone": true })).await["gone"], 1);
+    let res = get(&f.st, "pdfmx.com", "/blog/post/").await;
+    assert_eq!(res.status(), StatusCode::GONE);
+    assert_eq!(text_of(res).await, "pdf 404");
+    // an explicit target gets each language's prefix
+    let id = add(&f.st, "guides", "custom", None, &text("Custom", "Body."), true);
+    f.st.db.with(|c| db::save_text(c, id, "ru", "en", &text("Своя", "Текст."), true, "test")).unwrap();
+    del(id, json!({ "redirect": "/merge-pdf/" })).await;
+    redirects("/guides/custom/", "/merge-pdf/").await;
+    redirects("/ru/guides/custom/", "/ru/merge-pdf/").await;
+    let bad = send(&f.st, Req::write(Method::DELETE, &format!("/admin/api/articles/{a3}"), json!({ "redirect": "https://evil.example/" }))).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    // cascade: no texts or revisions left behind
+    let left: (i64, i64) = f
+        .st
+        .db
+        .with(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM texts WHERE article_id IN (?1, ?2)), (SELECT COUNT(*) FROM revisions WHERE article_id IN (?1, ?2))",
+                [a1, a2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(left, (0, 0));
+    // a never-published draft leaves no gone rows
+    assert_eq!(del(draft, json!({})).await["gone"], 0);
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+
+    // a new slug: 301 from every old address, chains resolve in one hop
+    let rename = |slug: &'static str| {
+        let st = f.st.clone();
+        async move {
+            let res = send(&st, Req::write(Method::POST, &format!("/admin/api/articles/{a3}"), json!({ "slug": slug }))).await;
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+    };
+    rename("third-v2").await;
+    redirects("/guides/third/", "/guides/third-v2/").await;
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/third-v2/").await.status(), StatusCode::OK);
+    rename("third-v3").await;
+    redirects("/guides/third/", "/guides/third-v3/").await;
+    redirects("/guides/third-v2/", "/guides/third-v3/").await;
+    // renaming back makes the old address live again
+    rename("third").await;
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/third/").await.status(), StatusCode::OK);
+    redirects("/guides/third-v3/", "/guides/third/").await;
+    redirects("/guides/third-v2/", "/guides/third/").await;
+    // and deleting it sends the whole chain to the list
+    del(a3, json!({})).await;
+    redirects("/guides/third/", "/guides/").await;
+    redirects("/guides/third-v2/", "/guides/").await;
+
+    // one address per page: `index.html` → its folder
+    redirects("/guides/index.html", "/guides/").await;
+    let res = get(&f.st, "pdfmx.com", "/index.html?x=1").await;
+    assert_eq!(location(&res), "/?x=1");
+}
+
+#[tokio::test]
+async fn sitemaps() {
+    let f = fixture(false);
+    seed(&f.st);
+    let res = get(&f.st, "pdfmx.com", "/sitemap.xml").await;
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/xml; charset=utf-8");
+    let x = text_of(res).await;
+    assert!(x.contains("<sitemap><loc>https://pdfmx.com/sitemap-pages.xml</loc></sitemap>"), "{x}");
+    assert!(x.contains("<loc>https://pdfmx.com/sitemap-articles-1.xml</loc>") && !x.contains("articles-2"), "{x}");
+    let x = text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await;
+    assert_eq!(x.matches("<url>").count(), 8, "4 en + 1 ru articles, no draft; lists: guides en+ru, blog en: {x}");
+    assert!(x.contains("<url><loc>https://pdfmx.com/ru/guides/</loc><lastmod>"), "{x}");
+    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/\"/>"), "{x}");
+    assert!(x.contains("<url><loc>https://pdfmx.com/blog/</loc>") && !x.contains("/ru/blog/"), "{x}");
+    assert!(x.contains(
+        "<url><loc>https://pdfmx.com/ru/guides/compress-pdf-for-email/</loc><lastmod>"
+    ));
+    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/compress-pdf-for-email/\"/>"));
+    assert!(x.contains("hreflang=\"x-default\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\"/>"));
+    assert!(!x.contains("draft-one"));
+    assert_eq!(get(&f.st, "pdfmx.com", "/sitemap-articles-2.xml").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "pdfmx.com", "/sitemap-articles-01.xml").await.status(), StatusCode::NOT_FOUND);
+    // the static sitemap of a site without _site.json is untouched
+    assert_eq!(get(&f.st, "tagwipe.com", "/sitemap.xml").await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn latest_articles_api() {
+    let f = fixture(false);
+    seed(&f.st);
+    let res = get(&f.st, "pdfmx.com", "/_api/articles?type=guides&lang=ru&limit=5").await;
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=300");
+    let v = json_of(res).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!(v[0]["href"], "/ru/guides/compress-pdf-for-email/");
+    assert_eq!(v[0]["title"], "Сжать для почты");
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?limit=2").await).await;
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["href"], "/blog/post/", "newest first, every type");
+    // no Russian blog posts: the English ones
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?type=blog&lang=ru").await).await;
+    assert_eq!((v[0]["href"].as_str(), v[0]["lang"].as_str()), (Some("/blog/post/"), Some("en")));
+    // only articles about one tool
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?tool=compress").await).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert_eq!((v[0]["href"].as_str(), v[0]["tool"].as_str()), (Some("/guides/compress-pdf-for-email/"), Some("compress")));
+    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/articles?tool=nope").await).await, json!([]));
+}
+
+#[tokio::test]
+async fn cache_follows_writes() {
+    let f = fixture(true);
+    let (a1, ..) = seed(&f.st);
+    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("Compress for email H1"));
+    // an admin save is visible at once
+    let body = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" } });
+    let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json_of(res).await;
+    assert_eq!(v["texts"]["en"]["version"], 2);
+    assert_eq!(v["langs"]["ru"]["state"], "stale", "the source changed after the translation");
+    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"));
+
+    // another process (the Node tools) writing: the fingerprint changes, the watcher clears
+    let before = f.st.fingerprint();
+    let other = rusqlite::Connection::open(&f.db_path).unwrap();
+    other.execute("UPDATE texts SET h1 = 'From Node' WHERE article_id = ?1 AND lang = 'en'", [a1]).unwrap();
+    assert_ne!(f.st.fingerprint(), before);
+    // and a shell change too
+    let before = f.st.fingerprint();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&f.pdf.0, "_shell/article/index.html", &format!("{}<!-- v2 -->", article_shell("en")));
+    assert_ne!(f.st.fingerprint(), before);
+}
+
+// ---------------------------------------------------------------- admin API
+
+#[tokio::test]
+async fn admin_api_needs_the_key() {
+    let f = fixture(true);
+    for path in ["/admin/api/sites", "/admin/api/articles", "/admin/api/articles/1"] {
+        for headers in [
+            vec![],
+            vec![("authorization", "Bearer wrong-key-0123456789abcdef0123")],
+            vec![("authorization", &*format!("Basic {KEY}"))],
+            vec![("authorization", &*format!("Bearer {}", &KEY[..KEY.len() - 1]))],
+            vec![("cookie", &*format!("admin={KEY}"))],
+        ] {
+            let res = raw(&f.st, Method::GET, "pdfmx.com", path, &headers, "").await;
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} {headers:?}");
+            assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let res = raw(&f.st, Method::GET, "pdfmx.com", &format!("{path}?key={KEY}"), &[], "").await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "not in the address");
+    }
+    let res = send(&f.st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    // on any of the server's hosts, and on its own address
+    for host in ["tagwipe.com", "127.0.0.1:8080", "localhost:8080"] {
+        assert_eq!(send(&f.st, Req::get(host, "/admin/api/sites").auth()).await.status(), StatusCode::OK, "{host}");
+    }
+    // the old admin page is gone; anything else under /admin is the site's 404
+    for path in ["/admin", "/admin/", "/admin/other", "/admin/passkey/options"] {
+        let res = send(&f.st, Req::get("pdfmx.com", path).auth()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(text_of(res).await, "pdf 404", "{path}");
+    }
+}
+
+#[test]
+fn api_keys_must_be_long() {
+    assert!(access::ApiKey::new("short").is_err());
+    assert!(access::ApiKey::new("has spaces in it 0123456789abcdef").is_err());
+    assert!(access::ApiKey::new(KEY).is_ok());
+}
+
+#[tokio::test]
+async fn admin_api_off_without_a_key() {
+    let f = fixture(false);
+    for path in ["/admin", "/admin/", "/admin/api/sites", "/admin/api/articles", "/admin/preview/1/en?until=1&sig=00"] {
+        let res = send(&f.st, Req::get("tagwipe.com", path).auth()).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(text_of(res).await, "tagwipe 404");
+    }
+}
+
+/// Revisions name who saved them: the admin passes its user in `X-Admin-User`.
+#[tokio::test]
+async fn admin_writes_record_the_author() {
+    let f = fixture(true);
+    let (a1, ..) = seed(&f.st);
+    let body = json!({ "text": { "title": "T", "description": "D", "h1": "H", "body": "B" } }).to_string();
+    let auth = format!("Bearer {KEY}");
+    for (user, expect) in [(Some("Анна"), "Анна"), (Some("%D0%90%D0%BD%D0%BD%D0%B0%20K"), "Анна K"), (None, "admin"), (Some("   "), "admin")] {
+        let mut h = vec![("authorization", auth.as_str()), ("content-type", "application/json")];
+        if let Some(u) = user {
+            h.push(("x-admin-user", u));
+        }
+        let res = raw(&f.st, Method::POST, "pdfmx.com", &format!("/admin/api/articles/{a1}/texts/en"), &h, &body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let author: String = f
+            .st
+            .db
+            .with(|c| c.query_row("SELECT author FROM revisions WHERE article_id = ?1 ORDER BY id DESC LIMIT 1", [a1], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(author, expect);
+    }
+    let long = "x".repeat(200);
+    assert_eq!(access::author(&host_headers(&[])), "admin");
+    let mut h = HeaderMap::new();
+    h.insert("x-admin-user", HeaderValue::from_str(&long).unwrap());
+    assert_eq!(access::author(&h).len(), 64);
+}
+
+#[tokio::test]
+async fn admin_sites_and_article_list() {
+    let f = fixture(true);
+    seed(&f.st);
+    let v = json_of(send(&f.st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await).await;
+    let sites = v["sites"].as_array().unwrap();
+    assert_eq!(sites[0]["manifest"]["id"], "pdf");
+    assert_eq!(sites[0]["manifest"]["pages"][0]["paths"]["ru"], "/ru/compress-pdf/");
+    assert_eq!(sites[0]["articles"]["guides"]["published"], 3);
+    assert_eq!(sites[0]["articles"]["guides"]["draft"], 1);
+    assert_eq!(sites[0]["langs"]["ru"]["present"], 1);
+    assert!(sites[1]["manifest"].is_null() && sites[1]["error"].as_str().unwrap().contains("_site.json"));
+
+    let list = |q: &str| {
+        let st = f.st.clone();
+        let path = format!("/admin/api/articles?{q}");
+        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+    };
+    let v = list("").await;
+    assert_eq!(v["total"], 5);
+    assert_eq!(v["items"][0]["slug"], "draft-one", "newest first (a draft by its creation date)");
+    let main = v["items"].as_array().unwrap().iter().find(|i| i["slug"] == "compress-pdf-for-email").unwrap();
+    assert_eq!((main["fresh"].as_i64(), main["of"].as_i64()), (Some(2), Some(2)));
+    assert_eq!(main["langs"]["ru"]["url"], "https://pdfmx.com/ru/guides/compress-pdf-for-email/");
+    assert_eq!(main["title"], "Compress for email");
+
+    assert_eq!(list("type=blog").await["total"], 1);
+    assert_eq!(list("status=draft").await["total"], 1);
+    assert_eq!(list("q=Compress").await["total"], 1);
+    assert_eq!(list("q=third").await["total"], 1, "slug match");
+    assert_eq!(list("q=%25").await["total"], 0, "LIKE wildcards are literal");
+    assert_eq!(list("lacking=ru").await["total"], 4, "everything but the translated one");
+    assert_eq!(list("lacking=en").await["total"], 0);
+    assert_eq!(list("lacking=*").await["total"], 4, "any live language");
+    assert_eq!(list("lacking=*&type=blog").await["total"], 1);
+    let v = list("per=2&page=2").await;
+    assert_eq!((v["items"].as_array().unwrap().len(), v["page"].as_i64()), (2, Some(2)));
+    assert_eq!(list("site=tagwipe").await["total"], 0);
+}
+
+#[tokio::test]
+async fn admin_create_edit_publish() {
+    let f = fixture(true);
+    seed(&f.st);
+    let new = json!({ "site": "pdf", "type": "guides", "slug": "new-one", "tool": "compress",
+        "text": { "title": "New", "description": "D", "h1": "New H1", "lead": "L", "body": "Body\n\n## A\n",
+                  "faq": [{ "q": "Q?", "a": "A." }, { "q": "", "a": "" }] } });
+    let res = send(&f.st, Req::write(Method::POST, "/admin/api/articles", new.clone())).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let id = json_of(res).await["id"].as_i64().unwrap();
+    assert_eq!(send(&f.st, Req::write(Method::POST, "/admin/api/articles", new)).await.status(), StatusCode::CONFLICT);
+
+    let bad = |slug: &str, tool: &str| json!({ "site": "pdf", "type": "guides", "slug": slug, "tool": tool,
+        "text": { "title": "T", "description": "D", "h1": "H", "body": "B" } });
+    for (slug, tool) in [("Bad Slug", ""), ("-x", ""), ("ok-slug", "no-such-tool")] {
+        let res = send(&f.st, Req::write(Method::POST, "/admin/api/articles", bad(slug, tool))).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{slug} {tool}");
+    }
+
+    // a draft until published
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/new-one/").await.status(), StatusCode::NOT_FOUND);
+    let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/status"), json!({ "status": "published" }))).await;
+    let v = json_of(res).await;
+    assert_eq!(v["article"]["status"], "published");
+    assert!(v["article"]["published"].is_string());
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/new-one/").await).await;
+    assert!(h.contains("<dt>Q?</dt>") && h.contains("data-tool=\"compress\""));
+
+    // a translation saved from the admin
+    let ru = json!({ "text": { "title": "Новая", "description": "О", "h1": "Новая H1", "body": "Текст" }, "current": true });
+    let v = json_of(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), ru)).await).await;
+    assert_eq!(v["langs"]["ru"]["state"], "published");
+    assert_eq!(v["texts"]["ru"]["source_version"], 1);
+    assert!(text_of(get(&f.st, "pdfmx.com", "/ru/guides/new-one/").await).await.contains("Новая H1"));
+    let missing = json!({ "text": { "title": "", "description": "", "h1": "", "body": "" } });
+    let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), missing)).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/de"), json!({ "text": { "title": "x", "description": "x", "h1": "x", "body": "x" } }))).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "not a site language");
+
+    // full article for the editor; every save left a revision
+    let v = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{id}")).auth()).await).await;
+    assert_eq!(v["texts"]["en"]["faq_items"][0]["q"], "Q?");
+    assert_eq!(v["revisions"], 2);
+    assert_eq!(v["sourceLang"], "en");
+    assert_eq!(send(&f.st, Req::get("pdfmx.com", "/admin/api/articles/9999").auth()).await.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------- visits
+
+const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+
+async fn beacon(st: &Shared, host: &str, ip: &str, ua: &str, body: Value) -> StatusCode {
+    let h = [("user-agent", ua), ("x-forwarded-for", ip), ("content-type", "text/plain;charset=UTF-8")];
+    raw(st, Method::POST, host, "/api/e", &h, &body.to_string()).await.status()
+}
+
+async fn report(st: &Shared, q: &str) -> Value {
+    st.stats.as_ref().unwrap().flush();
+    let now = stats::now();
+    let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=pdf&from={}&to={}&tz=180&{q}", now - 3600, now + 60)).auth()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    json_of(res).await
+}
+
+fn find<'a>(list: &'a Value, key: &str, value: &str) -> &'a Value {
+    list.as_array().unwrap().iter().find(|r| r[key] == value).unwrap_or_else(|| panic!("no {key}={value} in {list}"))
+}
+
+#[tokio::test]
+async fn robots_that_read_pages() {
+    let f = fixture(true);
+    for page in ["compress-pdf", "ru/compress-pdf", "merge-pdf"] {
+        write(&f.pdf.0, &format!("{page}/index.html"), page);
+    }
+    write(&f.pdf.0, "app.css", "body{}");
+    let st = &f.st;
+    const ASKED: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot";
+    const GOOGLE: &str = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+    const TRAIN: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.2; +https://openai.com/gptbot";
+    let read = |ua: &'static str, path: &'static str| async move { raw(st, Method::GET, "pdfmx.com", path, &[("user-agent", ua)], "").await.status() };
+    for path in ["/compress-pdf/", "/ru/compress-pdf/", "/compress-pdf/"] {
+        assert_eq!(read(ASKED, path).await, StatusCode::OK);
+    }
+    assert_eq!(read(TRAIN, "/merge-pdf/").await, StatusCode::OK);
+    assert_eq!(read(GOOGLE, "/merge-pdf/").await, StatusCode::OK);
+    // not pages, pages that are not there, and people: not counted
+    read(GOOGLE, "/app.css").await;
+    assert_eq!(read(GOOGLE, "/nope/").await, StatusCode::NOT_FOUND);
+    read(CHROME, "/merge-pdf/").await;
+
+    let v = report(st, "parts=bots").await;
+    let b = &v["bots"];
+    let asked = find(&b["list"], "bot", "ChatGPT-User");
+    assert_eq!((&asked["kind"], &asked["hits"], &asked["pages"]), (&json!("ai_user"), &json!(3), &json!(2)));
+    assert_eq!(find(&b["list"], "bot", "Googlebot")["hits"], 1);
+    assert_eq!(b["list"].as_array().unwrap().len(), 3);
+    // the languages of a page together; a page people asked about comes first; no search engines
+    assert_eq!(b["pages"], json!([
+        { "page": "/compress-pdf/", "hits": 3, "asked": 3, "by": { "ChatGPT-User": 3 } },
+        { "page": "/merge-pdf/", "hits": 1, "asked": 0, "by": { "GPTBot": 1 } },
+    ]));
+    let day = b["series"].as_array().unwrap().last().unwrap();
+    assert_eq!((&day["search"], &day["ai"], &day["asked"]), (&json!(1), &json!(4), &json!(3)));
+    assert!(v["titles"].is_object());
+    // not asked for: not made
+    assert!(report(st, "parts=totals").await["bots"].is_null());
+}
+
+#[tokio::test]
+async fn the_counter_script_is_served() {
+    let f = fixture(false);
+    let res = get(&f.st, "tagwipe.com", "/api/e.js").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
+    let js = text_of(res).await;
+    assert!(js.contains("window.siteStats = {") && js.contains("'/api/e'"));
+}
+
+/// A site that names its own actions in `_site.json` (`stats`): only those are counted, its
+/// funnel has its steps, its goal is the one reports are made for, and the admin gets the names.
+#[tokio::test]
+async fn a_site_counts_its_own_actions() {
+    let f = fixture(true);
+    write(
+        &f._tag.0,
+        "_site.json",
+        r#"{"id":"tagwipe","name":"TagWipe","origin":"https://tagwipe.com","defaultLang":"en","languages":[{"code":"en"}],
+            "stats":{"goal":"save_initiated","funnel":["files_selected","clean_started","save_initiated","Bad Name","files_selected"],
+                     "events":{"files_selected":{"en":"Files selected","ru":"Выбрали файлы"},"share":"Shared","Not An Id":"x"}}}"#,
+    );
+    let st = &f.st;
+    let go = |host: &'static str, ip: &'static str, body: Value| async move { assert_eq!(beacon(st, host, ip, CHROME, body).await, StatusCode::NO_CONTENT) };
+    // A does every step and shares; `download` is not an action of this site
+    go("tagwipe.com", "198.51.100.7", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    for n in ["files_selected", "clean_started", "save_initiated", "share", "download"] {
+        go("tagwipe.com", "198.51.100.7", json!({ "t": "e", "u": "/", "n": n })).await;
+    }
+    // B only chooses files
+    go("tagwipe.com", "203.0.113.5", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    go("tagwipe.com", "203.0.113.5", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
+    // the other site keeps the common actions and takes none of these
+    go("pdfmx.com", "192.0.2.10", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    go("pdfmx.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
+    go("pdfmx.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "download" })).await;
+
+    let ask = |site: &'static str, q: &'static str| async move {
+        st.stats.as_ref().unwrap().flush();
+        let now = stats::now();
+        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site={site}&from={}&to={}&{q}", now - 3600, now + 60)).auth()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        json_of(res).await
+    };
+    let v = ask("tagwipe", "parts=totals,funnel,events").await;
+    assert_eq!(v["goal"], "save_initiated");
+    assert_eq!(v["funnel"]["steps"], json!(["files_selected", "clean_started", "save_initiated"]));
+    assert_eq!(v["funnel"]["seen"], json!([true, true, true]));
+    assert_eq!(v["funnel"]["total"], json!([2, 2, 1, 1]));
+    assert_eq!((v["totals"]["visits"].as_i64(), v["totals"]["converted"].as_i64()), (Some(2), Some(1)));
+    assert_eq!(v["labels"]["files_selected"]["ru"], "Выбрали файлы");
+    assert_eq!(v["labels"]["share"], "Shared");
+    assert!(v["labels"]["Not An Id"].is_null());
+    let names: Vec<&str> = v["events"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"share") && names.contains(&"save_initiated") && !names.contains(&"download"), "{names:?}");
+    // another goal can still be asked for
+    let v = ask("tagwipe", "parts=totals&goal=files_selected").await;
+    assert_eq!((v["goal"].as_str(), v["totals"]["converted"].as_i64()), (Some("files_selected"), Some(2)));
+
+    let v = ask("pdf", "parts=totals,funnel,events").await;
+    assert_eq!(v["goal"], "download");
+    assert_eq!(v["funnel"]["steps"], json!(["file", "tool_run", "download"]));
+    assert_eq!(v["funnel"]["total"], json!([1, 1, 1, 1]));
+    assert!(v["labels"].is_null());
+    let names: Vec<&str> = v["events"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["download"]);
+
+    // the admin learns the site's actions with the site itself
+    let v = json_of(send(st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await).await;
+    let tag = &v["sites"][1]["manifest"]["stats"];
+    assert_eq!(tag["goal"], "save_initiated");
+    assert_eq!(tag["funnel"], json!(["files_selected", "clean_started", "save_initiated"]));
+    assert_eq!(tag["events"]["files_selected"]["en"], "Files selected");
+    assert!(v["sites"][0]["manifest"]["stats"].is_null());
+}
+
+#[tokio::test]
+async fn funnel_paths_speed_and_marks() {
+    let f = fixture(true);
+    for page in ["compress-pdf", "merge-pdf", "ru/compress-pdf"] {
+        write(&f.pdf.0, &format!("{page}/index.html"), page);
+    }
+    let st = &f.st;
+    let ok = StatusCode::NO_CONTENT;
+    let go = |ip: &'static str, ua: &'static str, body: Value| async move { assert_eq!(beacon(st, "pdfmx.com", ip, ua, body).await, ok) };
+    // A, from Google: the home page, the tool, all the steps, then another tool; a fast computer
+    go("198.51.100.7", CHROME, json!({ "t": "p", "u": "/", "r": "https://www.google.com/", "w": 1512 })).await;
+    go("198.51.100.7", CHROME, json!({ "t": "v", "u": "/", "lcp": 1800.4, "inp": 120, "cls": 0.05, "fcp": 900, "ttfb": 300, "w": 1512 })).await;
+    go("198.51.100.7", CHROME, json!({ "t": "p", "u": "/compress-pdf/", "w": 1512 })).await;
+    go("198.51.100.7", CHROME, json!({ "t": "p", "u": "/compress-pdf/", "w": 1512 })).await; // a reload: not a step
+    for n in ["file", "tool_run", "download"] {
+        go("198.51.100.7", CHROME, json!({ "t": "e", "u": "/compress-pdf/", "n": n, "d": "compress" })).await;
+    }
+    go("198.51.100.7", CHROME, json!({ "t": "p", "u": "/merge-pdf/", "w": 1512 })).await;
+    // B, an iPhone from Telegram on the Russian page: chose a file and left; a slow phone
+    go("203.0.113.5", IPHONE, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://t.me/x", "w": 390, "m": 1 })).await;
+    go("203.0.113.5", IPHONE, json!({ "t": "e", "u": "/ru/compress-pdf/", "n": "file", "d": "compress" })).await;
+    go("203.0.113.5", IPHONE, json!({ "t": "v", "u": "/ru/compress-pdf/", "lcp": 4500, "inp": 600, "cls": 0.3, "w": 390, "m": 1 })).await;
+    // C ran the tool without choosing a file (a tool with nothing to choose); D only came
+    go("192.0.2.10", CHROME, json!({ "t": "p", "u": "/compress-pdf/", "w": 1920 })).await;
+    go("192.0.2.10", CHROME, json!({ "t": "e", "u": "/compress-pdf/", "n": "tool_run", "d": "compress" })).await;
+    go("203.0.114.20", CHROME, json!({ "t": "p", "u": "/compress-pdf/", "w": 1920 })).await;
+    // not measurements: out of range, nothing measured, a page that does not exist
+    go("203.0.114.20", CHROME, json!({ "t": "v", "u": "/compress-pdf/", "lcp": -5, "cls": 99 })).await;
+    go("203.0.114.20", CHROME, json!({ "t": "v", "u": "/nope/", "lcp": 100 })).await;
+
+    let v = report(st, "parts=funnel,paths,vitals").await;
+    let fun = &v["funnel"];
+    assert_eq!(fun["steps"], json!(["file", "tool_run", "download"]));
+    assert_eq!(fun["seen"], json!([true, true, true]));
+    assert_eq!(fun["total"], json!([4, 3, 2, 1]), "a run counts as a file chosen");
+    assert_eq!(find(&fun["page"], "key", "/compress-pdf/")["n"], json!([3, 2, 1, 0]));
+    assert_eq!(find(&fun["page"], "key", "/")["n"], json!([1, 1, 1, 1]));
+    assert_eq!(find(&fun["lang"], "key", "ru")["n"], json!([1, 1, 0, 0]));
+    assert_eq!(find(&fun["source"], "key", "Google")["n"], json!([1, 1, 1, 1]));
+    assert_eq!(find(&fun["device"], "key", "phone")["n"], json!([1, 1, 0, 0]));
+    let pl = fun["pageLang"].as_array().unwrap().iter().find(|r| r["key"] == "/compress-pdf/" && r["lang"] == "ru").unwrap();
+    assert_eq!(pl["n"], json!([1, 1, 0, 0]));
+    assert!(v.get("pages").is_none(), "only the parts asked for");
+
+    let paths = &v["paths"];
+    let home = find(&paths["entries"], "page", "/");
+    assert_eq!((home["visits"].as_i64(), home["left"].as_i64()), (Some(1), Some(0)));
+    assert_eq!(home["next"], json!([{ "page": "/compress-pdf/", "n": 1 }]));
+    let tool = find(&paths["entries"], "page", "/compress-pdf/");
+    assert_eq!((tool["visits"].as_i64(), tool["left"].as_i64()), (Some(3), Some(3)));
+    let pairs: Vec<(String, String, i64)> = paths["pairs"].as_array().unwrap().iter().map(|p| (p["from"].as_str().unwrap().into(), p["to"].as_str().unwrap().into(), p["n"].as_i64().unwrap())).collect();
+    assert_eq!(pairs, vec![("/".into(), "/compress-pdf/".into(), 1), ("/compress-pdf/".into(), "/merge-pdf/".into(), 1)]);
+
+    let vit = &v["vitals"];
+    assert_eq!(vit["desktop"]["lcp"]["p75"], 1800);
+    assert_eq!(vit["desktop"]["cls"]["p75"], 50, "CLS ×1000");
+    assert_eq!(vit["desktop"]["lcp"]["good"], 1.0);
+    assert_eq!(vit["mobile"]["lcp"]["p75"], 4500);
+    assert_eq!(vit["mobile"]["inp"]["poor"], 1.0);
+    assert!(vit["mobile"]["ttfb"].is_null(), "not measured");
+    assert_eq!(vit["desktop"]["n"], 1, "out-of-range values are not measurements");
+    let ru = find(&vit["pages"], "page", "/compress-pdf/");
+    assert_eq!(ru["mobile"]["lcp"]["p75"], 4500);
+    // narrowed to a device
+    let v = report(st, "parts=vitals&device=phone").await;
+    assert!(v["vitals"]["desktop"]["lcp"].is_null());
+
+    // marks: published, translated, edited, a new tool block
+    seed(st);
+    let new = json!({ "site": "pdf", "type": "guides", "slug": "marked", "tool": "compress",
+        "text": { "title": "Marked", "description": "D", "h1": "H", "body": "B" } });
+    let id = json_of(send(st, Req::write(Method::POST, "/admin/api/articles", new)).await).await["id"].as_i64().unwrap();
+    let marks = |st| async move {
+        let now = stats::now();
+        let v = json_of(send(st, Req::get("pdfmx.com", &format!("/admin/api/marks?site=pdf&from={}&to={}", now - 600, now + 60)).auth()).await).await;
+        v["marks"].as_array().unwrap().iter().filter(|m| m["page"] == "/guides/marked/").map(|m| format!("{} {}", m["kind"].as_str().unwrap(), m["lang"].as_str().unwrap())).collect::<Vec<_>>()
+    };
+    assert!(marks(st).await.is_empty(), "a draft is not on the site");
+    send(st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/status"), json!({ "status": "published" }))).await;
+    send(st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), json!({ "text": { "title": "Отмечена", "description": "О", "h1": "Н", "body": "Т" } }))).await;
+    send(st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/en"), json!({ "text": { "title": "Marked", "description": "D2", "h1": "H", "body": "B" } }))).await;
+    send(st, Req::write(Method::POST, &format!("/admin/api/articles/{id}"), json!({ "slug": "marked", "tool": null }))).await;
+    let mut got = marks(st).await;
+    got.sort();
+    assert_eq!(got, vec!["edit en", "publish en", "tool en", "translation ru"]);
+    assert_eq!(get(st, "pdfmx.com", "/admin/api/marks?site=pdf").await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn visits_are_counted() {
+    let f = fixture(true);
+    write(&f.pdf.0, "compress-pdf/index.html", "compress");
+    write(&f.pdf.0, "ru/compress-pdf/index.html", "сжать");
+    let st = &f.st;
+    let ok = StatusCode::NO_CONTENT;
+    // A: from Google to the home page, then the tool, uses it, stays 40 s
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/", "r": "https://www.google.com/search?q=pdf", "w": 1512 })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/compress-pdf/?x=1#top", "w": 1512 })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/compress-pdf/", "n": "tool_run", "d": "compress" })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "x", "u": "/compress-pdf/", "s": 40, "y": 80 })).await, ok);
+    // B: an iPhone from Telegram, the Russian page, leaves at once
+    assert_eq!(beacon(st, "pdfmx.com", "203.0.113.5", IPHONE, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://t.me/somechannel", "w": 390, "m": 1, "q": "utm_source=tg&utm_campaign=winter" })).await, ok);
+    // C: typed the address; then a page that does not exist
+    assert_eq!(beacon(st, "pdfmx.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://pdfmx.com/", "w": 1920 })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/nope/", "w": 1920 })).await, ok);
+    // not counted: crawlers, events nobody defined, odd paths; not a beacon at all: 400
+    assert_eq!(beacon(st, "pdfmx.com", "66.249.66.1", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/", "n": "steal_cookies" })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.8", CHROME, json!({ "t": "p", "u": "//evil.example/" })).await, ok);
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "nope": 1 })).await, StatusCode::BAD_REQUEST);
+    let big = json!({ "t": "p", "u": format!("/{}", "a".repeat(5000)) });
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, big).await, StatusCode::PAYLOAD_TOO_LARGE);
+    // another site of the server counts apart
+    assert_eq!(beacon(st, "tagwipe.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, ok);
+    // no cookie is set, nothing is cached
+    let res = raw(st, Method::POST, "pdfmx.com", "/api/e", &[("user-agent", CHROME)], r#"{"t":"p","u":"/"}"#).await;
+    assert!(res.headers().get(header::SET_COOKIE).is_none());
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+
+    let v = report(st, "").await;
+    let t = &v["totals"];
+    assert_eq!((t["visitors"].as_i64(), t["visits"].as_i64(), t["pageviews"].as_i64()), (Some(4), Some(4), Some(6)), "{t}");
+    // B and the cookie-check visit are bounces
+    assert!((t["bounce"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{t}");
+    assert_eq!(v["previous"]["visits"], 0);
+
+    let compress = find(&v["pages"], "page", "/compress-pdf/");
+    assert_eq!((compress["visitors"].as_i64(), compress["pageviews"].as_i64()), (Some(3), Some(3)));
+    assert_eq!((compress["time"].as_i64(), compress["scroll"].as_i64()), (Some(40), Some(80)));
+    assert_eq!(find(&compress["langs"], "lang", "ru")["visitors"], 2);
+    assert_eq!(find(&compress["langs"], "lang", "en")["visitors"], 1);
+    assert_eq!(v["pages"][0]["page"], "/compress-pdf/", "the most visited first");
+    assert_eq!(v["titles"]["/compress-pdf/"], "Compress PDF");
+    assert_eq!(v["origin"], "https://pdfmx.com");
+    assert_eq!(find(&v["languages"], "code", "ru")["prefix"], "/ru");
+    assert_eq!(find(&v["missing"], "path", "/nope/")["pageviews"], 1);
+    assert!(v["pages"].as_array().unwrap().iter().all(|p| p["page"] != "/nope/"));
+    assert_eq!(find(&v["langs"], "lang", "ru")["pageviews"], 2);
+
+    assert_eq!(find(&v["sources"], "source", "Google")["channel"], "search");
+    assert_eq!(find(&v["sources"], "source", "Telegram")["channel"], "social");
+    assert_eq!(find(&v["sources"], "source", "direct")["visits"], 2, "typed in, and from the site itself");
+    assert_eq!(find(&v["channels"], "channel", "search")["visits"], 1);
+    assert_eq!(find(&v["campaigns"], "campaign", "winter")["source"], "tg");
+    assert_eq!(find(&v["devices"], "device", "phone")["visitors"], 1);
+    assert_eq!(find(&v["devices"], "device", "desktop")["visitors"], 3);
+    assert_eq!(find(&v["browsers"], "browser", "Safari")["visitors"], 1);
+    assert_eq!(find(&v["os"], "os", "iOS")["visitors"], 1);
+    assert_eq!(find(&v["events"], "name", "tool_run")["detail"], "compress");
+    assert_eq!(v["events"].as_array().unwrap().len(), 1);
+    assert_eq!(find(&v["entries"], "page", "/compress-pdf/")["visits"], 2);
+    assert_eq!(v["live"]["visitors"], 4);
+    assert!(v["geo"].is_null(), "no country database");
+    let hours = v["series"].as_array().unwrap();
+    assert_eq!(v["step"], "hour");
+    assert_eq!(hours.iter().map(|h| h["visits"].as_i64().unwrap()).sum::<i64>(), 4);
+    assert_eq!(hours.iter().map(|h| h["pageviews"].as_i64().unwrap()).sum::<i64>(), 6);
+
+    // filters narrow everything
+    let v = report(st, "page=/compress-pdf/&lang=ru").await;
+    assert_eq!(v["totals"]["visitors"], 2);
+    assert_eq!(v["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["pages"][0]["langs"].as_array().unwrap().len(), 1);
+    assert_eq!(report(st, "source=Google").await["totals"]["visitors"], 1);
+    assert_eq!(report(st, "channel=social").await["totals"]["visitors"], 1);
+    assert_eq!(report(st, "device=phone").await["totals"]["pageviews"], 1);
+    assert_eq!(report(st, "event=tool_run:compress").await["totals"]["visitors"], 1);
+    assert_eq!(report(st, "event=tool_run:split").await["totals"]["visitors"], 0);
+    assert_eq!(report(st, "campaign=winter").await["sources"][0]["source"], "Telegram");
+    let v = report(st, "parts=totals").await;
+    assert!(v["pages"].is_null() && v["totals"].is_object());
+
+    // the other site, by its host
+    st.stats.as_ref().unwrap().flush();
+    let now = stats::now();
+    let v = json_of(send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe.com&from={}&to={}", now - 60, now + 60)).auth()).await).await;
+    assert_eq!(v["totals"]["visitors"], 1);
+    // the report needs the key; bad periods are refused
+    assert_eq!(get(st, "pdfmx.com", "/admin/api/stats?site=pdf").await.status(), StatusCode::UNAUTHORIZED);
+    for q in ["", "site=pdf&from=10&to=5", "site=pdf&step=week", "site=pdf&from=0&to=99999999&step=hour"] {
+        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?{q}")).auth()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{q}");
+    }
+
+    // the database keeps no address and no browser string
+    let path = f._db.0.join("visits.sqlite");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let dump: Vec<String> = c
+        .prepare("SELECT quote(referrer) || quote(country) || quote(device) || quote(browser) || quote(os) || quote(entry) FROM sessions")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let all = dump.join(" ");
+    assert!(!all.contains("198.51") && !all.contains("Mozilla") && !all.contains("somechannel") && !all.contains("q=pdf"), "{all}");
+}
+
+/// A file left by an older counter is not taken over.
+#[test]
+fn old_counter_files_are_left_alone() {
+    let dir = TempDir::new();
+    let p = dir.0.join("stats.sqlite");
+    rusqlite::Connection::open(&p).unwrap().execute_batch("CREATE TABLE hits(day TEXT, path TEXT, views INTEGER)").unwrap();
+    let err = stats::Stats::open(&p, stats::geo::Source::Off, 0).err().expect("refused");
+    assert!(err.contains("older counter"), "{err}");
+}
+
+/// Visits end after 30 idle minutes, go on past midnight, and one network can not flood.
+#[tokio::test]
+async fn visits_sessions_and_limits() {
+    let f = fixture(true);
+    let st = &f.st;
+    let mut h = HeaderMap::new();
+    h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+    h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
+    h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+    let day = 20_000 * 86_400;
+    let t0 = day - 600; // 23:50 UTC
+    stats::take_for_test(st, &h, None, r#"{"t":"p","u":"/"}"#, t0);
+    stats::take_for_test(st, &h, None, r#"{"t":"p","u":"/"}"#, t0 + 900); // 00:05: the same visit
+    stats::take_for_test(st, &h, None, r#"{"t":"p","u":"/"}"#, t0 + 900 + 1801); // after 30 idle minutes: a new one
+    let s = st.stats.as_ref().unwrap();
+    s.flush();
+    let count = |sql: &str| s.with_read(|c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM sessions"), 2);
+    assert_eq!(count("SELECT MAX(pageviews) FROM sessions"), 2);
+    assert_eq!(count("SELECT COUNT(DISTINCT visitor) FROM sessions"), 1, "the first visit kept yesterday's visitor");
+    assert_eq!(count("SELECT COUNT(*) FROM salts WHERE day IN (19999, 20000)"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM salts WHERE day < 19999"), 0, "only today's and yesterday's salts are kept");
+
+    // at most 120 beacons a minute from one network to one site
+    for _ in 0..150 {
+        stats::take_for_test(st, &h, None, r#"{"t":"e","u":"/","n":"download","d":"x"}"#, t0 + 7200);
+    }
+    s.flush();
+    assert_eq!(count("SELECT COUNT(*) FROM hits WHERE kind = 1"), 120);
+}
+
+
+/// `cargo test --release bench_report -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_report() {
+    let dir = TempDir::new();
+    let s = stats::Stats::open(&dir.0.join("visits.sqlite"), stats::geo::Source::Off, 0).unwrap();
+    let now = stats::now();
+    let c = rusqlite::Connection::open(dir.0.join("visits.sqlite")).unwrap();
+    let t = std::time::Instant::now();
+    c.execute_batch(&format!(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
+         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os) SELECT i, 'pdf', i % 120000, {now} - (i * 8640) % 2592000, {now} - (i * 8640) % 2592000 + 60, 1 + i % 4, i % 3, i % 200,
+           '/p' || (i % 40) || '/', 'ru', '/p' || (i % 37) || '/', 'en',
+           CASE i % 5 WHEN 0 THEN '' WHEN 1 THEN 'www.google.com' WHEN 2 THEN 'yandex.ru' WHEN 3 THEN 't.me' ELSE 'example' || (i % 50) || '.org' END,
+           '', '', '', CASE i % 4 WHEN 0 THEN 'RU' WHEN 1 THEN 'DE' ELSE 'US' END, CASE i % 3 WHEN 0 THEN 'phone' ELSE 'desktop' END, 'Chrome', 'Windows' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+         INSERT INTO hits (id, session, visitor, site, ts, kind, page, lang, name, detail, engaged, scroll)
+           SELECT i, 1 + i % 300000, (1 + i % 300000) % 120000, 'pdf', {now} - (i * 2592) % 2592000, CASE WHEN i % 10 = 0 THEN 1 ELSE 0 END,
+           '/p' || (i % 60) || '/', CASE i % 6 WHEN 0 THEN 'en' WHEN 1 THEN 'ru' WHEN 2 THEN 'de' WHEN 3 THEN 'es' WHEN 4 THEN 'fr' ELSE 'it' END,
+           CASE WHEN i % 10 = 0 THEN 'tool_run' ELSE '' END, CASE WHEN i % 10 = 0 THEN 'compress' ELSE '' END, i % 90, i % 100 FROM n;
+         COMMIT; ANALYZE;"
+    ))
+    .unwrap();
+    eprintln!("filled in {:?}", t.elapsed());
+    let mut q = BTreeMap::new();
+    q.insert("site".to_owned(), "pdf".to_owned());
+    q.insert("from".to_owned(), (now - 30 * 86_400).to_string());
+    q.insert("to".to_owned(), now.to_string());
+    q.insert("tz".to_owned(), "180".to_owned());
+    for extra in [None, Some(("page", "/p7/")), Some(("country", "DE")), Some(("source", "Google"))] {
+        let mut q = q.clone();
+        if let Some((k, v)) = extra {
+            q.insert(k.to_owned(), v.to_owned());
+        }
+        let query = stats::Query::parse(&q, now).unwrap();
+        let t = std::time::Instant::now();
+        let v = stats::report(&s, &query).unwrap();
+        eprintln!("{extra:?}: {:?} ({} visitors)", t.elapsed(), v["totals"]["visitors"]);
+    }
+}
+
+/// Visitors with a number from the browser: new or returning, and their target actions.
+#[tokio::test]
+async fn visitor_numbers_and_target_actions() {
+    let f = fixture(true);
+    let st = &f.st;
+    let headers = |ip: &'static str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
+        h.insert("x-forwarded-for", HeaderValue::from_static(ip));
+        h
+    };
+    let t0 = stats::now() - 6 * 3600;
+    let (x, y, z) = (headers("198.51.100.1"), headers("198.51.100.2"), headers("192.0.2.3"));
+    // X: first visit with a download, back an hour later from another network
+    stats::take_for_test(st, &x, None, r#"{"t":"p","u":"/","v":"visitor-x-0001"}"#, t0);
+    stats::take_for_test(st, &x, None, r#"{"t":"e","u":"/","n":"download","d":"compress:pdf","v":"visitor-x-0001"}"#, t0 + 10);
+    stats::take_for_test(st, &headers("203.0.113.50"), None, r#"{"t":"p","u":"/","v":"visitor-x-0001"}"#, t0 + 3600);
+    // Y: one visit, opens the tool only
+    stats::take_for_test(st, &y, None, r#"{"t":"p","u":"/","v":"visitor-y-0002"}"#, t0 + 100);
+    stats::take_for_test(st, &y, None, r#"{"t":"e","u":"/","n":"tool_run","d":"compress","v":"visitor-y-0002"}"#, t0 + 110);
+    // Z: no number (storage blocked), and a number that is not one
+    stats::take_for_test(st, &z, None, r#"{"t":"p","u":"/"}"#, t0 + 200);
+    stats::take_for_test(st, &headers("203.0.113.200"), None, r#"{"t":"p","u":"/","v":"bad id!"}"#, t0 + 300);
+    st.stats.as_ref().unwrap().flush();
+
+    let report = |q: &str| {
+        let st = st.clone();
+        let path = format!("/admin/api/stats?site=pdf&from={}&to={}&{q}", t0 - 60, t0 + 7200);
+        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+    };
+    let v = report("").await;
+    let t = &v["totals"];
+    assert_eq!((t["visits"].as_i64(), t["visitors"].as_i64()), (Some(5), Some(4)), "X is one visitor over two visits: {t}");
+    assert_eq!((t["newVisitors"].as_i64(), t["returningVisitors"].as_i64()), (Some(2), Some(1)));
+    assert_eq!((t["goals"].as_i64(), t["converted"].as_i64()), (Some(1), Some(1)), "a download is the target action");
+    assert!((t["conversion"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    assert_eq!(v["goal"], "download");
+    assert_eq!(find(&v["visitorTypes"], "type", "new")["visits"], 2);
+    assert_eq!(find(&v["visitorTypes"], "type", "returning")["visits"], 1);
+    assert_eq!(find(&v["visitorTypes"], "type", "unknown")["visits"], 2);
+    assert_eq!(find(&v["visitorTypes"], "type", "new")["converted"], 1);
+    assert_eq!(find(&v["pages"], "page", "/")["goals"], 1, "the action is counted on its page");
+    assert_eq!(find(&find(&v["pages"], "page", "/")["langs"], "lang", "en")["goals"], 1);
+    assert_eq!(find(&v["langs"], "lang", "en")["goals"], 1);
+    assert_eq!(find(&v["sources"], "source", "direct")["converted"], 1);
+    assert_eq!(v["series"].as_array().unwrap().iter().map(|b| b["goals"].as_i64().unwrap()).sum::<i64>(), 1);
+    // another target action, and only returning visitors
+    assert_eq!(report("goal=tool_run").await["totals"]["converted"], 1);
+    let r = report("visitor=returning").await;
+    assert_eq!((r["totals"]["visits"].as_i64(), r["totals"]["visitors"].as_i64()), (Some(1), Some(1)));
+    assert_eq!(report("visitor=new").await["totals"]["visits"], 2);
+    // the number itself is not stored, only its hash
+    let c = rusqlite::Connection::open(f._db.0.join("visits.sqlite")).unwrap();
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 2);
+    let dump: String = c.query_row("SELECT group_concat(quote(id)) FROM users", [], |r| r.get(0)).unwrap();
+    assert!(!dump.contains("visitor-x"));
+    let visits: i64 = c.query_row("SELECT MAX(visits) FROM users", [], |r| r.get(0)).unwrap();
+    assert_eq!(visits, 2);
+}
+
+/// Countries without any setup: the server downloads the month's country database (here from a
+/// stand-in for DB-IP that has only last month's), checks it and uses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn countries_from_a_downloaded_database() {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&stats::geo::test_database("DE")).unwrap();
+    let body = gz.finish().unwrap();
+    let (y, m, _) = crate::dates::civil_from_days(stats::now().div_euclid(86_400));
+    let last = if m == 1 { format!("{}-12", y - 1) } else { format!("{y}-{:02}", m - 1) };
+    let hits = Arc::new(AtomicU32::new(0));
+    let (h2, wanted) = (hits.clone(), format!("dbip-{last}.mmdb.gz"));
+    let app = axum::Router::new().route(
+        "/db/{name}",
+        axum::routing::get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+            let (body, h2, wanted) = (body.clone(), h2.clone(), wanted.clone());
+            async move {
+                h2.fetch_add(1, Ordering::Relaxed);
+                if name == wanted { (StatusCode::OK, body).into_response() } else { StatusCode::NOT_FOUND.into_response() }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = TempDir::new();
+    let path = dir.0.join("dbip-country-lite.mmdb");
+    let f = fixture_with(true, stats::geo::Source::Auto { path: path.clone(), url: format!("http://{addr}/db/dbip-{{month}}.mmdb.gz") });
+    let s = f.st.stats.as_ref().unwrap();
+    for _ in 0..100 {
+        if s.geo_kind().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.geo_kind(), Some("dbip"));
+    assert!(path.is_file(), "kept for next time");
+    assert!(hits.load(Ordering::Relaxed) >= 2, "this month's first, then last month's");
+
+    assert_eq!(beacon(&f.st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
+    let v = report(&f.st, "").await;
+    assert_eq!(v["geo"], "dbip");
+    assert_eq!(v["countries"][0]["country"], "DE");
+    assert_eq!(v["live"]["countries"][0]["country"], "DE");
+}
+

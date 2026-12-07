@@ -1,0 +1,33 @@
+// GET for the site's src/routes/_site.json/+server.js: what the Rust server needs to know about
+// a build: its languages, article types and their addresses, tool pages (for `tool:` links in
+// articles), the static pages (for the admin) and the actions it counts (`stats` of its
+// site.config.js: `{ goal, funnel: [...], events: { id: name | { en, ru } } }`). Not served publicly.
+import { SITE } from '../site.js';
+import { DEFAULT_LOCALE } from '../locales.js';
+import { LIVE_LOCALES } from '../server/i18n.js';
+import { siteIndex } from '../server/sitemap.js';
+
+/** @param {{ tools?: () => Record<string, { route: string, langs: string[] }> }} [opts] */
+export function siteManifest({ tools = () => ({}) } = {}) {
+	return function GET() {
+		const articles = Object.entries(SITE.types ?? {})
+			.filter(([, c]) => c.section === 'articles')
+			.map(([type, c]) => [
+				type,
+				{ route: c.route, index: c.index, perPage: c.perPage ?? 20, title: typeof c.title === 'string' ? { [DEFAULT_LOCALE]: c.title } : (c.title ?? {}) }
+			]);
+		const body = {
+			id: SITE.id,
+			name: SITE.name,
+			origin: SITE.origin,
+			defaultLang: DEFAULT_LOCALE,
+			languages: LIVE_LOCALES.map(({ code, name, hreflang, dir }) => ({ code, name, hreflang, dir })),
+			articles: Object.fromEntries(articles),
+			tools: tools(),
+			pages: siteIndex().map(({ id, type, title, route, paths }) => ({ id, type, title, route, paths })),
+			// what the site counts as its actions: the goal, the funnel's steps, the events' names
+			...(SITE.stats ? { stats: SITE.stats } : {})
+		};
+		return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
+	};
+}

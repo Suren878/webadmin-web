@@ -1,0 +1,132 @@
+# site-server
+
+The site server of the WebAdmin platform: one binary that serves any number of sites and is the
+same for all of them. What differs between sites is their build and their settings, never this code.
+
+- it serves each site's static build (tool pages and other pages; ready-made `.br`/`.gz` files when they exist); the site is picked by the `Host` header;
+- it keeps articles (guides, blog posts) in SQLite and renders them itself: it puts the text into the shell templates that the site build writes; it serves the article lists, the sitemaps and `/_api/articles`;
+- it counts its sites' visits itself, with no outside services and no cookies (below);
+- it answers the admin (WebAdmin: `../server` and `../web` of this repository) through the `/admin/api/*` API with the `ADMIN_API_KEY` key: sites from `_site.json`, articles from the database (search, filters, editing by language, publishing, deleting), visits.
+
+## Building and running
+
+```sh
+cargo build --release          # → target/release/site-server (~3 MB)
+cargo test
+
+# from a site's repository, where this repository is the `platform/` folder
+SITES='pdfmx.com=sites/pdf/build,tagwipe.com=sites/tagwipe/build' \
+platform/site-server/target/release/site-server
+```
+
+Or as a container: `docker build -t site-server platform/site-server` (the `Dockerfile` here), with
+the sites' builds mounted and named in `SITES`, and `/data` kept on the host.
+
+Locally every request arrives with `Host: localhost`/`127.0.0.1`, so the first site in `SITES` opens. The second one can be checked like this: `curl -H 'Host: tagwipe.com' http://127.0.0.1:8080/`.
+
+The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the database file). The server does not do TLS: put it behind Caddy/nginx that passes the original `Host` on (Caddy does so by default). The server does not compress article pages: turn on `encode zstd gzip` in Caddy.
+
+## Environment variables
+
+| Variable         | Default                     | Description |
+|------------------|-----------------------------|-------------|
+| `SITES`          | —                           | the sites, separated by commas, as `host=folder`: `pdfmx.com=/app/sites/pdf,tagwipe.com=/app/sites/tagwipe`. The host has no port, and its case does not matter |
+| `STATIC_DIR`     | `build`                     | when `SITES` is not set: one folder, which answers for any host |
+| `DB_PATH`        | `data/sites.sqlite`         | the SQLite file with the articles (the folder is created automatically), relative to where the server is started: a site's repository root, where the kit's Node scripts write to the same file |
+| `CACHE_MB`       | `32`                        | how much memory to keep for rendered article pages, lists and sitemaps |
+| `PORT`           | `8080`                      | the port |
+| `HOST`           | `0.0.0.0`                   | the address (`127.0.0.1` when the server is behind a proxy) |
+| `ADMIN_API_KEY`  | —                           | the key the shared admin uses to call `/admin/api/*` (at least 24 characters: `openssl rand -hex 32`). Without it there is no admin API: every `/admin*` answers 404 |
+| `STATS_DB`       | `visits.sqlite` next to `DB_PATH` | the SQLite file with the visits |
+| `STATS`          | —                           | `off` turns the counter off: `/api/e` silently saves nothing |
+| `STATS_DAYS`     | `730`                       | how many days visits are kept (`0`: for ever) |
+| `GEOIP`          | —                           | `off`: no countries. By default the server itself downloads the free DB-IP "IP to Country Lite" database (CC BY 4.0) to `dbip-country-lite.mmdb` next to `DB_PATH` at start and once a month, checks it and swaps it in on the fly (it needs outgoing internet access) |
+| `GEOIP_DB`       | —                           | your own country database file in the MaxMind format (`.mmdb`, for example GeoLite2-Country) instead of DB-IP: the server rereads it when the file changes. Behind Cloudflare the country is taken from `CF-IPCountry`, even without a database |
+| `WORKERS`        | `2`                         | the number of tokio worker threads |
+
+## Admin
+
+The admin is a separate app for all servers and sites (WebAdmin, in this repository): a server is connected there by its address and its `ADMIN_API_KEY`. The server answers it at `/admin/api/*` with the header `Authorization: Bearer <key>`; without the key the answer is 401, and without `ADMIN_API_KEY` on the server it is 404. The server accepts no cookies, so other sites cannot do anything "on behalf of" the administrator's browser, and the key never reaches the browser: the admin's server keeps it. The admin passes who saved a text in `X-Admin-User`, and that name is written to the edit history.
+
+Drafts are not visible to anyone on the site. To look at an article before it is published, the admin opens a signed link `/admin/preview/{id}/{lang}?until=…&sig=…` on the article's own domain: the signature is an HMAC with the API key, and the link lives for an hour.
+
+## Visits
+
+The server serves the counter's script itself at `GET /api/e.js` (`src/stats/client.js`), so the two always agree; a page needs one tag, `<script defer src="/api/e.js"></script>` (the kit's `<Analytics />` puts it on every page), and a site that is not built with the kit can use the same tag. The script sends short beacons to `POST /api/e` on the page's own domain: a page view, an event (a tool opened, a file downloaded, the language changed, an outside link followed) and, when the page is left, how many seconds it was in view and how far it was scrolled. Nothing is stored on the device, and there are no cookies.
+
+- **A visitor** is a random number that the page keeps in the browser's `localStorage` (`_v`, not a cookie; replaced with a new one after 13 months). The server stores only its hash with the site (the `users` table: first and last visit, number of visits) and uses it to tell new visitors from returning ones; a visit has a number (`visit_no`: 1 is the first). If storage is blocked in the browser, the visitor is the first 8 bytes of SHA-256 of the day's salt, the site, the IP without its last byte (IPv6: down to /64) and the `User-Agent`; the salt is random and changes every day (UTC), and only yesterday's and today's are kept. Neither the IP nor the `User-Agent` is stored — only the browser, the system, the device type (phone, tablet, computer) and the country (from the IP without its last byte, below).
+- **Actions** are the site's own. A site names them in `stats` of its `site.config.js` (the build writes it into `_site.json`): `{ "goal": "save_initiated", "funnel": ["files_selected", "clean_started", "save_initiated"], "events": { "files_selected": { "en": "Files selected", "ru": "Выбрали файлы" }, "share": "Shared" } }`. `funnel` is the steps after "came", in order (at most 8); `events` is every other event the pages may send, with its name for people (a string, or one per language); ids are lower-case letters, digits and `_`. An event the site does not name is dropped. A site that names nothing has the common ones: `file`, `tool_run`, `download`. Every site may also send `language` and `outbound`. A page sends an action with `siteStats.event('download', 'compress')` (in the kit: `trackEvent`), or with an attribute and no script: `<button data-event="download" data-event-detail="compress">`.
+- **A goal** is the event that counts as the result: the site's own (`stats.goal`, else the funnel's last step, else `download`); `goal=` in the report asks for another. The report says which it used (`goal`), lists the funnel's steps (`funnel.steps`, `funnel.seen`) and gives the events' names (`labels`). A visit stores its events (`actions`), so conversion can be seen for every source, entry page, language, country and device, and actions can be seen by the pages where they were made.
+- **A visit** ends after 30 minutes of silence; a visit started before midnight continues after it. A bounce is a one-page visit shorter than 10 seconds with no actions.
+- **Where visitors came from** — only the domain of `document.referrer` (the site's own domains are not counted) and the `utm_source/medium/campaign` tags of the visit's first page. Domains are sorted into sources and channels (search, social networks, AI assistants, email, links) when the report is built, so a new rule in `src/stats/sources.rs` corrects the past as well.
+- **A page** is stored without the language prefix, and the language separately: this way the report shows a page as a whole and expands it by language. Addresses that do not exist on the site go under "not found".
+- **Non-humans** are filtered out: robots by `User-Agent`, automated browsers (the page itself sends nothing when `navigator.webdriver` is set), "Chrome" without client hints over HTTPS, prefetching; no more than 120 beacons per minute from one network per site.
+- Beacons are saved in batches every half second by a separate thread; the report reads visits and page views at the same time on different connections. 1 million page views over 30 days take less than a second.
+- **Countries** come from the free DB-IP "IP to Country Lite" database (CC BY 4.0; the admin shows a credit with a link): the server downloads it itself at start and at the beginning of every month (`src/stats/geo.rs`), and a new database is checked and replaces the old one without a restart. Your own file: `GEOIP_DB`; to turn countries off: `GEOIP=off`.
+- To keep your own visits out of the count, open the site once with `#no-stats` in the address (this also erases the visitor number; `#stats` turns counting back on).
+
+The database is the only place where the articles live (the `data/` folder is not in git): make backups, for example `sqlite3 data/sites.sqlite ".backup sites-backup.sqlite"`.
+
+## Which site answers
+
+1. The request's `Host`, without the port and without `www.`, matches a host from `SITES`: that site.
+2. Otherwise, if `X-Forwarded-Host` matches (for proxies that replace `Host`): that site. It never overrides a `Host` that has already named a site.
+3. Otherwise, the first site in the list (this is how local development on `127.0.0.1` works).
+
+## What the site build writes
+
+- `<folder>/_site.json` — the manifest: `id`, `name`, `origin`, `defaultLang`, `languages` (the live languages in order: `code`, `name`, `hreflang`, `dir`), `articles` (`"<type>": {route: "/guides/{slug}/", index: "/guides/", perPage: 20}`; optionally `title`/`description`, which are "language → text" maps for the list pages), `tools` (`"<id>": {route, langs}`), `stats` (the site's actions, see Visits), `pages` (static pages for the admin).
+- `<folder>{prefix}/_shell/article/index.html` and `…/_shell/list/index.html` for every language (the prefix is empty for the default language, `/ru` and the like for the others) — complete pages with markers:
+  - `@@name@@` — the value, HTML-escaped; `<!--@@name@@-->` — the value as is (HTML);
+  - `<!--@@if:name-->…<!--@@end:name-->` — kept when the value is not empty (and not `false`/`0`);
+  - `<!--@@each:list-->…<!--@@end:list-->` — repeated, with `@@list.field@@` inside;
+  - `<!--@@cut:name-->…<!--@@end:name-->` — a snippet whose fate the server decides (see `tool-slot` below); the other snippets are removed. In the list shell, the snippets `title-<type>`/`description-<type>` set the list's title and description for the breadcrumbs and the variables;
+  - blocks nest, and a name may be reused (`if:faq` around `each:faq`): `end:x` closes the innermost block.
+
+Article variables: `head` (title, description, canonical, hreflang, og/twitter, JSON-LD BlogPosting + BreadcrumbList + FAQPage), `h1`, `lead`, `title`, `description`, `date`, `updated`, `minutes`, `body`, `toc` (id, text — when there are more than two `##` headings), `faq` (q, a), `tool`, `type`, `lang`, `related` (href, title, description), `langs` (code, name, hreflang, href, current), `draft`, `list`; `related` also has `tool`.
+List variables: `head`, `title`, `description`, `type`, `lang`, `items` (href, title, description, date, minutes, lang, tool), `fallback`, `prev`, `next`, `page`, `pages`, `langs`.
+
+A `<!--@@…-->` marker that is not in this list is simply removed from the page.
+
+The tool's place: if the article's text has a `{{tool}}` paragraph, the `tool-slot` snippet is moved there; otherwise it stays where it is in the shell. For an article without a tool the snippet is removed, and so is any `{{tool}}` in the text.
+
+An article's `<title>` is "title | site name" when that fits in 70 characters, otherwise just the title. For lists, the shell sets their `<title>` and description, and `head` adds only canonical, hreflang (the first page of a list that has articles of its own), `og:url` and `noindex, follow` for a fallback list.
+
+Rendered pages are cached in memory; the cache is cleared on any write from the admin, and every 2 seconds the server checks whether someone else (the Node scripts) has written to the database and whether `_site.json` and the shells have changed.
+
+## Addresses
+
+| Method and path | What it does |
+|-----------------|--------------|
+| `{prefix}{route}` | a published article. Without the trailing `/`: 301 |
+| `…/index.html` | 301 to the folder (`/guides/index.html` → `/guides/`) on any site |
+| `{prefix}{index}`, `{prefix}{index}page/{n}/` | the list of articles of a type, newest first. If the language has no articles: the default language's articles, `noindex`. `page/1/` → 301 to the list |
+| a deleted or renamed article address | 301 to the redirect, or 410 (the body is the site's `404.html`). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
+| `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited). The first file also has the list pages in every language that has published articles |
+| `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
+| `/_site.json`, `…/_shell/*`, `/_admin/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
+| `GET /healthz` | `ok` |
+| `POST /api/e` | a counter beacon from a site's page; always 204 (400 if it is not a counter beacon) |
+| `GET /api/e.js` | the counter's script for the pages (empty with `STATS=off`) |
+| `GET /admin/api/sites` | the sites' manifests and the article counts by type, status and language |
+| `GET /admin/api/articles?site=&type=&status=&lacking=&q=&page=&per=` | the articles, page by page (`per` up to 200). `lacking=de`: the German text is missing or stale; `lacking=*`: the same in any language |
+| `GET /admin/api/articles/{id}` | an article with all its texts and the states of its languages |
+| `POST /admin/api/articles` | a new draft: `{site, type, slug, tool, text: {title, description, h1, lead, body, faq: [{q, a}]}}` |
+| `POST /admin/api/articles/{id}` | `{slug, tool}`; a change of address always leaves a 301 from the old addresses in every language |
+| `POST /admin/api/articles/{id}/status` | `{status: "published" \| "draft"}` |
+| `POST /admin/api/articles/{id}/texts/{lang}` | `{text, current}`; saving the original raises `version`, a translation stores `source_version` (`current: true` means "made from the current version") |
+| `DELETE /admin/api/articles/{id}` | deletes the article, its texts and its history. The old addresses keep working: by default each language answers 301 to the page of the article's tool in that language (in the default language if it does not exist there), and without a tool to that language's list of articles. `{redirect: "/x/"}`: 301 to `/x/` with each language's prefix; `{gone: true}`: 410. A draft that was never published leaves no addresses |
+| `GET /admin/api/stats?site=&from=&to=&tz=&step=&…&limit=&parts=` | the site's visit report for a period (unix seconds; `tz` is minutes east of UTC, `step` is `hour`/`day`/`month`): the totals and the previous period, the chart, pages with their languages, entry and exit pages, "not found", languages, sources, channels, campaigns, countries, devices, browsers, systems, events, who is on the site now. Filters: `page`, `lang`, `source`, `channel`, `country`, `device`, `browser`, `os`, `campaign`, `event` (`name` or `name:detail`), `visitor` (`new` or `returning`). `goal`: which event counts as the goal (`download`). `parts=totals,series`: only the totals and the chart |
+| `GET /admin/preview/{id}/{lang}?until=&sig=` | the article as it is on the site, drafts too — through the signed link from the article's `previews` |
+
+All of `/admin/api/*` works only with the API key (`Authorization: Bearer`). Every save of a text writes a row to `revisions` with the name from `X-Admin-User`.
+
+## Database
+
+The schema is `schema.sql` (the server applies it at start, and the Node scripts read the same file). An article's languages: `published` — the text exists and was made from the current version of the original; `stale` — the text exists, but the original has changed since; `missing` — there is no text. Stale translations are shown on the site. Connections must turn on `PRAGMA foreign_keys=ON`: the texts and the history are deleted together with the article by cascade.
+
+## Headers
+
+`/_app/immutable/*` and `/ocr/*` get `Cache-Control: public, max-age=31536000, immutable`, HTML and directories get `no-cache`, the other static files `public, max-age=3600`, the sitemaps `public, max-age=3600`, `/_api/articles` `public, max-age=300`, the admin `no-store`.
+
+On every response of every site: `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Cross-Origin-Opener-Policy: same-origin` and `Content-Security-Policy: frame-ancestors 'none'`. The sites set the rest of the CSP themselves through `<meta>` (`frame-ancestors` does not work in `<meta>`, which is why it is here); the browser applies both policies.

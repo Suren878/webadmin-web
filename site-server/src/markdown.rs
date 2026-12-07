@@ -1,0 +1,435 @@
+//! Markdown → HTML for article bodies and FAQ answers: pulldown-cmark plus the site's rules.
+//!
+//! - GFM tables; the first column becomes `<th scope="row">`, every body cell gets `data-label`
+//!   (its column header) so the site's CSS can stack tables on phones;
+//! - `## Text {#id}` sets the heading id, otherwise it is the slugified text (unique per document);
+//! - a paragraph that is just `{{tool}}` marks where the tool goes (without one, the tool stays
+//!   where the shell puts it); without a tool it is dropped, and any other `{{tool}}` text too;
+//! - link targets `tool:<id>` and `article:<slug>` are resolved by the caller; an unresolved one
+//!   keeps its text without a link;
+//! - blockquotes become `<aside class="callout">`; external links get `rel="noopener"`;
+//! - raw HTML is escaped (shown as text), never passed through; `javascript:` and other
+//!   non-web link schemes are dropped.
+
+use std::collections::HashSet;
+
+use pulldown_cmark::{Alignment, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream, html};
+
+use crate::template::escape;
+
+/// Placed in the HTML where the tool slot goes; the renderer swaps it for the shell's snippet.
+pub const TOOL_MARKER: &str = "\u{1}tool-slot\u{1}";
+
+pub enum LinkRef<'a> {
+    Tool(&'a str),
+    Article(&'a str),
+}
+
+pub struct Ctx<'a> {
+    /// Turn a `{{tool}}` paragraph into `TOOL_MARKER` (the article has a tool).
+    pub tool_slot: bool,
+    /// `tool:` / `article:` targets → href.
+    pub resolve: &'a dyn Fn(LinkRef) -> Option<String>,
+    /// The site's origin (`https://pdfmx.com`): absolute links to it are not external.
+    pub origin: &'a str,
+}
+
+pub struct Rendered {
+    pub html: String,
+    /// `(id, text)` of every h2.
+    pub toc: Vec<(String, String)>,
+    /// Reading length in words (a CJK character counts as half a word).
+    pub words: f64,
+}
+
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_HEADING_ATTRIBUTES | Options::ENABLE_STRIKETHROUGH
+}
+
+fn is_tool_paragraph(events: &[Event], i: usize) -> bool {
+    matches!(
+        (events.get(i), events.get(i + 1), events.get(i + 2)),
+        (Some(Event::Start(Tag::Paragraph)), Some(Event::Text(t)), Some(Event::End(TagEnd::Paragraph)))
+            if t.trim() == "{{tool}}"
+    )
+}
+
+pub fn render(src: &str, ctx: &Ctx) -> Rendered {
+    let events: Vec<Event> = TextMergeStream::new(Parser::new_ext(src, options())).collect();
+    let mut out: Vec<Event> = Vec::with_capacity(events.len() + 16);
+    let mut slot_placed = false;
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut toc = Vec::new();
+    let mut words = 0.0;
+    let mut links: Vec<bool> = Vec::new();
+    // tables
+    let mut aligns: Vec<Alignment> = Vec::new();
+    let mut headers: Vec<String> = Vec::new();
+    let mut in_head = false;
+    let mut col = 0usize;
+    let mut cell_text = String::new();
+
+    let mut i = 0;
+    while i < events.len() {
+        if is_tool_paragraph(&events, i) {
+            if ctx.tool_slot && !slot_placed {
+                out.push(Event::Html(TOOL_MARKER.into()));
+                slot_placed = true;
+            }
+            i += 3;
+            continue;
+        }
+        match events[i].clone() {
+            Event::Start(Tag::Heading { level, id, .. }) => {
+                let mut text = String::new();
+                for e in events[i + 1..].iter().take_while(|e| !matches!(e, Event::End(TagEnd::Heading(_)))) {
+                    if let Event::Text(t) | Event::Code(t) = e {
+                        text.push_str(t);
+                    }
+                }
+                let base = match id.as_deref() {
+                    Some(id) if !id.is_empty() && id.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') => {
+                        id.to_owned()
+                    }
+                    Some(id) if !id.is_empty() => slugify(id),
+                    _ => slugify(&text),
+                };
+                let id = unique(base, &mut ids);
+                if level == HeadingLevel::H2 {
+                    toc.push((id.clone(), text.trim().to_owned()));
+                }
+                out.push(Event::Html(format!("<{level} id=\"{}\">", escape(&id)).into()));
+            }
+            Event::End(TagEnd::Heading(level)) => out.push(Event::Html(format!("</{level}>\n").into())),
+            Event::Start(Tag::BlockQuote(_)) => out.push(Event::Html("<aside class=\"callout\">\n".into())),
+            Event::End(TagEnd::BlockQuote(_)) => out.push(Event::Html("</aside>\n".into())),
+            // raw HTML: shown as text inside a paragraph
+            Event::Start(Tag::HtmlBlock) => out.push(Event::Html("<p>".into())),
+            Event::End(TagEnd::HtmlBlock) => out.push(Event::Html("</p>\n".into())),
+            Event::Html(t) | Event::InlineHtml(t) => {
+                words += count_words(&t);
+                out.push(Event::Text(t));
+            }
+            Event::Start(Tag::Table(a)) => {
+                aligns = a;
+                headers.clear();
+                out.push(Event::Html("<table>".into()));
+            }
+            Event::End(TagEnd::Table) => out.push(Event::Html("</tbody></table>\n".into())),
+            Event::Start(Tag::TableHead) => {
+                in_head = true;
+                col = 0;
+                out.push(Event::Html("<thead><tr>".into()));
+            }
+            Event::End(TagEnd::TableHead) => {
+                in_head = false;
+                out.push(Event::Html("</tr></thead><tbody>\n".into()));
+            }
+            Event::Start(Tag::TableRow) => {
+                col = 0;
+                out.push(Event::Html("<tr>".into()));
+            }
+            Event::End(TagEnd::TableRow) => out.push(Event::Html("</tr>\n".into())),
+            Event::Start(Tag::TableCell) => {
+                let style = match aligns.get(col) {
+                    Some(Alignment::Left) => " style=\"text-align:left\"",
+                    Some(Alignment::Center) => " style=\"text-align:center\"",
+                    Some(Alignment::Right) => " style=\"text-align:right\"",
+                    _ => "",
+                };
+                let tag = if in_head {
+                    cell_text.clear();
+                    format!("<th scope=\"col\"{style}>")
+                } else {
+                    let label = escape(headers.get(col).map_or("", String::as_str));
+                    if col == 0 {
+                        format!("<th scope=\"row\" data-label=\"{label}\"{style}>")
+                    } else {
+                        format!("<td data-label=\"{label}\"{style}>")
+                    }
+                };
+                out.push(Event::Html(tag.into()));
+            }
+            Event::End(TagEnd::TableCell) => {
+                let close = if in_head {
+                    headers.push(cell_text.trim().to_owned());
+                    "</th>"
+                } else if col == 0 {
+                    "</th>"
+                } else {
+                    "</td>"
+                };
+                out.push(Event::Html(close.into()));
+                col += 1;
+            }
+            Event::Start(Tag::Link { dest_url, title, .. }) => match link_href(&dest_url, ctx) {
+                Some((href, external)) => {
+                    let mut a = format!("<a href=\"{}\"", escape(&href));
+                    if !title.is_empty() {
+                        a.push_str(&format!(" title=\"{}\"", escape(&title)));
+                    }
+                    if external {
+                        a.push_str(" rel=\"noopener\"");
+                    }
+                    a.push('>');
+                    out.push(Event::Html(a.into()));
+                    links.push(true);
+                }
+                None => links.push(false),
+            },
+            Event::End(TagEnd::Link) => {
+                if links.pop() == Some(true) {
+                    out.push(Event::Html("</a>".into()));
+                }
+            }
+            Event::Start(Tag::Image { ref dest_url, .. }) if !web_url(dest_url) => {
+                // skip the image and its alt text
+                while i < events.len() && !matches!(events[i], Event::End(TagEnd::Image)) {
+                    i += 1;
+                }
+            }
+            Event::Text(t) if t.contains("{{tool}}") => {
+                let t = t.replace("{{tool}}", "");
+                words += count_words(&t);
+                out.push(Event::Text(t.into()));
+            }
+            e @ (Event::Text(_) | Event::Code(_)) => {
+                if let Event::Text(t) | Event::Code(t) = &e {
+                    words += count_words(t);
+                    if in_head {
+                        cell_text.push_str(t);
+                    }
+                }
+                out.push(e);
+            }
+            e => out.push(e),
+        }
+        i += 1;
+    }
+    let mut html_out = String::with_capacity(src.len() * 3 / 2);
+    html::push_html(&mut html_out, out.into_iter());
+    Rendered { html: html_out, toc, words }
+}
+
+/// Words of a Markdown text (for list items' reading time).
+pub fn words(src: &str) -> f64 {
+    Parser::new_ext(src, options())
+        .map(|e| match e {
+            Event::Text(t) | Event::Code(t) | Event::Html(t) | Event::InlineHtml(t) => count_words(&t),
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// Minutes to read: words / 220, at least 1.
+pub fn minutes(words: f64) -> u32 {
+    ((words / 220.0).round() as u32).max(1)
+}
+
+fn is_cjk(c: char) -> bool {
+    // Han, kana; Hangul is written with spaces between words and counts as words
+    matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF)
+}
+
+pub fn count_words(s: &str) -> f64 {
+    let mut n = 0.0;
+    let mut in_word = false;
+    for c in s.chars() {
+        if is_cjk(c) {
+            n += 0.5;
+            in_word = false;
+        } else if c.is_alphanumeric() {
+            if !in_word {
+                n += 1.0;
+                in_word = true;
+            }
+        } else if !(in_word && (c == '\'' || c == '’' || c == '-')) {
+            in_word = false;
+        }
+    }
+    n
+}
+
+/// Lowercase, letters and digits of any script, single dashes: `Why PDFs grow — 2×?` → `why-pdfs-grow-2`.
+pub fn slugify(text: &str) -> String {
+    let mut s = String::new();
+    let mut dash = false;
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            if dash && !s.is_empty() {
+                s.push('-');
+            }
+            dash = false;
+            s.push(c);
+        } else {
+            dash = true;
+        }
+    }
+    if s.is_empty() { "section".into() } else { s }
+}
+
+fn unique(base: String, ids: &mut HashSet<String>) -> String {
+    let mut id = base.clone();
+    let mut n = 2;
+    while ids.contains(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    ids.insert(id.clone());
+    id
+}
+
+/// Scheme of a URL (`https`, `mailto`), if it has one.
+fn scheme(url: &str) -> Option<String> {
+    let colon = url.find(':')?;
+    let s = &url[..colon];
+    (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .then(|| s.to_ascii_lowercase())
+}
+
+/// Relative or http(s): safe in `src`/`href`.
+fn web_url(url: &CowStr) -> bool {
+    scheme(url.trim()).is_none_or(|s| s == "http" || s == "https")
+}
+
+/// `(href, external)`, or `None` to drop the link.
+fn link_href(dest: &str, ctx: &Ctx) -> Option<(String, bool)> {
+    let d = dest.trim();
+    let (target, fragment) = match d.split_once('#') {
+        Some((t, f)) => (t, Some(f)),
+        None => (d, None),
+    };
+    let with_fragment = |href: String| match fragment {
+        Some(f) if !f.is_empty() => format!("{href}#{f}"),
+        _ => href,
+    };
+    if let Some(id) = target.strip_prefix("tool:") {
+        return (ctx.resolve)(LinkRef::Tool(id.trim())).map(|h| (with_fragment(h), false));
+    }
+    if let Some(slug) = target.strip_prefix("article:") {
+        return (ctx.resolve)(LinkRef::Article(slug.trim())).map(|h| (with_fragment(h), false));
+    }
+    let origin = ctx.origin.trim_end_matches('/').to_ascii_lowercase();
+    let lower = d.to_ascii_lowercase();
+    let own = !origin.is_empty() && (lower == origin || lower.starts_with(&format!("{origin}/")));
+    match scheme(d).as_deref() {
+        Some("http" | "https") => Some((d.to_owned(), !own)),
+        Some("mailto" | "tel") => Some((d.to_owned(), false)),
+        Some(_) => None,
+        None if d.starts_with("//") => Some((d.to_owned(), true)),
+        None => Some((d.to_owned(), false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(r: LinkRef) -> Option<String> {
+        match r {
+            LinkRef::Tool("compress") => Some("/ru/compress-pdf/".into()),
+            LinkRef::Article("known") => Some("/ru/guides/known/".into()),
+            _ => None,
+        }
+    }
+
+    fn md(src: &str, tool: bool) -> Rendered {
+        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com" })
+    }
+
+    #[test]
+    fn heading_ids_explicit_slugged_and_unique() {
+        let r = md("## Why it grows {#grow}\n\n## Сжатие файла: 2×\n\n### Сжатие файла: 2×\n\n## Why it grows\n", false);
+        assert!(r.html.contains("<h2 id=\"grow\">Why it grows</h2>"), "{}", r.html);
+        assert!(r.html.contains("<h2 id=\"сжатие-файла-2\">"), "{}", r.html);
+        assert!(r.html.contains("<h3 id=\"сжатие-файла-2-2\">"), "{}", r.html);
+        assert!(r.html.contains("<h2 id=\"why-it-grows\">"), "{}", r.html);
+        let ids: Vec<&str> = r.toc.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["grow", "сжатие-файла-2", "why-it-grows"]);
+        assert_eq!(r.toc[0].1, "Why it grows");
+    }
+
+    #[test]
+    fn tool_slot_placement() {
+        // the `{{tool}}` paragraph becomes the marker (only the first one)
+        let r = md("Intro\n\n## One\n\n{{tool}}\n\n## Two\n\n{{tool}}\n", true);
+        assert_eq!(r.html.matches(TOOL_MARKER).count(), 1);
+        assert!(r.html.find(TOOL_MARKER).unwrap() > r.html.find("<h2 id=\"one\">").unwrap());
+        assert!(!r.html.contains("{{tool}}") && !r.html.contains("<p></p>"));
+        // no marker paragraph: nothing inserted (the shell keeps the slot where it is)
+        assert!(!md("Intro\n\n## One\n\n## Two\n", true).html.contains(TOOL_MARKER));
+        // no tool: marker paragraph dropped
+        let r = md("A\n\n{{tool}}\n\n## B\n", false);
+        assert!(!r.html.contains(TOOL_MARKER) && !r.html.contains("{{tool}}"));
+        // `{{tool}}` inside a sentence is not a slot and is removed
+        let r = md("Try {{tool}} now.\n", true);
+        assert!(!r.html.contains(TOOL_MARKER) && !r.html.contains("{{tool}}"), "{}", r.html);
+    }
+
+    #[test]
+    fn internal_link_targets() {
+        let r = md("[Compress](tool:compress) [Guide](article:known#step-2) [Lost](article:nope) [Gone](tool:nope)", false);
+        assert!(r.html.contains("<a href=\"/ru/compress-pdf/\">Compress</a>"), "{}", r.html);
+        assert!(r.html.contains("<a href=\"/ru/guides/known/#step-2\">Guide</a>"), "{}", r.html);
+        assert!(r.html.contains(" Lost ") && r.html.contains(" Gone"), "{}", r.html);
+        assert!(!r.html.contains("tool:") && !r.html.contains("article:"), "{}", r.html);
+    }
+
+    #[test]
+    fn external_links_and_bad_schemes() {
+        let r = md(
+            "[a](https://example.com/x) [b](https://pdfmx.com/merge-pdf/) [c](/ru/) [d](javascript:alert(1)) \
+             [e](mailto:x@y.z) ![i](javascript:alert(2)) ![ok](/img/a.png)",
+            false,
+        );
+        assert!(r.html.contains("<a href=\"https://example.com/x\" rel=\"noopener\">a</a>"), "{}", r.html);
+        assert!(r.html.contains("<a href=\"https://pdfmx.com/merge-pdf/\">b</a>"), "{}", r.html);
+        assert!(r.html.contains("<a href=\"/ru/\">c</a>"), "{}", r.html);
+        assert!(!r.html.contains("javascript"), "{}", r.html);
+        assert!(r.html.contains("<a href=\"mailto:x@y.z\">e</a>"), "{}", r.html);
+        assert!(r.html.contains("<img src=\"/img/a.png\" alt=\"ok\""), "{}", r.html);
+    }
+
+    #[test]
+    fn raw_html_is_escaped() {
+        let r = md("Hi <script>alert(1)</script> there\n\n<div onclick=\"x()\">block</div>\n", false);
+        assert!(!r.html.contains("<script") && !r.html.contains("<div"), "{}", r.html);
+        assert!(r.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{}", r.html);
+        assert!(r.html.contains("&lt;div onclick=\"x()\"&gt;block&lt;/div&gt;"), "{}", r.html);
+    }
+
+    #[test]
+    fn blockquote_is_callout() {
+        let r = md("> **Tip:** keep the original.\n", false);
+        assert!(r.html.starts_with("<aside class=\"callout\">"), "{}", r.html);
+        assert!(r.html.contains("<strong>Tip:</strong>") && r.html.trim_end().ends_with("</aside>"), "{}", r.html);
+    }
+
+    #[test]
+    fn tables_have_row_headers_and_labels() {
+        let r = md("| Size | Quality | Pages |\n|---|:---:|--:|\n| 1 MB | High | 10 |\n| 200 KB | Low \"x\" | 3 |\n", false);
+        let h = &r.html;
+        assert!(h.contains("<thead><tr><th scope=\"col\">Size</th><th scope=\"col\" style=\"text-align:center\">Quality</th>"), "{h}");
+        assert!(h.contains("<tr><th scope=\"row\" data-label=\"Size\">1 MB</th><td data-label=\"Quality\" style=\"text-align:center\">High</td><td data-label=\"Pages\" style=\"text-align:right\">10</td></tr>"), "{h}");
+        assert!(h.contains("<td data-label=\"Quality\" style=\"text-align:center\">Low \"x\"</td>"), "{h}");
+        assert!(h.trim_end().ends_with("</tbody></table>"), "{h}");
+    }
+
+    #[test]
+    fn word_counts() {
+        assert_eq!(count_words("Hello, world! It's a well-known test."), 6.0);
+        assert_eq!(count_words("Привет мир"), 2.0);
+        assert_eq!(count_words("日本語のテキスト"), 4.0);
+        assert_eq!(count_words("PDF を圧縮"), 2.5);
+        assert_eq!(minutes(10.0), 1);
+        assert_eq!(minutes(1100.0), 5);
+        assert_eq!(words("# Title\n\nSome **bold** text with `code`."), 6.0);
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slugify("Why PDFs grow — 2×?"), "why-pdfs-grow-2");
+        assert_eq!(slugify("  ---  "), "section");
+        assert_eq!(slugify("Größe ändern"), "größe-ändern");
+    }
+}

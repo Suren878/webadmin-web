@@ -2,7 +2,15 @@
 
 One admin for many sites. Repository: https://github.com/Suren878/webadmin-web
 
-A single admin for every site and server: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [EditW](https://editw.com) and the ones to come. It is an app of its own: a Rust server (`server/`) and a page built with Svelte 5 and Vite (`web/`).
+A single admin for every site and server: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [EditW](https://editw.com) and the ones to come. And everything the sites share, so that a site's own repository holds only the site:
+
+| Folder | What it is |
+|--------|------------|
+| `server/`, `web/` | **the admin**: a Rust server and a page built with Svelte 5 and Vite |
+| `site-server/` | **the site server**: one binary for any number of sites — serves their builds by domain, keeps and renders their articles, counts their visits, answers the admin ([its README](site-server/README.md)) |
+| `kit/` | **the kit** (`@sites/kit`) for building a site with SvelteKit: languages, content, SEO, the translation and article scripts, the counter's door |
+
+A site says what it is in one file, `site.config.js` (name, address, languages, page types, the actions it counts); nothing about a site is written in the code here. See [Building a site on the platform](#building-a-site-on-the-platform).
 
 The interface is in Russian. Where this document tells you what to click, the label is given as it is on the screen, with its meaning in parentheses.
 
@@ -126,7 +134,7 @@ The runner comes for tasks by itself once an hour. If the admin can reach it ove
 
 ## Connecting a site
 
-The admin does not hold sites: it connects to **site servers** (the server in a site's repository, `server/`) by address and key. One server can serve several sites (the `SITES` variable, for example pdfmx.com and tagwipe.com), and the admin finds them itself. Any number of servers can be connected, on different machines and with different hosts: each has its own key.
+The admin does not hold sites: it connects to **site servers** (`site-server/` of this repository, running next to the sites) by address and key. One server can serve several sites (the `SITES` variable, for example pdfmx.com and tagwipe.com), and the admin finds them itself. Any number of servers can be connected, on different machines and with different hosts: each has its own key.
 
 1. **On the site server**, set a key and restart it:
    ```bash
@@ -138,6 +146,44 @@ The admin does not hold sites: it connects to **site servers** (the server in a 
 2. **In the admin:** the gear → «Все настройки» (All settings) → «Серверы сайтов» (Site servers) → «Подключить» (Connect): the server's address (any of its domains, for example `https://pdfmx.com`) and the same key. The admin checks the address and the key at once and shows the server's sites.
 3. **A new site on a connected server:** add it to the server's `SITES` and restart the server; it appears in the admin by itself. **A new server:** steps 1–2 with its own key.
 4. **Search Console:** the gear → «Все настройки» (All settings) → «Google Search Console» (step-by-step instructions are there): the service account is added to the sites' properties, and the sites find the properties of their domains themselves.
+
+### Building a site on the platform
+
+A site's repository holds the site and takes this repository in as the folder `platform/`, a git submodule pinned to a commit, so the kit and the site server always come as one version:
+
+```
+my-site/
+  platform/            this repository (git submodule add https://github.com/Suren878/webadmin-web.git platform)
+  sites/my/            the site: src/, content/, messages/, static/, site.config.js, vite.config.js
+  data/                sites.sqlite and visits.sqlite (not in git: back them up)
+  package.json         "workspaces": ["platform/kit", "sites/*"]
+  docker-compose.yml   app: build ./platform/site-server, with the build and data/ mounted
+```
+
+```bash
+git clone --recurse-submodules <the site's repository> && cd my-site
+npm ci && npm run build                      # the sites' builds: sites/*/build
+docker compose up -d --build                 # the site server from platform/site-server
+git submodule update --remote platform       # later: take the platform's newest version, then commit
+```
+
+The kit's commands are `site-translate plan|verify|status` and `site-articles list|import|remove`; they find the sites in the folder they are run from and the database in `data/sites.sqlite` (`DB_PATH`).
+
+What a site counts is in its `site.config.js`, and the build passes it to the site server (`_site.json`), which accepts only these events and tells the admin their names:
+
+```js
+stats: {
+	goal: 'save_initiated',
+	funnel: ['files_selected', 'clean_started', 'save_initiated'],   // the steps after "came", in order
+	events: {
+		files_selected: { en: 'Files selected', ru: 'Выбрали файлы' },
+		clean_started: { en: 'Cleaning started', ru: 'Запустили очистку' },
+		save_initiated: { en: 'Save started', ru: 'Начали сохранение' }
+	}
+}
+```
+
+**A site that is not built with the kit** can still be counted and shown in the admin: run the site server next to it, send `/api/e`, `/api/e.js` and `/admin/api/*` of the site's domain to it, and put one tag on the pages: `<script defer src="/api/e.js"></script>`. Actions are `siteStats.event('signup')` or `<button data-event="signup">`. Its `_site.json` is then written by hand (`id`, `name`, `origin`, `defaultLang`, `languages`, `stats`).
 
 ### What goes between the admin and the sites
 
@@ -153,7 +199,7 @@ The admin does not hold sites: it connects to **site servers** (the server in a 
 
 Sites count different things: on Online PDF Tools the goal is a downloaded file, on TagWipe it is a save that was started. A site says what its actions are, and every screen (the overview, visits, SEO → Pages, SEO → AI) takes the goal from one place, `web/src/lib/actions.js`. A new site needs no change in the page.
 
-In its entry of `/admin/api/sites` a site may give `stats` (next to `manifest`, or inside it):
+The site server of this repository takes them from `stats` of the site's `site.config.js` (above) and does the rest itself. This is what goes over the wire, for a server of another kind: in its entry of `/admin/api/sites` a site may give `stats` (next to `manifest`, or inside it):
 
 ```json
 { "host": "tagwipe.com", "manifest": { "id": "tagwipe", "…": "…" },

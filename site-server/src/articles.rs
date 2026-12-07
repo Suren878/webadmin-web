@@ -1,0 +1,768 @@
+//! Article pages, list pages, sitemaps and `/_api/articles`, rendered from SQLite into the
+//! site's shell templates. Results are cached in memory per (site, path) and the cache is
+//! dropped on any DB write and when `_site.json` or a shell changes.
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
+
+use axum::body::Bytes;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AppState,
+    db::{self, Article},
+    manifest::{Language, Manifest, Route, shell_path},
+    markdown::{self, Ctx, LinkRef, TOOL_MARKER},
+    sites::Site,
+    template::{Vars, escape, vars},
+};
+
+// ---------------------------------------------------------------- cache
+
+pub struct Page {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub cache_control: &'static str,
+    pub location: Option<String>,
+    pub body: Bytes,
+}
+
+impl Page {
+    fn html(body: String) -> Self {
+        Self { status: 200, content_type: HTML, cache_control: "no-cache", location: None, body: body.into() }
+    }
+
+    pub fn redirect(to: String) -> Self {
+        Self { status: 301, content_type: TEXT, cache_control: "no-cache", location: Some(to), body: Bytes::new() }
+    }
+}
+
+const HTML: &str = "text/html; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+const XML: &str = "application/xml; charset=utf-8";
+const JSON: &str = "application/json; charset=utf-8";
+
+/// Rendered responses, first-in first-out within a byte budget.
+pub struct PageCache {
+    cap: usize,
+    inner: Mutex<CacheInner>,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    map: HashMap<String, Arc<Page>>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl PageCache {
+    pub fn new(cap_bytes: usize) -> Self {
+        Self { cap: cap_bytes, inner: Mutex::default() }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<Page>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
+    }
+
+    fn put(&self, key: String, page: Arc<Page>) {
+        let size = page.body.len() + key.len() + 64;
+        if size > self.cap / 4 {
+            return;
+        }
+        let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = c.map.insert(key.clone(), page) {
+            c.bytes -= old.body.len() + key.len() + 64;
+        } else {
+            c.order.push_back(key);
+        }
+        c.bytes += size;
+        while c.bytes > self.cap {
+            let Some(k) = c.order.pop_front() else { break };
+            if let Some(p) = c.map.remove(&k) {
+                c.bytes -= p.body.len() + k.len() + 64;
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = CacheInner::default();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().map.len()
+    }
+}
+
+// ---------------------------------------------------------------- entry point
+
+pub enum Answer {
+    Page(Arc<Page>),
+    /// Not an article route (or nothing there): serve the static build, then `gone`, then 404.
+    Pass,
+}
+
+/// Blocking: DB and template work. Drafts are not shown here (the admin's signed previews are).
+pub fn answer(st: &AppState, site_idx: usize, path: &str, query: &str) -> Answer {
+    let site = &st.sites[site_idx];
+    let Ok(m) = site.manifest.get() else { return Answer::Pass };
+    let key = if path == "/_api/articles" { format!("{site_idx}\0{path}?{query}") } else { format!("{site_idx}\0{path}") };
+    if let Some(p) = st.pages.get(&key) {
+        return Answer::Page(p);
+    }
+    let result = st.db.with(|c| {
+        Ok(if path == "/sitemap.xml" {
+            Some(sitemap_index(c, site, &m)?)
+        } else if let Some(num) = path.strip_prefix("/sitemap-articles-").and_then(|r| r.strip_suffix(".xml")) {
+            match num.parse::<usize>() {
+                Ok(n) if n.to_string() == num => sitemap(c, &m, n)?,
+                _ => None,
+            }
+        } else if path == "/_api/articles" {
+            Some(api_articles(c, &m, query)?)
+        } else {
+            match m.route(path) {
+                None => None,
+                Some(Route::Redirect(to)) => Some(Page::redirect(to)),
+                Some(Route::List { lang, kind, page }) => render_list(c, site, &m, &lang, &kind, page)?.map(Page::html),
+                Some(Route::Article { lang, kind, slug, canonical }) => {
+                    match db::article(c, &m.id, &kind, &slug)? {
+                        Some(a) if a.is_published() => {
+                            if canonical {
+                                render_article(c, site, &m, &lang, &a, false)?.map(Page::html)
+                            } else if db::text(c, a.id, &lang)?.is_some() {
+                                Some(Page::redirect(format!("{path}/")))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+            }
+        })
+    });
+    match result {
+        Ok(Some(page)) => {
+            let page = Arc::new(page);
+            st.pages.put(key, page.clone());
+            Answer::Page(page)
+        }
+        Ok(None) => Answer::Pass,
+        Err(e) => {
+            eprintln!("render error for {path}: {e}");
+            Answer::Pass
+        }
+    }
+}
+
+/// `/admin/preview/<id>/<lang>`: the article in that language whatever its status.
+pub fn preview(st: &AppState, id: i64, lang: &str) -> Result<Option<String>, String> {
+    st.db
+        .with(|c| {
+            let Some(a) = db::article_by_id(c, id)? else { return Ok(None) };
+            let Some((site, m)) = st.site_by_manifest_id(&a.site) else { return Ok(None) };
+            if m.lang(lang).is_none() {
+                return Ok(None);
+            }
+            render_article(c, site, &m, lang, &a, true)
+        })
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- article
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Faq {
+    pub q: String,
+    pub a: String,
+}
+
+pub fn parse_faq(raw: &str) -> Vec<Faq> {
+    serde_json::from_str::<Vec<Faq>>(raw).unwrap_or_default()
+}
+
+fn markdown_ctx<'a>(
+    c: &'a Connection,
+    m: &'a Manifest,
+    kind: &'a str,
+    lang: &'a str,
+) -> impl Fn(LinkRef) -> Option<String> + 'a {
+    move |r| match r {
+        LinkRef::Tool(id) => m.tool_path(id, lang),
+        LinkRef::Article(slug) => {
+            let a = db::article(c, &m.id, kind, slug).ok()??;
+            if !a.is_published() {
+                return None;
+            }
+            for l in [lang, m.default_lang.as_str()] {
+                if db::text(c, a.id, l).ok()?.is_some() {
+                    return m.article_path(kind, slug, l);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn render_article(
+    c: &Connection,
+    site: &Site,
+    m: &Manifest,
+    lang: &str,
+    a: &Article,
+    draft: bool,
+) -> rusqlite::Result<Option<String>> {
+    let Some(language) = m.lang(lang) else { return Ok(None) };
+    let Some(text) = db::text(c, a.id, lang)? else { return Ok(None) };
+    let Some(shell) = site.shells.get(&shell_path(&site.dir, m, lang, "article")) else { return Ok(None) };
+    let Some(path) = m.article_path(&a.kind, &a.slug, lang) else { return Ok(None) };
+    let url = m.url(&path);
+
+    let resolve = markdown_ctx(c, m, &a.kind, lang);
+    let ctx = Ctx { tool_slot: a.tool.is_some(), resolve: &resolve, origin: &m.origin };
+    let body = markdown::render(&text.body, &ctx);
+    let has_marker = body.html.contains(TOOL_MARKER);
+    let faq_ctx = Ctx { tool_slot: false, ..ctx };
+    let faq: Vec<(String, String)> =
+        parse_faq(&text.faq).into_iter().map(|f| (f.q, markdown::render(&f.a, &faq_ctx).html)).collect();
+
+    // languages with a text, in the site's order
+    let metas = db::text_meta(c, &[a.id])?;
+    let has: Vec<&Language> = m.languages.iter().filter(|l| metas.iter().any(|(_, t)| t.lang == l.code)).collect();
+    let list = m.list_path(&a.kind, lang, 1).unwrap_or_else(|| m.home_path(lang));
+    let list_title = list_title(site, m, &a.kind, lang).0;
+
+    let mut head = String::new();
+    let title = text.title.trim();
+    // like the sites' own pages: "Title | Site" when that fits in 70 characters
+    let branded = format!("{title} | {}", m.name);
+    let page_title = if branded.chars().count() <= 70 { branded.as_str() } else { title };
+    let _ = write!(head, "<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n", escape(page_title), escape(&text.description));
+    if draft {
+        head.push_str("<meta name=\"robots\" content=\"noindex, nofollow\">\n");
+    }
+    let _ = writeln!(head, "<link rel=\"canonical\" href=\"{}\">", escape(&url));
+    if !draft {
+        for l in &has {
+            if let Some(p) = m.article_path(&a.kind, &a.slug, &l.code) {
+                let _ = writeln!(head, "<link rel=\"alternate\" hreflang=\"{}\" href=\"{}\">", escape(l.hreflang()), escape(&m.url(&p)));
+            }
+        }
+        if has.iter().any(|l| l.code == m.default_lang)
+            && let Some(p) = m.article_path(&a.kind, &a.slug, &m.default_lang)
+        {
+            let _ = writeln!(head, "<link rel=\"alternate\" hreflang=\"x-default\" href=\"{}\">", escape(&m.url(&p)));
+        }
+    }
+    let date = a.date();
+    og(&mut head, m, language, "article", title, &text.description, &url);
+    let _ = write!(
+        head,
+        "<meta property=\"article:published_time\" content=\"{}\">\n<meta property=\"article:modified_time\" content=\"{}\">\n",
+        escape(date),
+        escape(&text.updated)
+    );
+    let org = serde_json::json!({ "@type": "Organization", "name": m.name, "url": format!("{}/", m.origin) });
+    let mut graph = vec![
+        serde_json::json!({
+            "@type": "BlogPosting", "headline": text.h1, "name": title, "description": text.description,
+            "datePublished": date, "dateModified": text.updated, "inLanguage": language.hreflang(),
+            "url": url, "mainEntityOfPage": url, "author": org, "publisher": org,
+        }),
+        serde_json::json!({
+            "@type": "BreadcrumbList",
+            "itemListElement": [
+                { "@type": "ListItem", "position": 1, "name": m.name, "item": m.url(&m.home_path(lang)) },
+                { "@type": "ListItem", "position": 2, "name": list_title, "item": m.url(&list) },
+                { "@type": "ListItem", "position": 3, "name": text.h1, "item": url },
+            ],
+        }),
+    ];
+    if !faq.is_empty() {
+        graph.push(serde_json::json!({
+            "@type": "FAQPage",
+            "mainEntity": faq.iter().map(|(q, a)| serde_json::json!({
+                "@type": "Question", "name": q, "acceptedAnswer": { "@type": "Answer", "text": a }
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    json_ld(&mut head, serde_json::json!({ "@context": "https://schema.org", "@graph": graph }));
+
+    let mut v = Vars::new();
+    v.set("head", head)
+        .set("h1", text.h1.clone())
+        .set("lead", text.lead.clone())
+        .set("description", text.description.clone())
+        .set("title", title)
+        .set("date", date)
+        .set("updated", text.updated.clone())
+        .set("minutes", markdown::minutes(body.words).to_string())
+        .set("body", body.html)
+        .set("tool", a.tool.clone().unwrap_or_default())
+        .set("type", a.kind.clone())
+        .set("lang", lang)
+        .set("list", list)
+        .flag("draft", draft);
+    if body.toc.len() > 2 {
+        v.list("toc", body.toc.into_iter().map(|(id, text)| vars([("id", id), ("text", text)])).collect());
+    }
+    v.list("faq", faq.into_iter().map(|(q, a)| vars([("q", q), ("a", a)])).collect());
+    let related = db::list_page(c, &m.id, lang, &db::ListQuery { kind: Some(&a.kind), exclude: Some(a.id), ..Default::default() }, 3, 0)?;
+    v.list(
+        "related",
+        related
+            .into_iter()
+            .filter_map(|r| {
+                Some(vars([
+                    ("href", m.article_path(&r.kind, &r.slug, lang)?),
+                    ("title", r.title),
+                    ("description", r.description),
+                    ("tool", r.tool.unwrap_or_default()),
+                ]))
+            })
+            .collect(),
+    );
+    v.list(
+        "langs",
+        m.languages
+            .iter()
+            .map(|l| {
+                let href = if has.iter().any(|h| h.code == l.code) {
+                    m.article_path(&a.kind, &a.slug, &l.code)
+                } else {
+                    m.list_path(&a.kind, &l.code, 1)
+                };
+                lang_item(l, href.unwrap_or_else(|| m.home_path(&l.code)), l.code == lang)
+            })
+            .collect(),
+    );
+
+    // the tool slot goes where the body has `{{tool}}`, else it stays where the shell has it
+    let out = shell.render(&v);
+    let slot = out.cuts.get("tool-slot").cloned().unwrap_or_default();
+    let html = match (&a.tool, has_marker) {
+        (Some(_), true) => out.finish(&[]).replacen(TOOL_MARKER, &slot, 1),
+        (Some(_), false) => out.finish(&["tool-slot"]),
+        (None, _) => out.finish(&[]),
+    };
+    Ok(Some(html.replace(TOOL_MARKER, "")))
+}
+
+fn lang_item(l: &Language, href: String, current: bool) -> Vars {
+    vars([
+        ("code", l.code.clone()),
+        ("name", l.name.clone()),
+        ("hreflang", l.hreflang().to_owned()),
+        ("href", href),
+        ("current", if current { "true" } else { "false" }.to_owned()),
+    ])
+}
+
+fn og(head: &mut String, m: &Manifest, l: &Language, kind: &str, title: &str, description: &str, url: &str) {
+    let _ = write!(
+        head,
+        "<meta property=\"og:type\" content=\"{kind}\">\n<meta property=\"og:site_name\" content=\"{}\">\n\
+         <meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:description\" content=\"{}\">\n\
+         <meta property=\"og:url\" content=\"{}\">\n<meta property=\"og:locale\" content=\"{}\">\n\
+         <meta name=\"twitter:card\" content=\"summary\">\n<meta name=\"twitter:title\" content=\"{}\">\n\
+         <meta name=\"twitter:description\" content=\"{}\">\n",
+        escape(&m.name),
+        escape(title),
+        escape(description),
+        escape(url),
+        escape(&l.hreflang().replace('-', "_")),
+        escape(title),
+        escape(description),
+    );
+}
+
+/// JSON-LD with `<`, `>` and `&` escaped so the text cannot close the script element.
+fn json_ld(head: &mut String, value: serde_json::Value) {
+    let json = value.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
+    let _ = writeln!(head, "<script type=\"application/ld+json\">{json}</script>");
+}
+
+/// Text of a shell snippet: tags dropped, the common entities decoded.
+fn snippet_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").trim().to_owned()
+}
+
+/// First text between `start` and `end`.
+fn find_between<'a>(html: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let i = html.find(start)? + start.len();
+    Some(&html[i..i + html[i..].find(end)?])
+}
+
+/// `(title, description)` of a type's list page in `lang`: from `_site.json`, else the list shell's
+/// `title-<type>`/`description-<type>` snippets, else the shell's own `<title>`/description, else
+/// the static page at that address, else the type name. Then what `<head>` must add because the
+/// shell has no `<title>` or description of its own: the shell's search title in the page's
+/// language (`title-<type>`), else the title.
+fn list_title(site: &Site, m: &Manifest, kind: &str, lang: &str) -> (String, String, Option<String>, Option<String>) {
+    let t = m.articles.get(kind);
+    let from_manifest = |map: Option<&BTreeMap<String, String>>| {
+        map.and_then(|x| x.get(lang).or_else(|| x.get(&m.default_lang))).cloned().filter(|s| !s.is_empty())
+    };
+    let (html, cuts) = site
+        .shells
+        .get(&shell_path(&site.dir, m, lang, "list"))
+        .map(|s| {
+            let r = s.render(&Vars::new());
+            let cuts = r.cuts.clone();
+            (r.finish(&[]), cuts)
+        })
+        .unwrap_or_default();
+    let suffix = format!(" | {}", m.name);
+    let own_title = find_between(&html, "<title>", "</title>")
+        .map(snippet_text)
+        .map(|t| t.strip_suffix(&suffix).map(str::to_owned).unwrap_or(t))
+        .filter(|s| !s.is_empty());
+    let own_description = find_between(&html, "<meta name=\"description\" content=\"", "\"").map(snippet_text);
+    let (has_title, has_description) = (html.contains("<title>"), own_description.is_some());
+    let title = from_manifest(t.map(|t| &t.title))
+        .or_else(|| cuts.get(&format!("title-{kind}")).map(|s| snippet_text(s)).filter(|s| !s.is_empty()))
+        .or(own_title)
+        .or_else(|| {
+            let index = m.list_path(kind, &m.default_lang, 1)?;
+            m.pages.iter().find(|p| p.route == index).map(|p| p.title.clone()).filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| kind.to_owned());
+    let description = from_manifest(t.map(|t| &t.description))
+        .or_else(|| cuts.get(&format!("description-{kind}")).map(|s| snippet_text(s)))
+        .or(own_description)
+        .unwrap_or_default();
+    let cut = |k: &str| cuts.get(&format!("{k}-{kind}")).map(|s| snippet_text(s)).filter(|s| !s.is_empty());
+    let head_title = (!has_title).then(|| cut("title").unwrap_or_else(|| title.clone()));
+    let head_description = (!has_description).then(|| cut("description").unwrap_or_else(|| description.clone())).filter(|d| !d.is_empty());
+    (title, description, head_title, head_description)
+}
+
+// ---------------------------------------------------------------- list
+
+/// List shells carry their own `<title>` and description (a shell without them gets them in
+/// `head`); `head` adds the canonical address, language alternates (first page of a list with its
+/// own articles), `og:url`, and `noindex` when the list falls back to the default language's articles.
+fn render_list(c: &Connection, site: &Site, m: &Manifest, lang: &str, kind: &str, page: i64) -> rusqlite::Result<Option<String>> {
+    let (Some(_), Some(t)) = (m.lang(lang), m.articles.get(kind)) else { return Ok(None) };
+    let Some(shell) = site.shells.get(&shell_path(&site.dir, m, lang, "list")) else { return Ok(None) };
+    let own = db::list_count(c, &m.id, kind, lang)?;
+    let fallback = own == 0 && lang != m.default_lang;
+    let items_lang = if fallback { m.default_lang.as_str() } else { lang };
+    let total = if fallback { db::list_count(c, &m.id, kind, items_lang)? } else { own };
+    let per = t.per_page.max(1);
+    let pages = ((total + per - 1) / per).max(1);
+    if page > pages {
+        return Ok(None);
+    }
+    let q = db::ListQuery { kind: Some(kind), ..Default::default() };
+    let items = db::list_page(c, &m.id, items_lang, &q, per, (page - 1) * per)?;
+    let path = m.list_path(kind, lang, page).expect("type exists");
+    let url = m.url(&path);
+    let (title, description, head_title, head_description) = list_title(site, m, kind, lang);
+
+    let mut head = String::new();
+    // a page without a title shows in search results as its address
+    if let Some(t) = head_title {
+        let full = if t.contains(m.name.as_str()) { t } else { format!("{t} | {}", m.name) };
+        let _ = writeln!(head, "<title>{}</title>", escape(&full));
+    }
+    if let Some(d) = head_description {
+        let _ = writeln!(head, "<meta name=\"description\" content=\"{}\">", escape(&d));
+    }
+    if fallback {
+        head.push_str("<meta name=\"robots\" content=\"noindex, follow\">\n");
+    }
+    let _ = writeln!(head, "<link rel=\"canonical\" href=\"{}\">", escape(&url));
+    if page == 1 && !fallback {
+        let with = db::langs_with_articles(c, &m.id, kind, &m.codes())?;
+        for l in m.languages.iter().filter(|l| with.contains(&l.code)) {
+            let p = m.list_path(kind, &l.code, 1).expect("type exists");
+            let _ = writeln!(head, "<link rel=\"alternate\" hreflang=\"{}\" href=\"{}\">", escape(l.hreflang()), escape(&m.url(&p)));
+        }
+        if with.contains(&m.default_lang) {
+            let p = m.list_path(kind, &m.default_lang, 1).expect("type exists");
+            let _ = writeln!(head, "<link rel=\"alternate\" hreflang=\"x-default\" href=\"{}\">", escape(&m.url(&p)));
+        }
+    }
+    let _ = writeln!(head, "<meta property=\"og:url\" content=\"{}\">", escape(&url));
+
+    let prev = if page > 1 { m.list_path(kind, lang, page - 1) } else { None };
+    let next = if page < pages { m.list_path(kind, lang, page + 1) } else { None };
+    let mut v = Vars::new();
+    v.set("head", head)
+        .set("title", title)
+        .set("description", description)
+        .set("type", kind)
+        .set("lang", lang)
+        .flag("fallback", fallback)
+        .set("prev", prev.unwrap_or_default())
+        .set("next", next.unwrap_or_default())
+        .set("page", page.to_string())
+        .set("pages", pages.to_string());
+    v.list(
+        "items",
+        items
+            .into_iter()
+            .filter_map(|i| {
+                Some(vars([
+                    ("href", m.article_path(&i.kind, &i.slug, items_lang)?),
+                    ("title", i.title),
+                    ("description", i.description),
+                    ("date", i.date),
+                    ("minutes", markdown::minutes(markdown::words(&i.body)).to_string()),
+                    ("lang", items_lang.to_owned()),
+                    ("tool", i.tool.unwrap_or_default()),
+                ]))
+            })
+            .collect(),
+    );
+    v.list(
+        "langs",
+        m.languages.iter().map(|l| lang_item(l, m.list_path(kind, &l.code, 1).expect("type exists"), l.code == lang)).collect(),
+    );
+    Ok(Some(shell.render(&v).finish(&[])))
+}
+
+// ---------------------------------------------------------------- sitemaps
+
+pub const SITEMAP_MAX_URLS: i64 = 50_000;
+/// Stay well under the 50 MB limit for one sitemap file.
+pub const SITEMAP_MAX_BYTES: i64 = 40 * 1024 * 1024;
+
+/// Estimated bytes of `n` URLs that each carry `n` language alternates.
+fn url_bytes(n: i64) -> i64 {
+    n * (160 + n * 110)
+}
+
+/// Splits articles (by id, with their number of language URLs) into sitemap files:
+/// at most `max_urls` URLs and about `max_bytes` per file, never splitting one article.
+/// The first file also holds `reserve` = (URLs, bytes) of the list pages.
+/// Returns `(first id, last id)` per file.
+pub fn partition(counts: &[(i64, i64)], max_urls: i64, max_bytes: i64, reserve: (i64, i64)) -> Vec<(i64, i64)> {
+    let mut parts = Vec::new();
+    let mut start: Option<i64> = None;
+    let ((mut urls, mut bytes), mut last) = (reserve, 0);
+    for &(id, n) in counts {
+        let size = url_bytes(n);
+        if let Some(s) = start
+            && (urls + n > max_urls || bytes + size > max_bytes)
+        {
+            parts.push((s, last));
+            start = None;
+        }
+        if start.is_none() {
+            start = Some(id);
+            if !parts.is_empty() {
+                urls = 0;
+                bytes = 0;
+            }
+        }
+        urls += n;
+        bytes += size;
+        last = id;
+    }
+    if let Some(s) = start {
+        parts.push((s, last));
+    }
+    parts
+}
+
+/// List pages with published articles, by type: `(type, [(lang, lastmod)])`.
+fn sitemap_lists(c: &Connection, m: &Manifest) -> rusqlite::Result<Vec<(String, Vec<(String, String)>)>> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (kind, lang, updated) in db::list_lastmod(c, &m.id, &m.codes())? {
+        if !m.articles.contains_key(&kind) {
+            continue;
+        }
+        match out.last_mut() {
+            Some((k, langs)) if *k == kind => langs.push((lang, updated)),
+            _ => out.push((kind, vec![(lang, updated)])),
+        }
+    }
+    Ok(out)
+}
+
+fn sitemap_parts(c: &Connection, m: &Manifest) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let lists = sitemap_lists(c, m)?;
+    let reserve = lists.iter().fold((0, 0), |(u, b), (_, langs)| (u + langs.len() as i64, b + url_bytes(langs.len() as i64)));
+    Ok(partition(&db::sitemap_counts(c, &m.id, &m.codes())?, SITEMAP_MAX_URLS, SITEMAP_MAX_BYTES, reserve))
+}
+
+/// One `<url>` per language with `<xhtml:link>` alternates for all of them (+ x-default).
+fn sitemap_urls(x: &mut String, m: &Manifest, entries: &[(&Language, String, &str)]) {
+    let mut alternates = String::new();
+    for (l, url, _) in entries {
+        let _ = write!(alternates, "<xhtml:link rel=\"alternate\" hreflang=\"{}\" href=\"{}\"/>", escape(l.hreflang()), escape(url));
+    }
+    if let Some((_, url, _)) = entries.iter().find(|(l, _, _)| l.code == m.default_lang) {
+        let _ = write!(alternates, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"{}\"/>", escape(url));
+    }
+    for (_, url, lastmod) in entries {
+        let _ = writeln!(x, "<url><loc>{}</loc><lastmod>{}</lastmod>{alternates}</url>", escape(url), escape(lastmod));
+    }
+}
+
+fn sitemap_index(c: &Connection, site: &Site, m: &Manifest) -> rusqlite::Result<Page> {
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    if site.dir.join("sitemap-pages.xml").is_file() {
+        let _ = writeln!(x, "<sitemap><loc>{}</loc></sitemap>", escape(&m.url("/sitemap-pages.xml")));
+    }
+    for n in 1..=sitemap_parts(c, m)?.len() {
+        let _ = writeln!(x, "<sitemap><loc>{}</loc></sitemap>", escape(&m.url(&format!("/sitemap-articles-{n}.xml"))));
+    }
+    x.push_str("</sitemapindex>\n");
+    Ok(Page { status: 200, content_type: XML, cache_control: "public, max-age=3600", location: None, body: x.into() })
+}
+
+fn sitemap(c: &Connection, m: &Manifest, n: usize) -> rusqlite::Result<Option<Page>> {
+    let parts = sitemap_parts(c, m)?;
+    let Some(&(from, to)) = n.checked_sub(1).and_then(|i| parts.get(i)) else { return Ok(None) };
+    let rows = db::sitemap_rows(c, &m.id, &m.codes(), from, to)?;
+    let mut x = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" \
+         xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n",
+    );
+    if n == 1 {
+        // each type's list page in every language that has its own articles
+        for (kind, langs) in sitemap_lists(c, m)? {
+            let entries: Vec<(&Language, String, &str)> = m
+                .languages
+                .iter()
+                .filter_map(|l| {
+                    let (_, updated) = langs.iter().find(|(code, _)| *code == l.code)?;
+                    Some((l, m.url(&m.list_path(&kind, &l.code, 1)?), updated.as_str()))
+                })
+                .collect();
+            sitemap_urls(&mut x, m, &entries);
+        }
+    }
+    for group in rows.chunk_by(|a, b| a.id == b.id) {
+        // in the site's language order
+        let entries: Vec<(&Language, String, &str)> = m
+            .languages
+            .iter()
+            .filter_map(|l| {
+                let r = group.iter().find(|r| r.lang == l.code)?;
+                Some((l, m.url(&m.article_path(&r.kind, &r.slug, &r.lang)?), r.updated.as_str()))
+            })
+            .collect();
+        sitemap_urls(&mut x, m, &entries);
+    }
+    x.push_str("</urlset>\n");
+    Ok(Some(Page { status: 200, content_type: XML, cache_control: "public, max-age=3600", location: None, body: x.into() }))
+}
+
+// ---------------------------------------------------------------- /_api/articles
+
+#[derive(Serialize)]
+struct ApiItem {
+    href: String,
+    title: String,
+    description: String,
+    date: String,
+    #[serde(rename = "type")]
+    kind: String,
+    tool: String,
+    lang: String,
+}
+
+/// `?type=&tool=&lang=&limit=`: latest published articles (in the default language if `lang`
+/// has none). `tool` keeps only articles about that tool.
+fn api_articles(c: &Connection, m: &Manifest, query: &str) -> rusqlite::Result<Page> {
+    let mut kind = None;
+    let mut tool = None;
+    let mut lang = m.default_lang.clone();
+    let mut limit = 6;
+    for (k, v) in query.split('&').filter_map(|kv| kv.split_once('=')) {
+        let v = percent_encoding::percent_decode_str(v).decode_utf8_lossy().replace('+', " ");
+        match k {
+            "type" if m.articles.contains_key(v.as_str()) => kind = Some(v),
+            "tool" if !v.is_empty() && v.len() <= 64 => tool = Some(v),
+            "lang" if m.lang(&v).is_some() => lang = v,
+            "limit" => limit = v.parse::<i64>().map_or(limit, |l| l.clamp(1, 50)),
+            _ => {}
+        }
+    }
+    let q = db::ListQuery { kind: kind.as_deref(), tool: tool.as_deref(), exclude: None };
+    let mut items = db::list_page(c, &m.id, &lang, &q, limit, 0)?;
+    if items.is_empty() && lang != m.default_lang {
+        lang = m.default_lang.clone();
+        items = db::list_page(c, &m.id, &lang, &q, limit, 0)?;
+    }
+    let out: Vec<ApiItem> = items
+        .into_iter()
+        .filter_map(|i| {
+            Some(ApiItem {
+                href: m.article_path(&i.kind, &i.slug, &lang)?,
+                title: i.title,
+                description: i.description,
+                date: i.date,
+                kind: i.kind,
+                tool: i.tool.unwrap_or_default(),
+                lang: lang.clone(),
+            })
+        })
+        .collect();
+    Ok(Page {
+        status: 200,
+        content_type: JSON,
+        cache_control: "public, max-age=300",
+        location: None,
+        body: serde_json::to_vec(&out).unwrap_or_default().into(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sitemap_partition() {
+        // 5 articles with 3 languages each = 15 URLs
+        let counts: Vec<(i64, i64)> = (1..=5).map(|id| (id, 3)).collect();
+        let none = (0, 0);
+        assert_eq!(partition(&counts, 50_000, i64::MAX, none), vec![(1, 5)]);
+        assert_eq!(partition(&counts, 6, i64::MAX, none), vec![(1, 2), (3, 4), (5, 5)]);
+        assert_eq!(partition(&counts, 7, i64::MAX, none), vec![(1, 2), (3, 4), (5, 5)]);
+        assert_eq!(partition(&counts, 9, i64::MAX, none), vec![(1, 3), (4, 5)]);
+        // the byte budget splits too: one article of 3 languages ≈ 3 × (160 + 330) bytes
+        assert_eq!(partition(&counts, 50_000, 3000, none), vec![(1, 2), (3, 4), (5, 5)]);
+        assert!(partition(&[], 10, 10, none).is_empty());
+        // an article larger than a whole file still gets its own file
+        assert_eq!(partition(&[(1, 2), (2, 20), (3, 2)], 10, i64::MAX, none), vec![(1, 1), (2, 2), (3, 3)]);
+        // the list pages take room in the first file only
+        assert_eq!(partition(&counts, 6, i64::MAX, (3, 0)), vec![(1, 1), (2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn snippets_become_text() {
+        assert_eq!(snippet_text("  <span>Guides &amp; tips</span>\n"), "Guides & tips");
+    }
+
+    #[test]
+    fn cache_stays_within_budget() {
+        let c = PageCache::new(4000);
+        for i in 0..20 {
+            c.put(format!("k{i}"), Arc::new(Page::html("x".repeat(500))));
+        }
+        assert!(c.len() <= 7 && c.len() >= 5, "{}", c.len());
+        assert!(c.get("k19").is_some() && c.get("k0").is_none());
+        c.clear();
+        assert_eq!(c.len(), 0);
+    }
+}

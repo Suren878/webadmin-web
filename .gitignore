@@ -4,3 +4,7 @@
 /web/dist/
 .DS_Store
 .env
+/site-server/target/
+/site-server/data/
+/kit/node_modules/
+node_modules/

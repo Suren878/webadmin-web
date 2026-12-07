@@ -1,6 +1,14 @@
 # Notes for AI agents
 
-This repository is WebAdmin (https://github.com/Suren878/webadmin-web), the one admin for every site (pdfmx.com, tagwipe.com, editw.com, …): a Rust server (`server/`, axum + SQLite) and a single-page interface (`web/`, Svelte 5 + Vite, no SvelteKit). The interface is in Russian.
+This repository is WebAdmin (https://github.com/Suren878/webadmin-web): the one admin for every site (pdfmx.com, tagwipe.com, editw.com, …) and everything the sites share. Three parts:
+
+- **the admin**: a Rust server (`server/`, axum + SQLite) and a single-page interface (`web/`, Svelte 5 + Vite, no SvelteKit). The interface is in Russian.
+- **the site server** (`site-server/`, Rust): one binary for any number of sites. It serves their static builds by domain, renders their articles from SQLite, counts their visits (`src/stats/`, beacons from its own script `src/stats/client.js`, served at `/api/e.js`) and answers the admin at `/admin/api/*`. Its API and settings are in `site-server/README.md`.
+- **the kit** (`kit/`, the npm package `@sites/kit`): what a SvelteKit site is built with — languages, content, SEO, shells, the translation and article scripts (`site-translate`, `site-articles`).
+
+Sites live in their own repositories and take this one in as the folder `platform/` (a git submodule). Nothing about a particular site belongs in the code here: a site says what it is in its `site.config.js` (name, address, languages, page types, and `stats`: its goal, funnel steps and event names), the build writes that to `_site.json`, and the site server reads it. A change to the kit or the site server must keep every site working: run `cd site-server && cargo test`, and build a site against the change before calling it done.
+
+The admin's parts:
 
 - `server/src/auth.rs`, `passkey.rs` — sign-in with passkeys, sessions in memory (each knows its person and role), the keys in `admin.sqlite`; keys are made by the first admin's link (`#setup=`), an invitation (`#invite=`) or by someone signed in, for themselves.
 - `server/src/people.rs` — the people (admins and managers) and their invitations. Admin-only routes are wrapped in `admin()` in `main.rs`: servers, Google, people; a manager gets 403. The page hides those parts with `isAdmin()`.
@@ -14,8 +22,8 @@ This repository is WebAdmin (https://github.com/Suren878/webadmin-web), the one 
 - SEO for AI: `seo.rs` checks robots.txt for closed AI search robots, structured data types, FAQ markup, old dates; the «ИИ» tab (`web/src/pages/seo/Ai.svelte`) shows visits from assistants and the robots the site servers count (`stats?parts=bots`).
 - `web/src/pages/` — Overview, Traffic (visits; its funnel, paths, speed and marks in `pages/traffic/`), Articles, Article (editor), Seo (tabs in `pages/seo/`), Settings; `web/src/lib/` — api, router, state, formatting, periods, passkeys, seo words.
 
-The site servers live in other repositories (`../pdf/server`, `../office/server`): their API is documented in their `server/README.md`. Visits are counted there (`server/src/stats/`), not here.
+The admin and the site server are separate programs with separate databases: the admin never stores visits or articles, it asks the site servers; a site server never calls the admin.
 
 The admin lives under a path, `BASE_PATH` (`/webadmin` in Docker; empty in development), often on a site's own domain (`https://pdfmx.com/webadmin/`). In the page, addresses are the page's own (`/traffic/1/pdf`): links go through `to()` from `lib/router.svelte.js`, requests through `api()`, and what the browser remembers through `saved` (`lib/saved.js`, keys prefixed `webadmin:`), never `localStorage` directly — the site on the same domain has its own keys there. The server nests everything under the path (`under()` in `main.rs`); the session cookie is limited to it. Deployment: `install.sh` (see README).
 
-Commands: `cd server && cargo test`, `cd web && npm run build`. Never send a server's API key to the browser; every `/api/*` but `/api/auth/*` needs a session, and changes need the admin's own `Origin`.
+Commands: `cd server && cargo test`, `cd web && npm run build`, `cd site-server && cargo test`. Never send a server's API key to the browser; every `/api/*` but `/api/auth/*` needs a session, and changes need the admin's own `Origin`.
