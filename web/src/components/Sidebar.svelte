@@ -9,6 +9,7 @@
 	import { route, to } from '../lib/router.svelte.js';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import Icon, { I } from './Icon.svelte';
+	import { SECTIONS, SECTION_IDS } from '../lib/sections.js';
 
 	/** @type {{ siteKey: string, mini?: boolean, drawer?: boolean, ontoggle?: () => void }} */
 	let { siteKey, mini = false, drawer = false, ontoggle } = $props();
@@ -25,17 +26,18 @@
 	const sites = $derived(allSites());
 	const section = $derived(route.path.split('/')[1] || '');
 	/** all projects (the overview) or one project (its sections) */
-	const global = $derived(!['traffic', 'articles', 'seo'].includes(section));
+	const global = $derived(!SECTION_IDS.includes(section));
 	const current = $derived(global ? undefined : sites.find((s) => s.key === siteKey));
 
 	const drafts = $derived(Object.values(current?.raw?.articles ?? {}).reduce((n, t) => n + (t.draft ?? 0), 0));
 	const seoErrors = $derived(app.seo.find((r) => current && String(r.server) === String(current.serverId) && r.site === current.id)?.counts?.error ?? 0);
 
-	const sections = $derived([
-		{ id: 'traffic', label: 'Посещаемость', icon: I.chart },
-		{ id: 'articles', label: 'Статьи', icon: I.doc, badge: drafts, hint: 'черновики' },
-		{ id: 'seo', label: 'SEO', icon: I.growth, badge: seoErrors, hint: 'ошибки в последней проверке', bad: true }
-	]);
+	/** what a section's badge counts */
+	const badges = $derived({
+		articles: { badge: drafts, hint: 'черновики' },
+		audit: { badge: seoErrors, hint: 'ошибки в последней проверке', bad: true }
+	});
+	const sections = $derived(SECTIONS.map((s) => ({ ...s, icon: I[s.icon], ...badges[s.id] })));
 
 	// the lit plate under the open section, sliding from one to another
 	/** @type {HTMLElement | undefined} */

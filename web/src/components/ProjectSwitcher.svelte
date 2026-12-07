@@ -4,6 +4,7 @@
 	// проекты», every project with who is on it now, and (for an admin) a way to connect another
 	// server. Another project opens in the same section. Arrows move through the list; with many
 	// projects a field finds one by name.
+	import { SECTION_IDS } from '../lib/sections.js';
 	import { saved } from '../lib/saved.js';
 	import { fly, scale } from 'svelte/transition';
 	import { cubicOut, backOut } from 'svelte/easing';
@@ -19,7 +20,7 @@
 	const sites = $derived(allSites());
 	const current = $derived(global ? null : sites.find((s) => s.key === siteKey));
 	const section = $derived(route.path.split('/')[1] || '');
-	const SECTIONS = ['traffic', 'articles', 'seo'];
+	const SECTIONS = SECTION_IDS;
 	/** a field that finds a project, when there are many */
 	const MANY = 7;
 

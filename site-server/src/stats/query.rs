@@ -52,6 +52,8 @@ pub struct Query {
     pub goal: String,
     /// The funnel's steps after "came": the site's own.
     pub steps: Vec<String>,
+    /// What the retention report's cohorts are: by day, week or month of the first visit.
+    pub cohort: super::retention::Unit,
 }
 
 impl Query {
@@ -101,6 +103,10 @@ impl Query {
             },
             goal: f("goal").filter(|g| crate::manifest::event_id(g)).unwrap_or_default(),
             steps: Vec::new(),
+            cohort: match q.get("cohort") {
+                Some(v) => super::retention::Unit::parse(v).ok_or_else(|| format!("cohort: day, week or month, not {v}"))?,
+                None => super::retention::Unit::for_length(to - from),
+            },
             limit: num("limit").transpose()?.unwrap_or(50).clamp(1, 1000),
             parts: q.get("parts").map(|p| p.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         })
@@ -144,26 +150,26 @@ impl std::hash::Hasher for IdHash {
 }
 
 type Fast = std::hash::BuildHasherDefault<IdHash>;
-type Ids = HashSet<i64, Fast>;
-type Map<K, V> = HashMap<K, V, Fast>;
+pub(super) type Ids = HashSet<i64, Fast>;
+pub(super) type Map<K, V> = HashMap<K, V, Fast>;
 
 /// One period of a query, with the visits its filters leave.
-struct Scope<'a> {
-    q: &'a Query,
-    from: i64,
-    to: i64,
+pub(super) struct Scope<'a> {
+    pub(super) q: &'a Query,
+    pub(super) from: i64,
+    pub(super) to: i64,
     /// Referrers allowed by a source or channel filter.
     refs: Option<&'a [String]>,
     /// Visits that saw the filtered page or language and did the filtered event (for the visit
     /// report, whose own columns are filtered in SQL).
-    visits_in: Option<Ids>,
+    pub(super) visits_in: Option<Ids>,
     /// Visits that pass the visit filters (place, device, source…) and the event filter (for the
     /// page views, whose page and language are filtered in SQL).
     hits_in: Option<Ids>,
 }
 
 impl<'a> Scope<'a> {
-    fn new(c: &Connection, q: &'a Query, from: i64, to: i64, refs: Option<&'a [String]>) -> rusqlite::Result<Self> {
+    pub(super) fn new(c: &Connection, q: &'a Query, from: i64, to: i64, refs: Option<&'a [String]>) -> rusqlite::Result<Self> {
         let mut s = Self { q, from, to, refs, visits_in: None, hits_in: None };
         let f = &q.filters;
         let page_set = if f.page.is_some() || f.lang.is_some() { Some(s.session_ids(c, "0", true)?) } else { None };
@@ -249,7 +255,7 @@ impl<'a> Scope<'a> {
 
     /// `FROM sessions s WHERE …`: visits that started in the period, by their own filters
     /// (`visits_in` is checked by the caller).
-    fn sessions(&self) -> (String, Vec<Value>) {
+    pub(super) fn sessions(&self) -> (String, Vec<Value>) {
         self.sessions_from(self.from)
     }
 
@@ -282,7 +288,7 @@ fn is_bounce(pageviews: i64, events: i64, engaged: i64) -> bool {
 }
 
 /// A visit did the target action.
-fn converted(actions: &str, goal: &str) -> bool {
+pub(super) fn converted(actions: &str, goal: &str) -> bool {
     !goal.is_empty() && actions.split(',').any(|a| a == goal)
 }
 
@@ -357,7 +363,7 @@ fn totals_json(t: &Tot) -> Json {
 }
 
 /// `days_from_civil`, for month buckets.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -987,6 +993,9 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
                 if q.parts.contains("bots") {
                     more.insert("bots".into(), super::bots::report(c0, &q.site, q.from, q.to, q.limit.max(1) as usize)?);
                 }
+                if q.parts.contains("retention") {
+                    more.insert("retention".into(), super::retention::report(c0, &cur, q.cohort, super::now())?);
+                }
                 Ok(())
             })();
             (v.join().expect("visits report"), h.join().expect("page view report"), p, (more, extra))
@@ -1032,7 +1041,7 @@ mod tests {
 
     #[test]
     fn buckets() {
-        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, tz, step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new() };
+        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, tz, step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new(), cohort: super::super::retention::Unit::Day };
         // 2026-12-04 21:30 UTC is 2026-12-05 00:30 in Moscow (+3)
         let t = 1_796_419_800;
         let msk = q(Step::Day, 3 * 3600);

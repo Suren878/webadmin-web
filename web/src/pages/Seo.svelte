@@ -19,10 +19,8 @@
 	import Pages from './seo/Pages.svelte';
 	import Indexing from './seo/Indexing.svelte';
 	import Changes from './seo/Changes.svelte';
-	import Audit from './seo/Audit.svelte';
-	import Ai from './seo/Ai.svelte';
-	import Helper from './seo/Helper.svelte';
 	import PageDetail from './seo/PageDetail.svelte';
+	import { sectionName } from '../lib/sections.js';
 
 	/** @type {{ site: any }} */
 	let { site } = $props();
@@ -40,16 +38,12 @@
 		{ id: 'queries', label: 'Запросы' },
 		{ id: 'pages', label: 'Страницы' },
 		{ id: 'index', label: 'Индексация' },
-		{ id: 'ai', label: 'ИИ' },
-		{ id: 'helper', label: 'Помощник' },
-		{ id: 'changes', label: 'Правки' },
-		{ id: 'audit', label: 'Аудит' }
+		{ id: 'changes', label: 'Правки' }
 	];
 	const GOOGLE_TABS = ['todo', 'queries', 'pages', 'index'];
 
 	const account = $derived(app.gsc?.account);
 	const mine = $derived(app.gsc?.sites?.find((s) => s.site === key) ?? null);
-	const audit = $derived(app.seo.find((r) => String(r.server) === String(site.serverId) && r.site === site.id));
 	const usesGoogle = $derived(!!pagePath || GOOGLE_TABS.includes(tab));
 	/** the data's last day: a new one means new data (not every refresh of the status) */
 	const last = $derived(mine?.last ?? '');
@@ -167,7 +161,7 @@
 <div class="page">
 	<header class="page-head">
 		<div class="title">
-			<h1>SEO</h1>
+			<h1>{sectionName('seo')}</h1>
 			{#if mine}
 				<div class="faint small status">
 					<span>Google Search Console · {mine.property.replace('sc-domain:', '')}</span>
@@ -177,7 +171,7 @@
 				</div>
 			{/if}
 		</div>
-		{#if (mine?.last && usesGoogle && (tab !== 'index' || pagePath)) || (tab === 'ai' && !pagePath)}
+		{#if mine?.last && usesGoogle && (tab !== 'index' || pagePath)}
 			<div class="seg periods" role="tablist" aria-label="Период">
 				{#each SEO_PERIODS as p (p.days)}
 					<button class:on={days === p.days} onclick={() => setQuery({ days: p.days === 28 ? null : p.days }, { replace: false })}><span class="long">{p.label}</span><span class="short">{p.short}</span></button>
@@ -193,7 +187,6 @@
 			{#each TABS as t (t.id)}
 				<button class:on={tab === t.id} onclick={() => setTab(t.id)}>
 					{t.label}
-					{#if t.id === 'audit' && audit?.counts?.error}<span class="pill danger">{audit.counts.error}</span>{/if}
 				</button>
 			{/each}
 		</nav>
@@ -236,12 +229,6 @@
 		<Indexing {site} />
 	{:else if tab === 'changes'}
 		<Changes {site} />
-	{:else if tab === 'ai'}
-		<Ai {site} {days} />
-	{:else if tab === 'helper'}
-		<Helper {site} />
-	{:else if tab === 'audit'}
-		<Audit {site} />
 	{:else}
 		{#if tab !== 'todo'}
 			<div class="filters">

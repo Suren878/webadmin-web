@@ -2,6 +2,7 @@
 	// One field for everything, opened from the top bar: projects, sections, a site's pages (to
 	// their visits) and its articles (to the editor). Arrows and Enter pick; Escape or the cross
 	// closes it, and so does leaving it empty.
+	import { SECTIONS as SITE_SECTIONS } from '../lib/sections.js';
 	import { onMount } from 'svelte';
 	import { fly } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
@@ -30,10 +31,8 @@
 	const SECTIONS = $derived(
 		[
 			{ label: 'Обзор', href: '/', icon: I.home },
-			siteKey && { label: 'Посещаемость', href: `/traffic/${siteKey}`, icon: I.chart },
-			siteKey && { label: 'Статьи', href: `/articles/${siteKey}`, icon: I.doc },
+			...(siteKey ? SITE_SECTIONS.map((s) => ({ label: s.label, href: `/${s.id}/${siteKey}`, icon: I[s.icon] })) : []),
 			siteKey && { label: 'Новая статья', href: `/articles/${siteKey}/new`, icon: I.plus },
-			siteKey && { label: 'SEO', href: `/seo/${siteKey}`, icon: I.growth },
 			{ label: 'Настройки', href: '/settings', icon: I.sliders }
 		].filter(Boolean)
 	);

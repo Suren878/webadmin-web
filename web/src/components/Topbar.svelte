@@ -2,6 +2,7 @@
 	// The bar above the sheet, on the window's base: the menu button and where one is on the left;
 	// on the right, buttons that open pop-ups (the menu on the left is for moving between pages):
 	// the search, notifications, settings (the theme, and the way to all settings), the profile.
+	import { SECTIONS } from '../lib/sections.js';
 	import { saved } from '../lib/saved.js';
 	import { app, allSites, setTheme, isAdmin, ROLE, untranslated } from '../lib/state.svelte.js';
 	import { route, go, query, to } from '../lib/router.svelte.js';
@@ -40,7 +41,7 @@
 	const parts = $derived(route.path.split('/').filter(Boolean));
 	const section = $derived(parts[0] ?? '');
 	const site = $derived(sites.find((s) => s.key === siteKey));
-	const NAMES = { traffic: 'Посещаемость', articles: 'Статьи', seo: 'SEO', settings: 'Настройки' };
+	const NAMES = { ...Object.fromEntries(SECTIONS.map((s) => [s.id, s.label])), settings: 'Настройки' };
 
 	const q = $derived((void route.search, query()));
 
@@ -83,7 +84,7 @@
 				// the report of one page: back to the tab it was opened from
 				const path = q.get('page') ?? '';
 				const p = pageOf(path);
-				out.push({ label: 'SEO', href: without(route.path, 'page') });
+				out.push({ label: NAMES.seo, href: without(route.path, 'page') });
 				out.push({ label: p ? p.title + (p.lang ? ` · ${p.lang.toUpperCase()}` : '') : path, detail: true });
 			} else out.push({ label: NAMES[section] });
 		}
@@ -103,7 +104,7 @@
 		for (const s of sites) {
 			const check = app.seo.find((r) => String(r.server) === String(s.serverId) && r.site === s.id);
 			const errors = check?.counts?.error ?? 0;
-			if (errors) out.push({ id: `seo:${s.key}:${check.finished}`, kind: 'danger', icon: I.search, text: `${s.name}: ${errors} ${plural(errors, 'ошибка', 'ошибки', 'ошибок')} SEO`, sub: `проверено ${ago(check.finished)}`, href: `/seo/${s.key}` });
+			if (errors) out.push({ id: `seo:${s.key}:${check.finished}`, kind: 'danger', icon: I.search, text: `${s.name}: ${errors} ${plural(errors, 'ошибка', 'ошибки', 'ошибок')} SEO`, sub: `проверено ${ago(check.finished)}`, href: `/audit/${s.key}` });
 			const g = app.gsc?.sites?.find((x) => x.site === s.key);
 			if (g?.error) out.push({ id: `gsc:${s.key}:${g.error}`, kind: 'danger', icon: I.search, text: `${s.name}: Search Console не загружается`, sub: g.error, href: '/settings#google' });
 			const drafts = Object.values(s.raw?.articles ?? {}).reduce((n, t) => n + (t.draft ?? 0), 0);

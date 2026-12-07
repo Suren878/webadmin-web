@@ -19,6 +19,7 @@
 pub mod bots;
 pub mod geo;
 mod query;
+mod retention;
 pub mod sources;
 pub mod ua;
 

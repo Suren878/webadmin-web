@@ -937,6 +937,13 @@ async fn a_site_counts_its_own_actions() {
     // another goal can still be asked for
     let v = ask("tagwipe", "parts=totals&goal=files_selected").await;
     assert_eq!((v["goal"].as_str(), v["totals"]["converted"].as_i64()), (Some("files_selected"), Some(2)));
+    // retention, asked for by name: these visitors have no number (no `v` in their beacons)
+    let v = ask("tagwipe", "parts=retention&cohort=day").await;
+    assert_eq!((v["retention"]["unit"].as_str(), v["retention"]["goal"].as_str()), (Some("day"), Some("save_initiated")));
+    assert_eq!((v["retention"]["people"]["visitors"].as_i64(), v["retention"]["people"]["unnumbered"].as_i64()), (Some(0), Some(2)));
+    assert!(ask("tagwipe", "parts=totals").await["retention"].is_null());
+    let res = send(st, Req::get("pdfmx.com", "/admin/api/stats?site=tagwipe&parts=retention&cohort=year").auth()).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
     let v = ask("pdf", "parts=totals,funnel,events").await;
     assert_eq!(v["goal"], "download");

@@ -14,6 +14,9 @@
 	import Articles from './pages/Articles.svelte';
 	import Article from './pages/Article.svelte';
 	import Seo from './pages/Seo.svelte';
+	import Retention from './pages/Retention.svelte';
+	import SeoPart from './pages/SeoPart.svelte';
+	import { SECTION_IDS, MOVED_TABS } from './lib/sections.js';
 	import SettingsDialog from './components/SettingsDialog.svelte';
 	import Topbar from './components/Topbar.svelte';
 	import { startMarks, reduced } from './lib/motion.js';
@@ -52,7 +55,7 @@
 	// /traffic/1/pdf/… → section, server, site, rest
 	const parts = $derived(route.path.split('/').filter(Boolean));
 	const section = $derived(parts[0] ?? '');
-	const urlSite = $derived(parts.length >= 3 && ['traffic', 'articles', 'seo'].includes(section) ? `${parts[1]}/${decodeURIComponent(parts[2])}` : '');
+	const urlSite = $derived(parts.length >= 3 && SECTION_IDS.includes(section) ? `${parts[1]}/${decodeURIComponent(parts[2])}` : '');
 	const siteKey = $derived(urlSite || (app.servers ? currentSiteKey() : ''));
 	const site = $derived(allSites().find((s) => s.key === siteKey) ?? null);
 
@@ -61,7 +64,7 @@
 	});
 	// a section without a site: the last one looked at
 	$effect(() => {
-		if (app.servers && ['traffic', 'articles', 'seo'].includes(section) && parts.length < 3) {
+		if (app.servers && SECTION_IDS.includes(section) && parts.length < 3) {
 			const k = currentSiteKey();
 			if (k) go(`/${section}/${k}`, { replace: true });
 			else {
@@ -69,6 +72,14 @@
 				go('/', { replace: true });
 				if (isAdmin()) app.settings = '';
 			}
+		}
+	});
+	// SEO's tabs that have their own place in the menu now
+	$effect(() => {
+		const tab = new URLSearchParams(route.search).get('tab') ?? '';
+		if (section === 'seo' && parts.length >= 3 && MOVED_TABS.includes(tab)) {
+			const days = new URLSearchParams(route.search).get('days');
+			go(`/${tab}/${parts[1]}/${parts[2]}${tab === 'ai' && days ? `?days=${days}` : ''}`, { replace: true });
 		}
 	});
 	$effect(() => {
@@ -124,7 +135,11 @@
 				{#key site.key}<Articles {site} />{/key}
 			{:else if site && section === 'seo'}
 				{#key site.key}<Seo {site} />{/key}
-			{:else if !['traffic', 'articles', 'seo', 'settings'].includes(section)}
+			{:else if site && section === 'retention'}
+				{#key site.key}<Retention {site} />{/key}
+			{:else if site && MOVED_TABS.includes(section)}
+				{#key site.key}<SeoPart {site} part={section} />{/key}
+			{:else if ![...SECTION_IDS, 'settings'].includes(section)}
 				<div class="page"><div class="empty">Такой страницы нет. <a class="link" href={to('/')}>На обзор →</a></div></div>
 			{/if}
 			</div>
