@@ -154,7 +154,7 @@ pub fn tls_ready() {
 pub fn http_client() -> reqwest::Client {
     tls_ready();
     reqwest::Client::builder()
-        .user_agent(concat!("webadmin/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Suren878/webadmin)"))
+        .user_agent(concat!("webadmin/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Suren878/webadmin-web)"))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())

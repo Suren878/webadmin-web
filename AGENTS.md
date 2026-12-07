@@ -1,6 +1,6 @@
 # Notes for AI agents
 
-This repository is WebAdmin (https://github.com/Suren878/webadmin), the one admin for every site (pdfmx.com, tagwipe.com, doxel.app, …): a Rust server (`server/`, axum + SQLite) and a single-page interface (`web/`, Svelte 5 + Vite, no SvelteKit). The interface is in Russian.
+This repository is WebAdmin (https://github.com/Suren878/webadmin-web), the one admin for every site (pdfmx.com, tagwipe.com, editw.com, …): a Rust server (`server/`, axum + SQLite) and a single-page interface (`web/`, Svelte 5 + Vite, no SvelteKit). The interface is in Russian.
 
 - `server/src/auth.rs`, `passkey.rs` — sign-in with passkeys, sessions in memory (each knows its person and role), the keys in `admin.sqlite`; keys are made by the first admin's link (`#setup=`), an invitation (`#invite=`) or by someone signed in, for themselves.
 - `server/src/people.rs` — the people (admins and managers) and their invitations. Admin-only routes are wrapped in `admin()` in `main.rs`: servers, Google, people; a manager gets 403. The page hides those parts with `isAdmin()`.

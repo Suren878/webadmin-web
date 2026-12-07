@@ -301,7 +301,7 @@ struct Site {
 fn client_for(server_url: &str, base: &str) -> reqwest::Client {
     crate::tls_ready();
     let mut b = reqwest::Client::builder()
-        .user_agent(concat!("webadmin-seo/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Suren878/webadmin)"))
+        .user_agent(concat!("webadmin-seo/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Suren878/webadmin-web)"))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

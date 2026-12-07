@@ -1,6 +1,6 @@
 # WebAdmin
 
-One admin for many sites. Repository: https://github.com/Suren878/webadmin
+One admin for many sites. Repository: https://github.com/Suren878/webadmin-web
 
 A single admin for every site and server: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [EditW](https://editw.com) and the ones to come. It is an app of its own: a Rust server (`server/`) and a page built with Svelte 5 and Vite (`web/`).
 
@@ -67,7 +67,7 @@ Tests: `cd server && cargo test` (signing in with a passkey, invitations and rol
 On the same server as the sites, or on any other. Passkeys work on one domain only and only over https, so the admin needs a domain: a site's (`https://pdfmx.com/webadmin/`) or its own (`https://admin.example.com/webadmin/`) with an A record pointing at the server.
 
 ```bash
-git clone https://github.com/Suren878/webadmin.git /opt/webadmin
+git clone https://github.com/Suren878/webadmin-web.git /opt/webadmin
 /opt/webadmin/install.sh pdfmx.com
 ```
 
