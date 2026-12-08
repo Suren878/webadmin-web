@@ -75,6 +75,10 @@ struct PageInfo {
     og_title: bool,
     og_image: bool,
     images_without_alt: usize,
+    /// article images without `width` and `height` (the page jumps while they load)
+    images_without_size: usize,
+    /// the first skipped heading level: `H2 → H4 «text»`
+    heading_skip: Option<String>,
     links: Vec<String>,
     jsonld_errors: usize,
     http_assets: usize,
@@ -141,6 +145,23 @@ fn read_page(body: &str, url: &Url) -> PageInfo {
         if e.value().attr("src").is_some_and(|s| s.starts_with("http://")) {
             p.http_assets += 1;
         }
+    }
+    // in an article's text an image says what it shows: an empty alt counts as none
+    for e in doc.select(sel("article img")) {
+        if e.value().attr("alt").is_some_and(|a| a.trim().is_empty()) {
+            p.images_without_alt += 1;
+        }
+        if e.value().attr("width").is_none() || e.value().attr("height").is_none() {
+            p.images_without_size += 1;
+        }
+    }
+    let mut prev = 0;
+    for e in doc.select(sel("h1, h2, h3, h4, h5, h6")) {
+        let level = e.value().name()[1..].parse::<usize>().unwrap_or(1);
+        if prev > 0 && level > prev + 1 && p.heading_skip.is_none() {
+            p.heading_skip = Some(format!("H{prev} → H{level} «{}»", text(e)));
+        }
+        prev = level;
     }
     let mut seen = HashSet::new();
     for e in doc.select(sel("a[href]")) {
@@ -466,7 +487,9 @@ fn about(code: &str) -> (&'static str, &'static str, &'static str) {
         "hreflang_no_self" => ("notice", "Страница не указывает саму себя в hreflang", "Список языковых версий должен включать и саму страницу."),
         "untranslated" => ("notice", "Нет перевода на некоторые языки", "Страница есть не на всех языках сайта."),
         "not_in_sitemap" => ("notice", "Страницы не в карте сайта", "Страница открывается и индексируется, но её нет в sitemap.xml."),
-        "img_alt" => ("notice", "Картинки без alt", "У картинок нет текстового описания (alt)."),
+        "img_alt" => ("warning", "Картинки без alt", "У картинок нет текстового описания (alt) или в статье оно пустое: поиск по картинкам и экранные дикторы не поймут, что на них."),
+        "img_size" => ("notice", "Картинки без размеров", "У картинок в статьях нет width и height: страница прыгает, пока они грузятся (CLS)."),
+        "heading_skip" => ("notice", "Пропущен уровень заголовка", "После H2 сразу H4 и т. п.: поисковикам и экранным дикторам труднее понять структуру страницы."),
         "og_missing" => ("notice", "Нет картинки или заголовка для соцсетей", "Без og:title и og:image ссылка в соцсетях и мессенджерах выглядит пустой."),
         "ai_closed" => ("warning", "Сайт закрыт для ИИ-поиска", "robots.txt запрещает весь сайт роботам, через которых ChatGPT, Claude и Perplexity находят и читают страницы для ответов: в их ответы сайт не попадёт."),
         "schema_missing" => ("notice", "Нет структурированных данных", "На странице нет JSON-LD: поисковикам и ИИ труднее понять, что это (инструмент, статья, инструкция)."),
@@ -832,6 +855,12 @@ fn check_all(w: &Walk, issues: &mut Vec<Issue>, externals: &HashMap<String, Fetc
         if h.images_without_alt > 0 {
             issue(issues, "img_alt", url, format!("{}", h.images_without_alt));
         }
+        if h.images_without_size > 0 {
+            issue(issues, "img_size", url, format!("{}", h.images_without_size));
+        }
+        if let Some(skip) = &h.heading_skip {
+            issue(issues, "heading_skip", url, skip.clone());
+        }
         if !h.og_title || !h.og_image {
             let miss: Vec<&str> = [(!h.og_title).then_some("og:title"), (!h.og_image).then_some("og:image")].into_iter().flatten().collect();
             issue(issues, "og_missing", url, miss.join(", "));
@@ -1182,7 +1211,8 @@ mod tests {
             <link rel="alternate" hreflang="en" href="https://x.com/x/"><link rel="alternate" hreflang="ru" href="/ru/x/">
             <meta property="og:title" content="t"><script type="application/ld+json">{bad</script></head>
             <body><h1>Один</h1><img src="a.png"><img src="b.png" alt=""><a href="/ru/y/#top">y</a><a href="/ru/y/">y</a>
-            <a href="mailto:a@b.c">m</a><a href="https://other.example/p">o</a></body></html>"#;
+            <a href="mailto:a@b.c">m</a><a href="https://other.example/p">o</a>
+            <article><h2>Раздел</h2><img src="/c.webp" alt=" "><img src="/d.webp" alt="Схема" width="800" height="450"><h4>Глубже</h4></article></body></html>"#;
         let p = read_page(html, &Url::parse("https://x.com/ru/x/").unwrap());
         assert_eq!(p.title.as_deref(), Some("Сжать PDF"));
         assert_eq!(p.description.as_deref(), Some("Описание"));
@@ -1190,7 +1220,9 @@ mod tests {
         assert_eq!(p.lang.as_deref(), Some("ru"));
         assert_eq!(p.alternates.len(), 2);
         assert_eq!(p.h1, vec!["Один".to_owned()]);
-        assert_eq!(p.images_without_alt, 1);
+        assert_eq!(p.images_without_alt, 2);
+        assert_eq!(p.images_without_size, 1);
+        assert_eq!(p.heading_skip.as_deref(), Some("H2 → H4 «Глубже»"));
         assert_eq!(p.links, vec!["https://x.com/ru/y/".to_owned(), "https://other.example/p".to_owned()]);
         assert_eq!(p.jsonld_errors, 1);
         assert!(p.og_title && !p.og_image);

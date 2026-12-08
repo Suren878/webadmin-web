@@ -28,7 +28,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import YAML from 'yaml';
 import { LANGUAGES, LANGUAGE_BY_CODE } from '../src/languages.js';
-import { ROOT, loadSites, fileTypes, articleTypes, openDb, today, splitFrontmatter, joinFrontmatter } from './lib.mjs';
+import { ROOT, loadSites, fileTypes, articleTypes, openDb, today, splitFrontmatter, joinFrontmatter, imageInfo } from './lib.mjs';
+import { checkArticle, describe, keywordList } from '../src/seo-lint.js';
 
 const QUEUE_FILE = path.join(ROOT, '.translate/queue.json');
 const ARTICLE_DIR = path.join(ROOT, '.translate/articles');
@@ -106,8 +107,9 @@ const headings = (s) => (s.match(/^#{1,6}\s/gm) ?? []).length;
 // `{#id}` after a heading and `{{tool}}` are markup, not text: they must come through unchanged
 const anchors = (s) => (s.match(/\{#[\w-]+\}|\{\{\w+\}\}/g) ?? []).sort().join(' ');
 
-// written for readers and translated (`nav`: a page's name in menus); every other front-matter field is copied as is
-const PAGE_TEXT_FIELDS = ['title', 'description', 'h1', 'lead', 'nav', 'faq'];
+// written for readers and translated (`nav`: a page's name in menus; `keywords`: what people search
+// for, in the words people use in that language); every other front-matter field is copied as is
+const PAGE_TEXT_FIELDS = ['title', 'description', 'h1', 'lead', 'nav', 'keywords', 'faq'];
 
 // ------------------------------------------------------------------ file units
 
@@ -142,7 +144,7 @@ function articleRows(site) {
 	if (!db || !articleTypes(site).length) return [];
 	return db
 		.prepare(
-			`SELECT a.id, a.type, a.slug, s.title, s.description, s.h1, s.lead, s.body, s.faq, s.version
+			`SELECT a.id, a.type, a.slug, s.title, s.description, s.h1, s.lead, s.body, s.faq, s.keywords, s.version
 			FROM articles a JOIN texts s ON s.article_id = a.id AND s.lang = ?
 			WHERE a.site = ? ${flag('drafts') ? '' : "AND a.status = 'published'"}
 			ORDER BY a.published DESC, a.id`
@@ -160,7 +162,7 @@ function translatedVersions(site, lang) {
 /** The source text of an article as a Markdown file, the way the agent sees it. */
 function articleSource(row) {
 	const meta = { article: row.id, version: row.version };
-	for (const k of ['title', 'description', 'h1', 'lead']) if (row[k]) meta[k] = row[k];
+	for (const k of ['title', 'description', 'h1', 'lead', 'keywords']) if (row[k]) meta[k] = row[k];
 	const faq = JSON.parse(row.faq || '[]');
 	if (faq.length) meta.faq = faq;
 	return joinFrontmatter(meta, row.body, YAML);
@@ -169,7 +171,7 @@ function articleSource(row) {
 const articlePath = (site, id, lang, suffix = '') => path.join(ARTICLE_DIR, site.id, String(id), `${lang}${suffix}.md`);
 
 function articleTranslation(id, lang) {
-	return db.prepare('SELECT title, description, h1, lead, body, faq FROM texts WHERE article_id = ? AND lang = ?').get(id, lang);
+	return db.prepare('SELECT title, description, h1, lead, body, faq, keywords FROM texts WHERE article_id = ? AND lang = ?').get(id, lang);
 }
 
 // ------------------------------------------------------------------ validation
@@ -348,15 +350,16 @@ function verify() {
 		}
 		const langs = new Set(targetsOf(site).map((l) => l.code));
 		const sourceOf = db.prepare(
-			'SELECT a.id, a.type, a.slug, s.title, s.description, s.h1, s.lead, s.body, s.faq, s.version FROM articles a JOIN texts s ON s.article_id = a.id AND s.lang = ? WHERE a.site = ? AND a.id = ?'
+			'SELECT a.id, a.type, a.slug, s.title, s.description, s.h1, s.lead, s.body, s.faq, s.keywords, s.version FROM articles a JOIN texts s ON s.article_id = a.id AND s.lang = ? WHERE a.site = ? AND a.id = ?'
 		);
 		const upsert = db.prepare(
-			`INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, version, source_version, updated)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+			`INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, keywords, version, source_version, updated)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 			ON CONFLICT (article_id, lang) DO UPDATE SET title = excluded.title, description = excluded.description, h1 = excluded.h1,
-				lead = excluded.lead, body = excluded.body, faq = excluded.faq, version = texts.version + 1,
+				lead = excluded.lead, body = excluded.body, faq = excluded.faq, keywords = excluded.keywords, version = texts.version + 1,
 				source_version = excluded.source_version, updated = excluded.updated`
 		);
+		const image = imageInfo(site);
 		const revision = db.prepare("INSERT INTO revisions (article_id, lang, saved, author, data) VALUES (?, ?, ?, 'translate', ?)");
 		for (const idDir of fs.readdirSync(dir)) {
 			const id = Number(idDir);
@@ -390,7 +393,23 @@ function verify() {
 					continue;
 				}
 				const { meta: m, body } = split(text);
-				const t = { title: m.title ?? '', description: m.description ?? '', h1: m.h1 ?? m.title ?? '', lead: m.lead ?? '', body: body.trim(), faq: JSON.stringify(m.faq ?? []) };
+				const t = {
+					title: m.title ?? '',
+					description: m.description ?? '',
+					h1: m.h1 ?? m.title ?? '',
+					lead: m.lead ?? '',
+					body: body.trim(),
+					faq: JSON.stringify(m.faq ?? []),
+					keywords: keywordList(Array.isArray(m.keywords) ? m.keywords.join(', ') : m.keywords).join(', ')
+				};
+				// the SEO checks every article text goes through: errors keep it out, warnings are listed
+				const seo = checkArticle(t, { origin: site.config.origin, image });
+				const seoErrors = seo.filter((i) => i.level === 'error');
+				if (seoErrors.length) {
+					failed++;
+					report(target, seoErrors.map((i) => describe(i)));
+					continue;
+				}
 				accepted++;
 				if (DRY) {
 					console.log(`✓ ${rel(target)} (valid)`);
@@ -399,7 +418,7 @@ function verify() {
 				const now = today();
 				db.exec('BEGIN');
 				try {
-					upsert.run(row.id, lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, row.version, now);
+					upsert.run(row.id, lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords, row.version, now);
 					revision.run(row.id, lang, new Date().toISOString(), JSON.stringify(t));
 					db.exec('COMMIT');
 				} catch (e) {
@@ -409,6 +428,7 @@ function verify() {
 				fs.rmSync(target);
 				fs.rmSync(articlePath(site, row.id, lang, '.old'), { force: true });
 				console.log(`✓ ${rel(target)} → database (${site.id} ${row.type}/${row.slug}, ${lang})`);
+				for (const i of seo) console.log(`    ! ${describe(i)}`);
 			}
 		}
 	}

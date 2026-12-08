@@ -1,6 +1,8 @@
 <script>
 	// One article: its text in every language of the site (the source first), its address and
-	// tool, publishing, a preview on the site itself, deleting. ⌘S saves the open language.
+	// tool, publishing, a preview on the site itself, deleting. ⌘S saves the open language. The SEO
+	// checks run as the text is typed (the kit's seo-lint.js, the same the import and the
+	// translation use); a published article is not saved, and a draft not published, with an error.
 	import { onMount } from 'svelte';
 	import { fade, scale } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
@@ -11,6 +13,7 @@
 	import { app, toast } from '../lib/state.svelte.js';
 	import { ago, dateTime, langName, plural } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
+	import { checkArticle, describe, width, TITLE_MAX, DESCRIPTION_MAX } from '../../../kit/src/seo-lint.js';
 
 	/** @type {{ site: any, id: string }} */
 	let { site, id } = $props();
@@ -35,14 +38,14 @@
 	let showDelete = $state(false);
 	let del = $state({ mode: 'default', path: '' });
 
-	const empty = () => ({ title: '', description: '', h1: '', lead: '', body: '', faq: [] });
+	const empty = () => ({ title: '', description: '', h1: '', lead: '', keywords: '', body: '', faq: [] });
 	const snapshot = (f) => JSON.stringify(f);
 
 	function fill(v) {
 		data = v;
 		for (const l of languages) {
 			const t = v.texts[l.code];
-			forms[l.code] = t ? { title: t.title, description: t.description, h1: t.h1, lead: t.lead, body: t.body, faq: t.faq_items.map((x) => ({ ...x })) } : empty();
+			forms[l.code] = t ? { title: t.title, description: t.description, h1: t.h1, lead: t.lead, keywords: t.keywords ?? '', body: t.body, faq: t.faq_items.map((x) => ({ ...x })) } : empty();
 			saved[l.code] = snapshot(forms[l.code]);
 		}
 		meta = { type: v.article.type, slug: v.article.slug, tool: v.article.tool ?? '' };
@@ -104,6 +107,10 @@
 	const langState = (l) => data?.langs?.[l]?.state ?? 'missing';
 	const isSource = $derived(lang === source);
 	const words = $derived((form?.body ?? '').trim().split(/\s+/).filter(Boolean).length);
+	const seo = $derived(form ? checkArticle(form, { slug: meta.slug, source: isSource, origin: m?.origin }) : []);
+	const seoErrors = $derived(seo.filter((i) => i.level === 'error'));
+	/** the source text's errors, which keep a draft from being published */
+	const sourceErrors = $derived(forms[source] ? checkArticle(forms[source], { slug: meta.slug, source: true, origin: m?.origin }).filter((i) => i.level === 'error') : []);
 
 	// raw HTML in the text is shown as text here, never run
 	marked.use({
@@ -143,6 +150,10 @@
 		if (busy || !form) return;
 		if (isNew) return create();
 		if (!canSave(lang)) return;
+		if (data?.article?.status === 'published' && seoErrors.length) {
+			toast(`Статья опубликована: сначала исправьте ошибки SEO-проверки (${seoErrors.length})`, 'error');
+			return;
+		}
 		busy = 'save';
 		try {
 			const v = await serverApi(site.serverId, `articles/${id}/texts/${lang}`, { method: 'POST', body: { text: form, current: isSource ? false : current } });
@@ -193,6 +204,11 @@
 			toast('Сначала сохраните текст', 'error');
 			return;
 		}
+		if (status === 'published' && sourceErrors.length) {
+			lang = source;
+			toast(`Сначала исправьте ошибки SEO-проверки в оригинале (${sourceErrors.length})`, 'error');
+			return;
+		}
 		busy = 'status';
 		try {
 			const keep = { ...forms };
@@ -235,7 +251,8 @@
 		forms[lang] = { ...s, faq: s.faq.map((x) => ({ ...x })) };
 	}
 
-	const counter = (s, max) => ({ n: [...(s ?? '')].length, over: [...(s ?? '')].length > max });
+	// as wide as search results measure it: a CJK letter counts twice
+	const counter = (s, max) => ({ n: width(s ?? ''), over: width(s ?? '') > max });
 	const STATE = { published: ['ok', 'актуален'], stale: ['warn', 'устарел'], missing: ['', 'нет перевода'] };
 </script>
 
@@ -296,12 +313,16 @@
 					</div>
 				{/if}
 				<label class="field">
-					<span class="label"><span>Заголовок для поиска (title)</span><span class="counter" class:over={counter(form.title, 60).over}>{counter(form.title, 60).n}/60</span></span>
+					<span class="label"><span>Заголовок для поиска (title)</span><span class="counter" class:over={counter(form.title, TITLE_MAX).over}>{counter(form.title, TITLE_MAX).n}/{TITLE_MAX}</span></span>
 					<input class="input" bind:value={form.title} oninput={() => isNew && !meta.slugTouched && (meta.slug = slugify(form.title))} />
 				</label>
 				<label class="field">
-					<span class="label"><span>Описание для поиска (description)</span><span class="counter" class:over={counter(form.description, 160).over}>{counter(form.description, 160).n}/160</span></span>
+					<span class="label"><span>Описание для поиска (description)</span><span class="counter" class:over={counter(form.description, DESCRIPTION_MAX).over}>{counter(form.description, DESCRIPTION_MAX).n}/{DESCRIPTION_MAX}</span></span>
 					<textarea class="textarea" rows="2" bind:value={form.description}></textarea>
+				</label>
+				<label class="field">
+					<span class="label"><span>Ключевые фразы</span><span class="faint">через запятую, первая — главная</span></span>
+					<input class="input" bind:value={form.keywords} placeholder={isSource ? 'как сжать pdf, уменьшить размер pdf' : 'как ищут на этом языке, не дословный перевод'} />
 				</label>
 				<label class="field">
 					<span class="label"><span>Заголовок на странице (H1)</span></span>
@@ -326,7 +347,7 @@
 						<div class="prose">{@html html}</div>
 					{:else}
 						<textarea class="textarea body" rows="22" bind:value={form.body} spellcheck="true"></textarea>
-						<span class="faint hint">## Заголовок раздела, **жирный**, [ссылка](https://…), ссылка на статью — [текст](article:адрес), на инструмент — [текст](tool:id)</span>
+						<span class="faint hint">## Заголовок раздела, **жирный**, [ссылка](https://…), ссылка на статью — [текст](article:адрес), на инструмент — [текст](tool:id), картинка — ![что на ней](/images/файл.webp "подпись")</span>
 					{/if}
 				</div>
 				<div class="field">
@@ -346,6 +367,22 @@
 			</section>
 
 			<aside class="side">
+				<section class="panel box seo" aria-live="polite">
+					<h2>
+						SEO-проверка
+						{#if seoErrors.length}<span class="pill danger">{seoErrors.length} {plural(seoErrors.length, 'ошибка', 'ошибки', 'ошибок')}</span>
+						{:else if seo.length}<span class="pill warn">{seo.length} {plural(seo.length, 'замечание', 'замечания', 'замечаний')}</span>
+						{:else}<span class="pill ok">Всё в порядке</span>{/if}
+					</h2>
+					{#if seo.length}
+						<ul class="issues">
+							{#each seo as i, k (k)}
+								<li class={i.level}><span class="dot {i.level === 'error' ? 'danger' : 'warn'}"></span><span>{describe(i, 'ru')}</span></li>
+							{/each}
+						</ul>
+					{/if}
+					{#if seoErrors.length}<p class="faint small">С ошибками статью нельзя опубликовать, а опубликованную — сохранить.</p>{/if}
+				</section>
 				<section class="panel box">
 					<h2>Адрес и инструмент</h2>
 					{#if isNew && types.length > 1}
@@ -599,6 +636,37 @@
 		display: grid;
 		gap: 10px;
 		padding: 14px;
+	}
+	.seo h2 {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+	.issues {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: grid;
+		gap: 8px;
+		font-size: 12.5px;
+		line-height: 1.45;
+		max-height: 420px;
+		overflow: auto;
+	}
+	.issues li {
+		display: flex;
+		gap: 8px;
+		align-items: baseline;
+	}
+	.issues .dot {
+		transform: translateY(-1px);
+	}
+	.issues li.error {
+		color: var(--text);
+	}
+	.issues li.warning {
+		color: var(--muted);
 	}
 	.small {
 		font-size: 12.5px;

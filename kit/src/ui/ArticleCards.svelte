@@ -2,6 +2,7 @@
 	// The newest articles, asked from the server in the browser (they live in SQLite, not in the build).
 	import { onMount } from 'svelte';
 	import Icon from './Icon.svelte';
+	import { ICONS } from './icons.js';
 	import { latestArticles } from '../articles.js';
 	import { articleType } from '../site.js';
 	import { useI18n } from '../i18n.js';
@@ -30,9 +31,8 @@
 		</div>
 		<div class="grid-3">
 			{#each items as g (g.href)}
-				{@const icon = g.tool ? iconOf(g.tool) : undefined}
 				<a class="tool-card glass" href={g.href}>
-					{#if icon}<span class="tool-icon"><Icon d={icon} /></span>{/if}
+					<span class="tool-icon"><Icon d={(g.tool && iconOf(g.tool)) || ICONS.doc} /></span>
 					<span class="tool-name">{g.title}</span>
 					<span class="tool-desc">{g.description}</span>
 				</a>

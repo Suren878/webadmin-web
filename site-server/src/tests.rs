@@ -57,6 +57,7 @@ const MANIFEST: &str = r#"{ "id": "pdf", "name": "Online PDF Tools", "origin": "
   "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":2},
                 "blog": {"route":"/blog/{slug}/","index":"/blog/","perPage":20} },
   "tools": { "compress": {"route":"/compress-pdf/","langs":["en","ru"]} },
+  "ogImage": "/og/{lang}.png", "logo": "/icon.png",
   "pages": [ {"id":"tools/compress","type":"tools","title":"Compress PDF","route":"/compress-pdf/","paths":{"en":"/compress-pdf/","ru":"/ru/compress-pdf/"}} ] }"#;
 
 fn article_shell(lang: &str) -> String {
@@ -129,6 +130,7 @@ fn text(title: &str, body: &str) -> db::TextInput {
         lead: "Lead".into(),
         body: body.into(),
         faq: "[]".into(),
+        keywords: None,
     }
 }
 
@@ -346,6 +348,60 @@ async fn missing_pages_answer_in_the_language_of_the_address() {
 }
 
 // ---------------------------------------------------------------- articles
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    b.extend(w.to_be_bytes());
+    b.extend(h.to_be_bytes());
+    b
+}
+
+#[tokio::test]
+async fn article_images_and_search_head() {
+    let f = fixture(false);
+    seed(&f.st);
+    for (rel, (w, h)) in [("img/cover.png", (1200, 675)), ("og/en.png", (1200, 630)), ("icon.png", (512, 512))] {
+        let p = f.pdf.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, png(w, h)).unwrap();
+    }
+    // no image in the text: the site's picture, with its size; the logo in the structured data
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/second/").await).await;
+    assert!(h.contains("<meta name=\"robots\" content=\"index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/og/en.png\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image:alt\" content=\"Second H1\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image:width\" content=\"1200\">\n<meta property=\"og:image:height\" content=\"630\">"), "{h}");
+    assert!(h.contains("\"image\":[\"https://pdfmx.com/og/en.png\"]"), "{h}");
+    assert!(h.contains("\"url\":\"https://pdfmx.com/icon.png\",\"width\":512"), "{h}");
+    assert!(!h.contains("\"keywords\""), "{h}");
+
+    // images in the text: sizes, lazy after the first, a figure; the first one is the picture of shared links
+    let third = f.st.db.with(|c| db::article(c, "pdf", "guides", "third")).unwrap().unwrap();
+    let mut t = text("Third", "Intro.\n\n![A cover & more](/img/cover.png \"The cover\")\n\nMore ![x](/img/missing.webp).\n");
+    t.keywords = Some("third guide, other".into());
+    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, "test")).unwrap();
+    f.st.pages.clear();
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/third/").await).await;
+    assert!(h.contains("<figure><img src=\"/img/cover.png\" alt=\"A cover &amp; more\" width=\"1200\" height=\"675\" decoding=\"async\"><figcaption>The cover</figcaption></figure>"), "{h}");
+    assert!(h.contains("<img src=\"/img/missing.webp\" alt=\"x\" loading=\"lazy\" decoding=\"async\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/img/cover.png\">"), "{h}");
+    assert!(h.contains("<meta name=\"twitter:image:alt\" content=\"A cover &amp; more\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image:height\" content=\"675\">"), "{h}");
+    assert!(h.contains("\"image\":[\"https://pdfmx.com/img/cover.png\",\"https://pdfmx.com/img/missing.webp\"]"), "{h}");
+    assert!(h.contains("\"keywords\":\"third guide, other\""), "{h}");
+    assert_eq!(h.matches("og:image\"").count(), 1, "one picture: {h}");
+    // keywords stay when a client sends none
+    t.keywords = None;
+    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, "test")).unwrap();
+    assert_eq!(f.st.db.with(|c| db::text(c, third.id, "en")).unwrap().unwrap().keywords, "third guide, other");
+
+    // the sitemap lists the article's own images; the list page has the site's picture
+    let x = text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await;
+    assert!(x.contains("xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\""), "{x}");
+    assert!(x.contains("<image:image><image:loc>https://pdfmx.com/img/cover.png</image:loc></image:image><image:image><image:loc>https://pdfmx.com/img/missing.webp</image:loc></image:image></url>"), "{x}");
+    let l = text_of(get(&f.st, "pdfmx.com", "/guides/").await).await;
+    assert!(l.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/og/en.png\">"), "{l}");
+}
 
 #[tokio::test]
 async fn article_page() {

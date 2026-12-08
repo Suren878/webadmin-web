@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AppState,
     db::{self, Article},
+    imagesize,
     manifest::{Language, Manifest, Route, shell_path},
     markdown::{self, Ctx, LinkRef, TOOL_MARKER},
     sites::Site,
@@ -209,6 +210,9 @@ fn markdown_ctx<'a>(
     }
 }
 
+/// Characters of a page title search results show whole; the site's name is added when it fits.
+pub const TITLE_MAX: usize = 60;
+
 fn render_article(
     c: &Connection,
     site: &Site,
@@ -224,7 +228,8 @@ fn render_article(
     let url = m.url(&path);
 
     let resolve = markdown_ctx(c, m, &a.kind, lang);
-    let ctx = Ctx { tool_slot: a.tool.is_some(), resolve: &resolve, origin: &m.origin };
+    let image_size = |src: &str| imagesize::local_file(&site.dir, &m.origin, src).and_then(|p| imagesize::of_file(&p));
+    let ctx = Ctx { tool_slot: a.tool.is_some(), resolve: &resolve, origin: &m.origin, image_size: &image_size };
     let body = markdown::render(&text.body, &ctx);
     let has_marker = body.html.contains(TOOL_MARKER);
     let faq_ctx = Ctx { tool_slot: false, ..ctx };
@@ -239,13 +244,15 @@ fn render_article(
 
     let mut head = String::new();
     let title = text.title.trim();
-    // like the sites' own pages: "Title | Site" when that fits in 70 characters
+    // like the sites' own pages: "Title | Site" when that fits in what search results show
     let branded = format!("{title} | {}", m.name);
-    let page_title = if branded.chars().count() <= 70 { branded.as_str() } else { title };
+    let page_title = if branded.chars().count() <= TITLE_MAX { branded.as_str() } else { title };
     let _ = write!(head, "<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n", escape(page_title), escape(&text.description));
-    if draft {
-        head.push_str("<meta name=\"robots\" content=\"noindex, nofollow\">\n");
-    }
+    head.push_str(if draft {
+        "<meta name=\"robots\" content=\"noindex, nofollow\">\n"
+    } else {
+        "<meta name=\"robots\" content=\"index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1\">\n"
+    });
     let _ = writeln!(head, "<link rel=\"canonical\" href=\"{}\">", escape(&url));
     if !draft {
         for l in &has {
@@ -261,19 +268,62 @@ fn render_article(
     }
     let date = a.date();
     og(&mut head, m, language, "article", title, &text.description, &url);
+    // the picture shared links show: the article's first one, else the site's
+    let cover = body
+        .images
+        .iter()
+        .find(|i| !i.src.starts_with("//") && (i.src.starts_with('/') || i.src.starts_with(&m.origin)))
+        .map(|i| (i.src.clone(), i.alt.clone(), i.size))
+        .or_else(|| m.og_image(lang).map(|p| (p.clone(), String::new(), image_size(&p))));
+    if let Some((src, alt, size)) = &cover {
+        let alt = if alt.is_empty() { text.h1.as_str() } else { alt.as_str() };
+        og_image(&mut head, &m.absolute(src), alt, *size);
+    }
     let _ = write!(
         head,
         "<meta property=\"article:published_time\" content=\"{}\">\n<meta property=\"article:modified_time\" content=\"{}\">\n",
         escape(date),
         escape(&text.updated)
     );
-    let org = serde_json::json!({ "@type": "Organization", "name": m.name, "url": format!("{}/", m.origin) });
+    let mut org = serde_json::json!({ "@type": "Organization", "name": m.name, "url": format!("{}/", m.origin) });
+    if let Some(logo) = &m.logo {
+        let mut l = serde_json::json!({ "@type": "ImageObject", "url": m.absolute(logo) });
+        if let Some((w, h)) = image_size(logo) {
+            l["width"] = w.into();
+            l["height"] = h.into();
+        }
+        org["logo"] = l;
+    }
+    // every picture of the article on this site, else the site's one
+    let mut images: Vec<String> = Vec::new();
+    for i in &body.images {
+        let u = m.absolute(&i.src);
+        if u.starts_with(&m.origin) && !images.contains(&u) {
+            images.push(u);
+        }
+    }
+    if images.is_empty()
+        && let Some((src, ..)) = &cover
+    {
+        images.push(m.absolute(src));
+    }
+    let mut posting = serde_json::json!({
+        "@type": "BlogPosting", "headline": text.h1, "name": title, "description": text.description,
+        "datePublished": date, "dateModified": text.updated, "inLanguage": language.hreflang(),
+        "url": url, "mainEntityOfPage": { "@type": "WebPage", "@id": url }, "author": org, "publisher": org,
+        "wordCount": body.words.round() as u64,
+    });
+    if !images.is_empty() {
+        posting["image"] = images.into();
+    }
+    if !text.keywords.trim().is_empty() {
+        posting["keywords"] = text.keywords.trim().into();
+    }
+    if let Some(list_name) = Some(&list_title).filter(|t| !t.is_empty()) {
+        posting["articleSection"] = list_name.as_str().into();
+    }
     let mut graph = vec![
-        serde_json::json!({
-            "@type": "BlogPosting", "headline": text.h1, "name": title, "description": text.description,
-            "datePublished": date, "dateModified": text.updated, "inLanguage": language.hreflang(),
-            "url": url, "mainEntityOfPage": url, "author": org, "publisher": org,
-        }),
+        posting,
         serde_json::json!({
             "@type": "BreadcrumbList",
             "itemListElement": [
@@ -381,6 +431,20 @@ fn og(head: &mut String, m: &Manifest, l: &Language, kind: &str, title: &str, de
     );
 }
 
+/// The picture shared links show, with its text and size when known.
+fn og_image(head: &mut String, url: &str, alt: &str, size: Option<(u32, u32)>) {
+    let _ = write!(
+        head,
+        "<meta property=\"og:image\" content=\"{0}\">\n<meta property=\"og:image:alt\" content=\"{1}\">\n\
+         <meta name=\"twitter:image\" content=\"{0}\">\n<meta name=\"twitter:image:alt\" content=\"{1}\">\n",
+        escape(url),
+        escape(alt),
+    );
+    if let Some((w, h)) = size {
+        let _ = write!(head, "<meta property=\"og:image:width\" content=\"{w}\">\n<meta property=\"og:image:height\" content=\"{h}\">\n");
+    }
+}
+
 /// JSON-LD with `<`, `>` and `&` escaped so the text cannot close the script element.
 fn json_ld(head: &mut String, value: serde_json::Value) {
     let json = value.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
@@ -415,9 +479,11 @@ fn find_between<'a>(html: &'a str, start: &str, end: &str) -> Option<&'a str> {
 /// language (`title-<type>`), else the title.
 fn list_title(site: &Site, m: &Manifest, kind: &str, lang: &str) -> (String, String, Option<String>, Option<String>) {
     let t = m.articles.get(kind);
-    let from_manifest = |map: Option<&BTreeMap<String, String>>| {
-        map.and_then(|x| x.get(lang).or_else(|| x.get(&m.default_lang))).cloned().filter(|s| !s.is_empty())
-    };
+    // the manifest's name in this very language first; its default-language name only after the
+    // shell's own (translated) one, so a Russian page doesn't name its section in English
+    let in_lang = |map: Option<&BTreeMap<String, String>>, l: &str| map.and_then(|x| x.get(l)).cloned().filter(|s| !s.is_empty());
+    let from_manifest = |map: Option<&BTreeMap<String, String>>| in_lang(map, lang);
+    let from_default = |map: Option<&BTreeMap<String, String>>| in_lang(map, &m.default_lang);
     let (html, cuts) = site
         .shells
         .get(&shell_path(&site.dir, m, lang, "list"))
@@ -437,6 +503,7 @@ fn list_title(site: &Site, m: &Manifest, kind: &str, lang: &str) -> (String, Str
     let title = from_manifest(t.map(|t| &t.title))
         .or_else(|| cuts.get(&format!("title-{kind}")).map(|s| snippet_text(s)).filter(|s| !s.is_empty()))
         .or(own_title)
+        .or_else(|| from_default(t.map(|t| &t.title)))
         .or_else(|| {
             let index = m.list_path(kind, &m.default_lang, 1)?;
             m.pages.iter().find(|p| p.route == index).map(|p| p.title.clone()).filter(|s| !s.is_empty())
@@ -445,6 +512,7 @@ fn list_title(site: &Site, m: &Manifest, kind: &str, lang: &str) -> (String, Str
     let description = from_manifest(t.map(|t| &t.description))
         .or_else(|| cuts.get(&format!("description-{kind}")).map(|s| snippet_text(s)))
         .or(own_description)
+        .or_else(|| from_default(t.map(|t| &t.description)))
         .unwrap_or_default();
     let cut = |k: &str| cuts.get(&format!("{k}-{kind}")).map(|s| snippet_text(s)).filter(|s| !s.is_empty());
     let head_title = (!has_title).then(|| cut("title").unwrap_or_else(|| title.clone()));
@@ -500,6 +568,10 @@ fn render_list(c: &Connection, site: &Site, m: &Manifest, lang: &str, kind: &str
         }
     }
     let _ = writeln!(head, "<meta property=\"og:url\" content=\"{}\">", escape(&url));
+    if let Some(p) = m.og_image(lang) {
+        let size = imagesize::local_file(&site.dir, &m.origin, &p).and_then(|f| imagesize::of_file(&f));
+        og_image(&mut head, &m.absolute(&p), &title, size);
+    }
 
     let prev = if page > 1 { m.list_path(kind, lang, page - 1) } else { None };
     let next = if page < pages { m.list_path(kind, lang, page + 1) } else { None };
@@ -546,7 +618,7 @@ pub const SITEMAP_MAX_BYTES: i64 = 40 * 1024 * 1024;
 
 /// Estimated bytes of `n` URLs that each carry `n` language alternates.
 fn url_bytes(n: i64) -> i64 {
-    n * (160 + n * 110)
+    n * (160 + SITEMAP_IMAGES as i64 * 100 + n * 110)
 }
 
 /// Splits articles (by id, with their number of language URLs) into sitemap files:
@@ -603,18 +675,38 @@ fn sitemap_parts(c: &Connection, m: &Manifest) -> rusqlite::Result<Vec<(i64, i64
     Ok(partition(&db::sitemap_counts(c, &m.id, &m.codes())?, SITEMAP_MAX_URLS, SITEMAP_MAX_BYTES, reserve))
 }
 
-/// One `<url>` per language with `<xhtml:link>` alternates for all of them (+ x-default).
-fn sitemap_urls(x: &mut String, m: &Manifest, entries: &[(&Language, String, &str)]) {
+/// Images listed per address in a sitemap (each adds about 100 bytes, see `url_bytes`).
+const SITEMAP_IMAGES: usize = 3;
+
+/// One `<url>` per language with `<xhtml:link>` alternates for all of them (+ x-default) and
+/// the page's own images.
+fn sitemap_urls(x: &mut String, m: &Manifest, entries: &[(&Language, String, &str, Vec<String>)]) {
     let mut alternates = String::new();
-    for (l, url, _) in entries {
+    for (l, url, ..) in entries {
         let _ = write!(alternates, "<xhtml:link rel=\"alternate\" hreflang=\"{}\" href=\"{}\"/>", escape(l.hreflang()), escape(url));
     }
-    if let Some((_, url, _)) = entries.iter().find(|(l, _, _)| l.code == m.default_lang) {
+    if let Some((_, url, ..)) = entries.iter().find(|(l, ..)| l.code == m.default_lang) {
         let _ = write!(alternates, "<xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"{}\"/>", escape(url));
     }
-    for (_, url, lastmod) in entries {
-        let _ = writeln!(x, "<url><loc>{}</loc><lastmod>{}</lastmod>{alternates}</url>", escape(url), escape(lastmod));
+    for (_, url, lastmod, images) in entries {
+        let mut pics = String::new();
+        for i in images.iter().take(SITEMAP_IMAGES) {
+            let _ = write!(pics, "<image:image><image:loc>{}</image:loc></image:image>", escape(i));
+        }
+        let _ = writeln!(x, "<url><loc>{}</loc><lastmod>{}</lastmod>{alternates}{pics}</url>", escape(url), escape(lastmod));
     }
+}
+
+/// The article's images on this site, as absolute URLs, each once.
+fn own_images(m: &Manifest, body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for src in markdown::image_srcs(body) {
+        let u = m.absolute(&src);
+        if u.starts_with(&format!("{}/", m.origin)) && !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
 }
 
 fn sitemap_index(c: &Connection, site: &Site, m: &Manifest) -> rusqlite::Result<Page> {
@@ -635,17 +727,17 @@ fn sitemap(c: &Connection, m: &Manifest, n: usize) -> rusqlite::Result<Option<Pa
     let rows = db::sitemap_rows(c, &m.id, &m.codes(), from, to)?;
     let mut x = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" \
-         xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n",
+         xmlns:xhtml=\"http://www.w3.org/1999/xhtml\" xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">\n",
     );
     if n == 1 {
         // each type's list page in every language that has its own articles
         for (kind, langs) in sitemap_lists(c, m)? {
-            let entries: Vec<(&Language, String, &str)> = m
+            let entries: Vec<(&Language, String, &str, Vec<String>)> = m
                 .languages
                 .iter()
                 .filter_map(|l| {
                     let (_, updated) = langs.iter().find(|(code, _)| *code == l.code)?;
-                    Some((l, m.url(&m.list_path(&kind, &l.code, 1)?), updated.as_str()))
+                    Some((l, m.url(&m.list_path(&kind, &l.code, 1)?), updated.as_str(), Vec::new()))
                 })
                 .collect();
             sitemap_urls(&mut x, m, &entries);
@@ -653,12 +745,12 @@ fn sitemap(c: &Connection, m: &Manifest, n: usize) -> rusqlite::Result<Option<Pa
     }
     for group in rows.chunk_by(|a, b| a.id == b.id) {
         // in the site's language order
-        let entries: Vec<(&Language, String, &str)> = m
+        let entries: Vec<(&Language, String, &str, Vec<String>)> = m
             .languages
             .iter()
             .filter_map(|l| {
                 let r = group.iter().find(|r| r.lang == l.code)?;
-                Some((l, m.url(&m.article_path(&r.kind, &r.slug, &r.lang)?), r.updated.as_str()))
+                Some((l, m.url(&m.article_path(&r.kind, &r.slug, &r.lang)?), r.updated.as_str(), own_images(m, &r.body)))
             })
             .collect();
         sitemap_urls(&mut x, m, &entries);
@@ -740,8 +832,8 @@ mod tests {
         assert_eq!(partition(&counts, 6, i64::MAX, none), vec![(1, 2), (3, 4), (5, 5)]);
         assert_eq!(partition(&counts, 7, i64::MAX, none), vec![(1, 2), (3, 4), (5, 5)]);
         assert_eq!(partition(&counts, 9, i64::MAX, none), vec![(1, 3), (4, 5)]);
-        // the byte budget splits too: one article of 3 languages ≈ 3 × (160 + 330) bytes
-        assert_eq!(partition(&counts, 50_000, 3000, none), vec![(1, 2), (3, 4), (5, 5)]);
+        // the byte budget splits too: one article of 3 languages ≈ 3 × (160 + 300 + 330) bytes
+        assert_eq!(partition(&counts, 50_000, 5000, none), vec![(1, 2), (3, 4), (5, 5)]);
         assert!(partition(&[], 10, 10, none).is_empty());
         // an article larger than a whole file still gets its own file
         assert_eq!(partition(&[(1, 2), (2, 20), (3, 2)], 10, i64::MAX, none), vec![(1, 1), (2, 2), (3, 3)]);

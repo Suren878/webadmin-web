@@ -11,7 +11,9 @@ export default defineConfig({
 	base: base + '/',
 	plugins: [svelte()],
 	server: {
-		proxy: { [base + '/api']: { target: 'http://127.0.0.1:8090', changeOrigin: false } }
+		proxy: { [base + '/api']: { target: 'http://127.0.0.1:8090', changeOrigin: false } },
+		// the article editor takes the SEO checks from the kit (../kit/src/seo-lint.js)
+		fs: { allow: ['.', '../kit/src'] }
 	},
 	build: {
 		target: 'es2022',

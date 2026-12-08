@@ -9,6 +9,7 @@ mod admin;
 mod articles;
 mod dates;
 mod db;
+mod imagesize;
 mod manifest;
 mod markdown;
 mod sites;

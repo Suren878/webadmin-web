@@ -1,10 +1,11 @@
 // The settings of the site being built (its site.config.js), for shared and site code alike.
 import SITE from '#site';
+import { TITLE_MAX } from './seo-lint.js';
 
-export { SITE };
+export { SITE, TITLE_MAX };
 
 /** A page title with the site name after it, when the whole still fits in search results. */
-export const withBrand = (title) => (title.length + SITE.name.length + 3 <= 70 ? `${title} | ${SITE.name}` : title);
+export const withBrand = (title) => (title.length + SITE.name.length + 3 <= TITLE_MAX ? `${title} | ${SITE.name}` : title);
 
 /** The site's type of articles (the one in the admin's "articles" section), with its id; null when it has none. */
 export function articleType() {

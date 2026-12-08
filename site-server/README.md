@@ -83,14 +83,18 @@ The database is the only place where the articles live (the `data/` folder is no
   - `<!--@@cut:name-->…<!--@@end:name-->` — a snippet whose fate the server decides (see `tool-slot` below); the other snippets are removed. In the list shell, the snippets `title-<type>`/`description-<type>` set the list's title and description for the breadcrumbs and the variables;
   - blocks nest, and a name may be reused (`if:faq` around `each:faq`): `end:x` closes the innermost block.
 
-Article variables: `head` (title, description, canonical, hreflang, og/twitter, JSON-LD BlogPosting + BreadcrumbList + FAQPage), `h1`, `lead`, `title`, `description`, `date`, `updated`, `minutes`, `body`, `toc` (id, text — when there are more than two `##` headings), `faq` (q, a), `tool`, `type`, `lang`, `related` (href, title, description), `langs` (code, name, hreflang, href, current), `draft`, `list`; `related` also has `tool`.
+Article variables: `head` (title, description, robots, canonical, hreflang, og/twitter with the picture, JSON-LD BlogPosting + BreadcrumbList + FAQPage), `h1`, `lead`, `title`, `description`, `date`, `updated`, `minutes`, `body`, `toc` (id, text — when there are more than two `##` headings), `faq` (q, a), `tool`, `type`, `lang`, `related` (href, title, description), `langs` (code, name, hreflang, href, current), `draft`, `list`; `related` also has `tool`.
 List variables: `head`, `title`, `description`, `type`, `lang`, `items` (href, title, description, date, minutes, lang, tool), `fallback`, `prev`, `next`, `page`, `pages`, `langs`.
 
 A `<!--@@…-->` marker that is not in this list is simply removed from the page.
 
 The tool's place: if the article's text has a `{{tool}}` paragraph, the `tool-slot` snippet is moved there; otherwise it stays where it is in the shell. For an article without a tool the snippet is removed, and so is any `{{tool}}` in the text.
 
-An article's `<title>` is "title | site name" when that fits in 70 characters, otherwise just the title. For lists, the shell sets their `<title>` and description, and `head` adds only canonical, hreflang (the first page of a list that has articles of its own), `og:url` and `noindex, follow` for a fallback list.
+An article's `<title>` is "title | site name" when that fits in 60 characters (what search results show; the kit's `withBrand` and the SEO checks use the same), otherwise just the title. A published article gets `robots: index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1`, a draft `noindex, nofollow`.
+
+Images in an article's text get `width` and `height` read from their file in the build (PNG, GIF, JPEG, WebP, AVIF, SVG; `src/imagesize.rs`), `decoding="async"`, and `loading="lazy"` after the first one; an image alone in its paragraph becomes a `<figure>`, its Markdown title the `<figcaption>` (`![What it shows](/images/x.webp "Caption")`). The picture shared links show (`og:image`, `twitter:image`, with their alt text and size) is the article's first image on the site, else the site's `ogImage` from `_site.json` (`{lang}` replaced); the BlogPosting has every such image (`image`), the word count, the text's `keywords` and the publisher's `logo` (`logo` in `_site.json`).
+
+For lists, the shell sets their `<title>` and description, and `head` adds only canonical, hreflang (the first page of a list that has articles of its own), `og:url`, the site's picture and `noindex, follow` for a fallback list.
 
 Rendered pages are cached in memory; the cache is cleared on any write from the admin, and every 2 seconds the server checks whether someone else (the Node scripts) has written to the database and whether `_site.json` and the shells have changed.
 
@@ -103,7 +107,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `{prefix}{index}`, `{prefix}{index}page/{n}/` | the list of articles of a type, newest first. If the language has no articles: the default language's articles, `noindex`. `page/1/` → 301 to the list |
 | a deleted or renamed article address | 301 to the redirect, or 410 (the body is the 404 page, below). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
 | any other missing address | 404 with the site's `{prefix}/_shell/404/index.html` in the language of the address (its first segment, when it is one of the site's language prefixes), else the default language's, else the build's `404.html` |
-| `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited). The first file also has the list pages in every language that has published articles |
+| `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited, and up to three of the text's own images per address). The first file also has the list pages in every language that has published articles |
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
 | `/_site.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
 | `GET /healthz` | `ok` |
@@ -112,7 +116,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `GET /admin/api/sites` | the sites' manifests and the article counts by type, status and language |
 | `GET /admin/api/articles?site=&type=&status=&lacking=&q=&page=&per=` | the articles, page by page (`per` up to 200). `lacking=de`: the German text is missing or stale; `lacking=*`: the same in any language |
 | `GET /admin/api/articles/{id}` | an article with all its texts and the states of its languages |
-| `POST /admin/api/articles` | a new draft: `{site, type, slug, tool, text: {title, description, h1, lead, body, faq: [{q, a}]}}` |
+| `POST /admin/api/articles` | a new draft: `{site, type, slug, tool, text: {title, description, h1, lead, body, faq: [{q, a}], keywords}}`; `keywords`: the search phrases, comma-separated, the first the main one (left out: kept as they are) |
 | `POST /admin/api/articles/{id}` | `{slug, tool}`; a change of address always leaves a 301 from the old addresses in every language |
 | `POST /admin/api/articles/{id}/status` | `{status: "published" \| "draft"}` |
 | `POST /admin/api/articles/{id}/texts/{lang}` | `{text, current}`; saving the original raises `version`, a translation stores `source_version` (`current: true` means "made from the current version") |

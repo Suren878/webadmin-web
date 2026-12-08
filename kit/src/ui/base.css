@@ -13,6 +13,8 @@
 	--hairline: rgba(255, 255, 255, 0.09);
 	--text: #ffffff;
 	--text-2: rgba(235, 235, 245, 0.64);
+	--text-body: rgba(235, 235, 245, 0.84);
+	--code-bg: rgba(255, 255, 255, 0.05);
 	--ok: #30d158;
 	--danger: #ff6961;
 	--shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
@@ -22,6 +24,7 @@
 	--font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, Roboto, 'Helvetica Neue',
 		'Noto Sans', 'Noto Sans Arabic', 'Noto Sans Hebrew', 'Noto Sans Devanagari', 'Noto Sans Thai', 'PingFang SC',
 		'Hiragino Sans', 'Apple SD Gothic Neo', 'Microsoft YaHei', sans-serif;
+	--mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
 	color-scheme: dark;
 }
 
@@ -35,6 +38,8 @@
 	--hairline: rgba(0, 0, 0, 0.08);
 	--text: #000000;
 	--text-2: rgba(60, 60, 67, 0.8);
+	--text-body: rgba(28, 28, 30, 0.86);
+	--code-bg: rgba(0, 0, 0, 0.04);
 	--ok: #248a3d;
 	--danger: #d70015;
 	--shadow: 0 18px 50px rgba(0, 0, 0, 0.08);
@@ -146,6 +151,9 @@ svg {
 main {
 	position: relative;
 	z-index: 1;
+	/* the glow behind a page's top is wider than a phone: cut at the edge (clip, unlike hidden,
+	   keeps sticky columns working) */
+	overflow-x: clip;
 }
 
 section {
@@ -638,44 +646,320 @@ a.tool-card:hover {
 	line-height: 1.6;
 }
 
+/* Text written in Markdown: tool pages, the privacy page, articles. Easy to read for long: body
+   text a step softer than headings, steps in numbered circles, code, pictures, notes and tables in
+   the site's glass. */
 .prose {
 	font-size: 17px;
-	line-height: 1.7;
-	color: var(--text);
+	line-height: 1.75;
+	color: var(--text-body);
+	overflow-wrap: break-word;
+}
+
+.prose > :first-child {
+	margin-top: 0;
+}
+
+.prose p {
+	margin: 0 0 1.15em;
 }
 
 .prose h2 {
-	font-size: 26px;
-	margin: 40px 0 12px;
+	font-size: clamp(24px, 3vw, 30px);
+	font-weight: 700;
+	line-height: 1.2;
+	letter-spacing: -0.015em;
+	color: var(--text);
+	margin: 2.1em 0 0.6em;
+	text-wrap: balance;
 }
 
 .prose h3 {
 	font-size: 20px;
-	margin: 28px 0 8px;
+	font-weight: 650;
+	line-height: 1.3;
+	color: var(--text);
+	margin: 1.7em 0 0.5em;
 }
 
-.prose p,
-.prose li {
-	color: var(--text-2);
+.prose h2 + h3 {
+	margin-top: 0.8em;
 }
 
 .prose strong {
 	color: var(--text);
+	font-weight: 650;
 }
 
 .prose a {
 	color: var(--accent-text);
 	text-decoration: underline;
+	text-decoration-color: var(--accent-line);
+	text-decoration-thickness: 1px;
 	text-underline-offset: 3px;
+	transition: text-decoration-color 0.15s;
 }
 
-.prose ol,
-.prose ul {
-	padding-inline-start: 22px;
+.prose a:hover {
+	text-decoration-color: currentColor;
+}
+
+.prose ul,
+.prose ol {
+	margin: 0 0 1.2em;
+	padding: 0;
+	list-style: none;
 }
 
 .prose li {
-	margin: 6px 0;
+	position: relative;
+	margin: 0.45em 0;
+	padding-inline-start: 26px;
+}
+
+.prose li > p {
+	margin: 0 0 0.5em;
+}
+
+.prose li > ul,
+.prose li > ol {
+	margin: 0.4em 0 0;
+}
+
+.prose ul > li::before {
+	content: '';
+	position: absolute;
+	inset-inline-start: 7px;
+	top: 0.72em;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--accent);
+}
+
+/* steps: numbers in circles (a list that starts elsewhere keeps plain numbers) */
+.prose ol {
+	counter-reset: step;
+}
+
+.prose ol > li {
+	counter-increment: step;
+	padding-inline-start: 40px;
+}
+
+.prose ol > li::before {
+	content: counter(step);
+	position: absolute;
+	inset-inline-start: 0;
+	top: 0.18em;
+	width: 26px;
+	height: 26px;
+	border-radius: 50%;
+	background: var(--accent-soft);
+	color: var(--accent-text);
+	font-size: 13px;
+	font-weight: 700;
+	line-height: 26px;
+	text-align: center;
+}
+
+.prose ol[start] {
+	list-style: decimal;
+	padding-inline-start: 24px;
+}
+
+.prose ol[start] > li {
+	padding-inline-start: 4px;
+}
+
+.prose ol[start] > li::before {
+	content: none;
+}
+
+.prose code {
+	font-family: var(--mono);
+	font-size: 0.86em;
+	padding: 0.15em 0.4em;
+	border-radius: 6px;
+	background: var(--fill);
+	color: var(--text);
+}
+
+.prose pre {
+	margin: 1.4em 0;
+	padding: 16px 20px;
+	border-radius: 16px;
+	background: var(--code-bg);
+	border: 0.5px solid var(--hairline);
+	font-size: 14px;
+	line-height: 1.65;
+	/* a long command wraps instead of running off the column; copying it gives one line still */
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	tab-size: 4;
+}
+
+.prose pre code {
+	padding: 0;
+	border-radius: 0;
+	background: none;
+	font-size: inherit;
+}
+
+.prose img {
+	max-width: 100%;
+	height: auto;
+	margin-inline: auto;
+	border-radius: 18px;
+	border: 0.5px solid var(--hairline);
+	background: var(--fill);
+	box-shadow: var(--shadow);
+}
+
+.prose p:has(> img),
+.prose figure {
+	margin: 1.8em 0;
+}
+
+.prose figure img {
+	display: block;
+}
+
+.prose figcaption {
+	margin-top: 10px;
+	font-size: 14px;
+	line-height: 1.5;
+	color: var(--text-2);
+	text-align: center;
+}
+
+.prose hr {
+	height: 1px;
+	margin: 2.4em 0;
+	border: 0;
+	background: var(--hairline);
+}
+
+.prose .callout {
+	position: relative;
+	margin: 1.6em 0;
+	padding: 16px 20px;
+	padding-inline-start: 52px;
+	border-radius: 16px;
+	border: 0.5px solid var(--hairline);
+	background: linear-gradient(135deg, var(--accent-soft), transparent 80%), var(--material);
+	color: var(--text);
+}
+
+.prose .callout::before {
+	content: '';
+	position: absolute;
+	inset-inline-start: 18px;
+	top: 19px;
+	width: 20px;
+	height: 20px;
+	background: var(--accent-text);
+	-webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 7.6v.1'/%3E%3C/svg%3E") center / contain no-repeat;
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 7.6v.1'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+.prose .callout p,
+.prose .callout li {
+	color: var(--text);
+}
+
+.prose .callout > :first-child {
+	margin-top: 0;
+}
+
+.prose .callout > :last-child {
+	margin-bottom: 0;
+}
+
+.prose table {
+	width: 100%;
+	margin: 1.6em 0;
+	border-collapse: separate;
+	border-spacing: 0;
+	border: 0.5px solid var(--hairline);
+	border-radius: 16px;
+	overflow: hidden;
+	background: var(--material);
+	font-size: 15px;
+	line-height: 1.5;
+}
+
+.prose th,
+.prose td {
+	padding: 12px 16px;
+	border-bottom: 0.5px solid var(--hairline);
+	text-align: start;
+	vertical-align: top;
+}
+
+.prose tr:last-child > th,
+.prose tr:last-child > td {
+	border-bottom: 0;
+}
+
+.prose thead th {
+	background: var(--fill);
+	color: var(--text);
+	font-size: 13px;
+	font-weight: 600;
+}
+
+.prose tbody th {
+	color: var(--text);
+	font-weight: 600;
+}
+
+@media (max-width: 640px) {
+	/* tables: one card per row, each value under its column's name */
+	.prose table,
+	.prose tbody,
+	.prose tr,
+	.prose th,
+	.prose td {
+		display: block;
+	}
+
+	.prose table {
+		border: 0;
+		border-radius: 0;
+		background: none;
+		overflow: visible;
+	}
+
+	.prose thead {
+		display: none;
+	}
+
+	.prose tr {
+		margin-bottom: 10px;
+		padding: 12px 16px;
+		border: 0.5px solid var(--hairline);
+		border-radius: 14px;
+		background: var(--material);
+	}
+
+	.prose th,
+	.prose td {
+		padding: 3px 0;
+		border: 0;
+	}
+
+	.prose td[data-label]::before {
+		content: attr(data-label) ': ';
+		color: var(--text);
+		font-weight: 600;
+	}
+
+	.prose pre {
+		margin-inline: -4px;
+		padding: 14px 16px;
+		font-size: 13px;
+	}
 }
 
 /* ---------- articles (filled by the server from SQLite) ---------- */
@@ -694,72 +978,6 @@ a.tool-card:hover {
 	font-size: 13px;
 	font-weight: 700;
 	text-transform: uppercase;
-}
-
-.prose .callout {
-	margin: 20px 0;
-	padding: 16px 20px;
-	border-radius: 16px;
-	border: 1px solid var(--line, rgba(255, 255, 255, 0.12));
-	background: var(--fill, rgba(255, 255, 255, 0.04));
-}
-
-.prose .callout > :first-child {
-	margin-top: 0;
-}
-
-.prose .callout > :last-child {
-	margin-bottom: 0;
-}
-
-.prose table {
-	width: 100%;
-	margin: 20px 0;
-	border-collapse: collapse;
-	font-size: 15px;
-}
-
-.prose th,
-.prose td {
-	padding: 10px 12px;
-	border-bottom: 1px solid var(--line, rgba(255, 255, 255, 0.12));
-	text-align: start;
-	vertical-align: top;
-}
-
-.prose thead th {
-	color: var(--text);
-}
-
-@media (max-width: 640px) {
-	.prose table,
-	.prose tbody,
-	.prose tr,
-	.prose th,
-	.prose td {
-		display: block;
-	}
-
-	.prose thead {
-		display: none;
-	}
-
-	.prose tr {
-		padding: 10px 0;
-		border-bottom: 1px solid var(--line, rgba(255, 255, 255, 0.12));
-	}
-
-	.prose th,
-	.prose td {
-		padding: 4px 0;
-		border: 0;
-	}
-
-	.prose td[data-label]::before {
-		content: attr(data-label) ': ';
-		color: var(--text);
-		font-weight: 600;
-	}
 }
 
 .pager {
@@ -1055,19 +1273,41 @@ textarea.input {
 	text-wrap: balance;
 }
 .post-lead {
-	margin: 0 0 12px;
+	margin: 0 0 16px;
+	font-size: clamp(18px, 2vw, 20px);
+	line-height: 1.6;
+	color: var(--text-body);
 	text-wrap: pretty;
 }
-.post .byline {
+.post-meta {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px 18px;
 	margin: 0 0 8px;
 }
+.post-meta span {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.post-meta svg {
+	opacity: 0.75;
+}
 .post .tool-slot {
-	margin: 28px 0 8px;
+	margin: 32px 0;
 	scroll-margin-top: 84px;
 }
 .post-body {
 	margin-top: 32px;
+	padding-top: 28px;
+	border-top: 0.5px solid var(--hairline);
 	max-width: none;
+}
+/* the answer comes first: without a lead, the first paragraph reads as one */
+.post:not(:has(.post-lead)) .post-body > p:first-child {
+	font-size: clamp(18px, 2vw, 20px);
+	line-height: 1.6;
+	color: var(--text);
 }
 .post-body h2[id],
 .post-body h3[id],
@@ -1079,6 +1319,9 @@ textarea.input {
 }
 .post-faq .h2 {
 	margin-bottom: 20px;
+	font-size: clamp(24px, 3vw, 30px);
+	font-weight: 700;
+	letter-spacing: -0.015em;
 }
 .post-cta {
 	margin-top: 48px;
@@ -1180,10 +1423,12 @@ textarea.input {
 	color: var(--accent-text);
 	border-color: var(--accent);
 }
-.post-related {
+.post-related,
+.post-tools {
 	margin-top: 72px;
 }
-.post-related .h2 {
+.post-related .h2,
+.post-tools .h2 {
 	margin-bottom: 20px;
 }
 @media (max-width: 1080px) {

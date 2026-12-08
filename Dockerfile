@@ -11,6 +11,8 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
+# the article editor's SEO checks are the kit's, the same the import and the translation use
+COPY kit/src/seo-lint.js /src/kit/src/seo-lint.js
 RUN npm run build
 
 # ---- 2. the server -------------------------------------------------------------

@@ -3,7 +3,7 @@
 	// (see ../shell.js): newest first, by pages.
 	import { onMount } from 'svelte';
 	import { val, raw, when, each, esc, fillHtml } from '../shell.js';
-	import { iconHtml } from './icons.js';
+	import { ICONS, iconHtml } from './icons.js';
 	import { SITE } from '../site.js';
 	import { useI18n } from '../i18n.js';
 
@@ -28,13 +28,10 @@
 		'</nav>'
 	].join('');
 
-	// the icons of the articles' tools: the server only knows the tool's id
+	// the icons of the articles' tools: the server only knows the tool's id; an article without a
+	// tool gets the page icon, so every card looks the same
 	onMount(() => {
-		for (const el of root.querySelectorAll('[data-icon]')) {
-			const d = iconOf(/** @type {HTMLElement} */ (el).dataset.icon ?? '');
-			if (d) el.innerHTML = iconHtml(d);
-			else el.remove();
-		}
+		for (const el of root.querySelectorAll('[data-icon]')) el.innerHTML = iconHtml(iconOf(/** @type {HTMLElement} */ (el).dataset.icon ?? '') ?? ICONS.doc);
 	});
 </script>
 

@@ -30,6 +30,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -90,6 +91,19 @@ fn article_row(r: &rusqlite::Row) -> rusqlite::Result<Article> {
     })
 }
 
+/// Columns added after a database was made (schema.sql makes them in new ones).
+fn migrate(c: &Connection) -> rusqlite::Result<()> {
+    let has = |table: &str, col: &str| -> rusqlite::Result<bool> {
+        let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names: Vec<String> = st.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
+        Ok(names.iter().any(|n| n == col))
+    };
+    if !has("texts", "keywords")? {
+        c.execute_batch("ALTER TABLE texts ADD COLUMN keywords TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Text {
     pub lang: String,
@@ -100,12 +114,14 @@ pub struct Text {
     pub body: String,
     /// JSON `[{"q": "…", "a": "…markdown…"}]`
     pub faq: String,
+    /// Search phrases, comma-separated; the first is the main one.
+    pub keywords: String,
     pub version: i64,
     pub source_version: Option<i64>,
     pub updated: String,
 }
 
-const TEXT_COLS: &str = "lang, title, description, h1, lead, body, faq, version, source_version, updated";
+const TEXT_COLS: &str = "lang, title, description, h1, lead, body, faq, keywords, version, source_version, updated";
 
 fn text_row(r: &rusqlite::Row) -> rusqlite::Result<Text> {
     Ok(Text {
@@ -116,9 +132,10 @@ fn text_row(r: &rusqlite::Row) -> rusqlite::Result<Text> {
         lead: r.get(4)?,
         body: r.get(5)?,
         faq: r.get(6)?,
-        version: r.get(7)?,
-        source_version: r.get(8)?,
-        updated: r.get(9)?,
+        keywords: r.get(7)?,
+        version: r.get(8)?,
+        source_version: r.get(9)?,
+        updated: r.get(10)?,
     })
 }
 
@@ -330,19 +347,21 @@ pub struct SitemapRow {
     pub slug: String,
     pub lang: String,
     pub updated: String,
+    /// The text's Markdown (for its images).
+    pub body: String,
 }
 
 /// Published articles with `from <= id <= to`, one row per live language with a text.
 pub fn sitemap_rows(c: &Connection, site: &str, langs: &[&str], from: i64, to: i64) -> rusqlite::Result<Vec<SitemapRow>> {
     let mut st = c.prepare(&format!(
-        "SELECT a.id, a.type, a.slug, t.lang, t.updated FROM articles a JOIN texts t ON t.article_id = a.id \
+        "SELECT a.id, a.type, a.slug, t.lang, t.updated, t.body FROM articles a JOIN texts t ON t.article_id = a.id \
          WHERE a.site = ? AND a.status = 'published' AND a.id BETWEEN ? AND ? AND t.lang IN ({}) ORDER BY a.id",
         placeholders(langs.len())
     ))?;
     let mut args: Vec<Value> = vec![site.to_owned().into(), from.into(), to.into()];
     args.extend(langs.iter().map(|l| Value::from(l.to_string())));
     st.query_map(params_from_iter(args), |r| {
-        Ok(SitemapRow { id: r.get(0)?, kind: r.get(1)?, slug: r.get(2)?, lang: r.get(3)?, updated: r.get(4)? })
+        Ok(SitemapRow { id: r.get(0)?, kind: r.get(1)?, slug: r.get(2)?, lang: r.get(3)?, updated: r.get(4)?, body: r.get(5)? })
     })?
     .collect()
 }
@@ -455,6 +474,9 @@ pub struct TextInput {
     /// JSON array `[{"q","a"}]`, already validated by the caller.
     #[serde(default = "empty_faq")]
     pub faq: String,
+    /// Search phrases, comma-separated; `None` keeps the ones the text has.
+    #[serde(default)]
+    pub keywords: Option<String>,
 }
 
 fn empty_faq() -> String {
@@ -489,9 +511,9 @@ pub fn create(c: &mut Connection, a: &NewArticle, author: &str) -> rusqlite::Res
     let id = tx.last_insert_rowid();
     let t = a.text;
     tx.execute(
-        "INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, version, source_version, updated) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, NULL, ?9)",
-        params![id, a.lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, now],
+        "INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, keywords, version, source_version, updated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10)",
+        params![id, a.lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords.as_deref().unwrap_or(""), now],
     )?;
     revision(&tx, id, a.lang, author, &serde_json::json!({ "text": t, "version": 1 }))?;
     tx.commit()?;
@@ -519,13 +541,15 @@ pub fn save_text(
         (Some(s), Some(_)) if current => Some(s.version),
         (Some(_), Some(o)) => o.source_version,
     };
+    // no keywords given (an older client): the text keeps its own
+    let keywords = t.keywords.clone().or_else(|| old.as_ref().map(|o| o.keywords.clone())).unwrap_or_default();
     tx.execute(
-        "INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, version, source_version, updated) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+        "INSERT INTO texts (article_id, lang, title, description, h1, lead, body, faq, keywords, version, source_version, updated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
          ON CONFLICT (article_id, lang) DO UPDATE SET title = excluded.title, description = excluded.description, \
-         h1 = excluded.h1, lead = excluded.lead, body = excluded.body, faq = excluded.faq, version = excluded.version, \
-         source_version = excluded.source_version, updated = excluded.updated",
-        params![id, lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, version, source_version, now_rfc3339()],
+         h1 = excluded.h1, lead = excluded.lead, body = excluded.body, faq = excluded.faq, keywords = excluded.keywords, \
+         version = excluded.version, source_version = excluded.source_version, updated = excluded.updated",
+        params![id, lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, keywords, version, source_version, now_rfc3339()],
     )?;
     revision(
         &tx,

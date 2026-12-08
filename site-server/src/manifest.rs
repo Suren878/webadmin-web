@@ -31,6 +31,12 @@ pub struct Manifest {
     /// nothing has the common ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<SiteStats>,
+    /// The picture shared links show (1200×630), `{lang}` for one per language: `/og/{lang}.png`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_image: Option<String>,
+    /// The site's square logo, for the publisher in structured data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// The actions of a site: the events its pages send, which of them make the funnel, and which
@@ -202,6 +208,16 @@ impl Manifest {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
+    }
+
+    /// An address on the site as an absolute URL: `/a.png` → `https://site/a.png`; absolute ones as they are.
+    pub fn absolute(&self, src: &str) -> String {
+        if src.starts_with('/') && !src.starts_with("//") { self.url(src) } else { src.to_owned() }
+    }
+
+    /// The site's picture for shared links in a language, as a path.
+    pub fn og_image(&self, lang: &str) -> Option<String> {
+        self.og_image.as_ref().map(|p| p.replace("{lang}", lang))
     }
 
     pub fn home_path(&self, lang: &str) -> String {

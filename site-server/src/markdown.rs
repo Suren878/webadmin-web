@@ -8,6 +8,9 @@
 //! - link targets `tool:<id>` and `article:<slug>` are resolved by the caller; an unresolved one
 //!   keeps its text without a link;
 //! - blockquotes become `<aside class="callout">`; external links get `rel="noopener"`;
+//! - images get their width and height (from the file, when the caller can read it), load lazily
+//!   after the first one, and an image alone in its paragraph becomes a `<figure>` whose caption
+//!   is the image's title (`![alt](/a.webp "Caption")`);
 //! - raw HTML is escaped (shown as text), never passed through; `javascript:` and other
 //!   non-web link schemes are dropped.
 
@@ -32,6 +35,14 @@ pub struct Ctx<'a> {
     pub resolve: &'a dyn Fn(LinkRef) -> Option<String>,
     /// The site's origin (`https://pdfmx.com`): absolute links to it are not external.
     pub origin: &'a str,
+    /// Width and height of an image by its `src`, when the caller can read the file.
+    pub image_size: &'a dyn Fn(&str) -> Option<(u32, u32)>,
+}
+
+pub struct Image {
+    pub src: String,
+    pub alt: String,
+    pub size: Option<(u32, u32)>,
 }
 
 pub struct Rendered {
@@ -40,6 +51,32 @@ pub struct Rendered {
     pub toc: Vec<(String, String)>,
     /// Reading length in words (a CJK character counts as half a word).
     pub words: f64,
+    /// The images, in order.
+    pub images: Vec<Image>,
+}
+
+/// The image starting at `events[i]` (its `Start(Image)`): src, title, alt text, and the index
+/// of its `End(Image)`.
+fn read_image(events: &[Event], i: usize) -> Option<(String, String, String, usize)> {
+    let Event::Start(Tag::Image { dest_url, title, .. }) = &events[i] else { return None };
+    let mut alt = String::new();
+    let mut j = i + 1;
+    while j < events.len() && !matches!(events[j], Event::End(TagEnd::Image)) {
+        if let Event::Text(t) | Event::Code(t) = &events[j] {
+            alt.push_str(t);
+        }
+        j += 1;
+    }
+    Some((dest_url.trim().to_owned(), title.to_string(), alt.split_whitespace().collect::<Vec<_>>().join(" "), j))
+}
+
+fn image_html(src: &str, alt: &str, size: Option<(u32, u32)>, first: bool) -> String {
+    let mut h = format!("<img src=\"{}\" alt=\"{}\"", escape(src), escape(alt));
+    if let Some((w, hgt)) = size {
+        h.push_str(&format!(" width=\"{w}\" height=\"{hgt}\""));
+    }
+    h.push_str(if first { " decoding=\"async\">" } else { " loading=\"lazy\" decoding=\"async\">" });
+    h
 }
 
 fn options() -> Options {
@@ -62,6 +99,7 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
     let mut toc = Vec::new();
     let mut words = 0.0;
     let mut links: Vec<bool> = Vec::new();
+    let mut images: Vec<Image> = Vec::new();
     // tables
     let mut aligns: Vec<Alignment> = Vec::new();
     let mut headers: Vec<String> = Vec::new();
@@ -188,6 +226,33 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
                     i += 1;
                 }
             }
+            // an image alone in its paragraph: a figure, its title the caption
+            Event::Start(Tag::Paragraph)
+                if matches!(events.get(i + 1), Some(Event::Start(Tag::Image { dest_url, .. })) if web_url(dest_url))
+                    && read_image(&events, i + 1)
+                        .is_some_and(|(.., end)| matches!(events.get(end + 1), Some(Event::End(TagEnd::Paragraph)))) =>
+            {
+                let (src, title, alt, end) = read_image(&events, i + 1).expect("checked");
+                let size = (ctx.image_size)(&src);
+                let mut h = format!("<figure>{}", image_html(&src, &alt, size, images.is_empty()));
+                if !title.trim().is_empty() {
+                    h.push_str(&format!("<figcaption>{}</figcaption>", escape(title.trim())));
+                    words += count_words(&title);
+                }
+                h.push_str("</figure>\n");
+                out.push(Event::Html(h.into()));
+                images.push(Image { src, alt, size });
+                i = end + 2;
+                continue;
+            }
+            Event::Start(Tag::Image { .. }) => {
+                let (src, _, alt, end) = read_image(&events, i).expect("an image");
+                let size = (ctx.image_size)(&src);
+                out.push(Event::Html(image_html(&src, &alt, size, images.is_empty()).into()));
+                images.push(Image { src, alt, size });
+                i = end + 1;
+                continue;
+            }
             Event::Text(t) if t.contains("{{tool}}") => {
                 let t = t.replace("{{tool}}", "");
                 words += count_words(&t);
@@ -208,7 +273,17 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
     }
     let mut html_out = String::with_capacity(src.len() * 3 / 2);
     html::push_html(&mut html_out, out.into_iter());
-    Rendered { html: html_out, toc, words }
+    Rendered { html: html_out, toc, words, images }
+}
+
+/// The `src` of every image in a Markdown text that would be shown (web addresses only).
+pub fn image_srcs(src: &str) -> Vec<String> {
+    Parser::new_ext(src, options())
+        .filter_map(|e| match e {
+            Event::Start(Tag::Image { dest_url, .. }) if web_url(&dest_url) => Some(dest_url.trim().to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Words of a Markdown text (for list items' reading time).
@@ -333,8 +408,26 @@ mod tests {
         }
     }
 
+    fn size(src: &str) -> Option<(u32, u32)> {
+        (src == "/img/a.png").then_some((800, 600))
+    }
+
     fn md(src: &str, tool: bool) -> Rendered {
-        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com" })
+        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com", image_size: &size })
+    }
+
+    #[test]
+    fn images_sizes_lazy_and_figures() {
+        let r = md("Intro ![inline *x*](/img/a.png) text.\n\n![Alone](/img/b.webp \"The caption\")\n\n![](/img/c.jpg)\n", false);
+        let h = &r.html;
+        assert!(h.contains("<p>Intro <img src=\"/img/a.png\" alt=\"inline x\" width=\"800\" height=\"600\" decoding=\"async\"> text.</p>"), "{h}");
+        assert!(h.contains("<figure><img src=\"/img/b.webp\" alt=\"Alone\" loading=\"lazy\" decoding=\"async\"><figcaption>The caption</figcaption></figure>"), "{h}");
+        assert!(h.contains("<figure><img src=\"/img/c.jpg\" alt=\"\" loading=\"lazy\" decoding=\"async\"></figure>"), "{h}");
+        assert!(!h.contains("<p><figure>"), "{h}");
+        let srcs: Vec<&str> = r.images.iter().map(|i| i.src.as_str()).collect();
+        assert_eq!(srcs, ["/img/a.png", "/img/b.webp", "/img/c.jpg"]);
+        assert_eq!(r.images[0].size, Some((800, 600)));
+        assert_eq!(image_srcs("![a](/x.png) ![b](javascript:1) [![c](/y.webp)](/z/)"), ["/x.png", "/y.webp"]);
     }
 
     #[test]
@@ -388,6 +481,7 @@ mod tests {
         assert!(!r.html.contains("javascript"), "{}", r.html);
         assert!(r.html.contains("<a href=\"mailto:x@y.z\">e</a>"), "{}", r.html);
         assert!(r.html.contains("<img src=\"/img/a.png\" alt=\"ok\""), "{}", r.html);
+        assert!(!r.html.contains("alert(2)"), "{}", r.html);
     }
 
     #[test]

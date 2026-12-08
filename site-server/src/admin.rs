@@ -382,6 +382,21 @@ struct TextIn {
     body: String,
     #[serde(default)]
     faq: Vec<Faq>,
+    /// Search phrases, comma-separated; absent keeps the text's own.
+    #[serde(default)]
+    keywords: Option<String>,
+}
+
+/// Search phrases: one per comma or line, trimmed, each once, the first one first.
+pub fn clean_keywords(s: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for k in s.split([',', '\n', ';', '，', '、']) {
+        let k = k.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !k.is_empty() && !seen.iter().any(|x| x.to_lowercase() == k.to_lowercase()) {
+            seen.push(k);
+        }
+    }
+    seen.join(", ")
 }
 
 impl TextIn {
@@ -407,6 +422,7 @@ impl TextIn {
             lead: self.lead.trim().to_owned(),
             body: self.body,
             faq: serde_json::to_string(&faq).unwrap_or_else(|_| "[]".into()),
+            keywords: self.keywords.as_deref().map(clean_keywords),
         })
     }
 }
