@@ -21,52 +21,63 @@ was() { [ -f .env ] && grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
 command -v docker >/dev/null 2>&1 || die "Docker is needed: https://docs.docker.com/engine/install/"
 docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is needed (the \"docker compose\" command)"
 
-domain="${1:-$(was ADMIN_HOST)}"
+configured_host="$(was ADMIN_HOST)"
+configured_base="$(was BASE_PATH)"
+domain="${1:-$configured_host}"
 if [ -z "$domain" ] && [ -t 0 ]; then
 	read -rp "The domain the admin will be on (for example pdfmx.com): " domain
 fi
 domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
 [ -n "$domain" ] || die "give a domain: ./install.sh pdfmx.com"
-base="${BASE_PATH:-$(was BASE_PATH)}"
+base="${BASE_PATH:-$configured_base}"
 base="${base:-/webadmin}"
 base="/$(printf '%s' "$base" | sed -E 's#^/+##; s#/+$##')"
 [ "$base" = "/" ] && shown="" || shown="$base"
 
-# ---- who answers HTTPS on this server ----------------------------------------------------------
+# ---- pick a proxy for a new installation or an explicit reconfiguration ------------------------
 site_caddy="" own_caddy=""
-while read -r name project; do
-	[ -z "$name" ] && continue
-	if [ "$project" = "webadmin" ]; then own_caddy="$name"; else site_caddy="$name" && break; fi
-done < <(docker ps --filter publish=443 --format '{{.Names}} {{.Label "com.docker.compose.project"}}')
-
 host_proxy=""
-if [ -z "$site_caddy" ] && [ -z "$own_caddy" ] && command -v ss >/dev/null 2>&1 && ss -ltnH 'sport = :443' 2>/dev/null | grep -q .; then
-	host_proxy="yes"
-fi
+configure_proxy() {
+	local name project network
+	while read -r name project; do
+		[ -z "$name" ] && continue
+		if [ "$project" = "webadmin" ]; then own_caddy="$name"; else site_caddy="$name" && break; fi
+	done < <(docker ps --filter publish=443 --format '{{.Names}} {{.Label "com.docker.compose.project"}}')
 
-{
-	say "# written by install.sh; run it again to change"
-	say "ADMIN_HOST=$domain"
-	say "BASE_PATH=$base"
-	if [ -n "$site_caddy" ]; then
-		network="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$site_caddy" | awk '{print $1}')"
-		[ -n "$network" ] || die "could not find the network of the container $site_caddy"
-		say "SITE_NETWORK=$network"
-		say "COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml"
-	elif [ -n "$host_proxy" ]; then
-		say "COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml"
-	else
-		say "COMPOSE_PROFILES=caddy"
+	if [ -z "$site_caddy" ] && [ -z "$own_caddy" ] && command -v ss >/dev/null 2>&1 && ss -ltnH 'sport = :443' 2>/dev/null | grep -q .; then
+		host_proxy="yes"
 	fi
-} >.env.new
-mv .env.new .env
 
-if [ -n "$site_caddy" ]; then
-	say "HTTPS here is answered by the sites' Caddy ($site_caddy): the admin goes behind it, at https://$domain$shown/"
-elif [ -n "$host_proxy" ]; then
-	say "Port 443 is taken by a proxy on the server itself: the admin will listen on 127.0.0.1:8090"
+	{
+		say "# written by install.sh; pass a domain to reconfigure"
+		say "ADMIN_HOST=$domain"
+		say "BASE_PATH=$base"
+		if [ -n "$site_caddy" ]; then
+			network="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$site_caddy" | awk '{print $1}')"
+			[ -n "$network" ] || die "could not find the network of the container $site_caddy"
+			say "SITE_NETWORK=$network"
+			say "COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml"
+		elif [ -n "$host_proxy" ]; then
+			say "COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml"
+		else
+			say "COMPOSE_PROFILES=caddy"
+		fi
+	} >.env.new
+	mv .env.new .env
+
+	if [ -n "$site_caddy" ]; then
+		say "HTTPS here is answered by the sites' Caddy ($site_caddy): the admin goes behind it, at https://$domain$shown/"
+	elif [ -n "$host_proxy" ]; then
+		say "Port 443 is taken by a proxy on the server itself: the admin will listen on 127.0.0.1:8090"
+	else
+		say "The admin will use its own Caddy for $domain"
+	fi
+}
+
+if [ -n "$configured_host" ] && [ "$#" -eq 0 ] && [ -z "${BASE_PATH:-}" ]; then
+	say "Updating https://$domain$shown/ with the existing .env and proxy settings"
 else
-	say "Nothing answers HTTPS here: the admin will start its own Caddy for $domain"
+	configure_proxy
 fi
 
 # ---- build and start ---------------------------------------------------------------------------

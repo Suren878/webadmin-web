@@ -14,7 +14,7 @@ percent-encoding = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = "1.0.157"
 ring = "0.17"
 maxminddb = "0.33"
 ureq = "3"

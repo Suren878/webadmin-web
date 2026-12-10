@@ -17,6 +17,7 @@ Settings, from the environment (or the file named in AI_RUNNER_ENV, lines NAME=v
                    every one that is installed)
     AI_CMD_CLAUDE, AI_CMD_CODEX, AI_CMD_GEMINI   another command line for a program
     AI_TIMEOUT     seconds a model may take for one answer (600)
+    AI_RUNNER_HOST listener address for serve mode (127.0.0.1 by default)
 
 Python 3.8+, nothing to install.
 """
@@ -154,9 +155,10 @@ def main():
         print(once())
     elif mode == "serve":
         port = int(sys.argv[2]) if len(sys.argv) > 2 else 8788
+        host = os.environ.get("AI_RUNNER_HOST", "").strip() or "127.0.0.1"
         print("listening on %d; models here: %s" % (port, ", ".join(engines()) or "none"), flush=True)
         threading.Thread(target=lambda: print(once(), flush=True), daemon=True).start()
-        ThreadingHTTPServer((os.environ.get("AI_RUNNER_HOST", "0.0.0.0"), port), Door).serve_forever()
+        ThreadingHTTPServer((host, port), Door).serve_forever()
     else:
         sys.exit(__doc__)
 

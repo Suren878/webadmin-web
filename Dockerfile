@@ -19,7 +19,7 @@ RUN npm run build
 FROM rust:1-bookworm AS server
 WORKDIR /src/server
 COPY server/ ./
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ---- 3. run --------------------------------------------------------------------
 FROM debian:bookworm-slim

@@ -100,7 +100,14 @@ How the admin reaches the internet is chosen by the script:
 
 Another path: `BASE_PATH=/admin ./install.sh pdfmx.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
 
-To update: `cd /opt/webadmin && git pull && ./install.sh`. The data (`admin.sqlite`, `search.sqlite`) is in the volume `webadmin_webadmin_data` and survives updates; make a copy with `sqlite3 … ".backup …"`.
+To update: `cd /opt/webadmin && git pull && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
+
+Use a dedicated HTTPS subdomain if the admin shares an origin with a public site. Treat a domain change as a separate deployment:
+
+1. While the current domain works, sign in as an admin. In **Участники**, generate a new invitation for your own account. Save the invitation privately, along with a copy of `.env` and the proxy configuration.
+2. Set up HTTPS and the proxy route for the new host. Keep the existing Compose project, data volume and base path. Set `ADMIN_HOST` in the existing `.env` and run `./install.sh`.
+3. Use the new host in the invitation URL and keep its path and `#invite=` fragment. Create a passkey on the new host, then verify you can sign in there in a fresh browser session. Keep the old DNS record and proxy configuration available for rollback until that check passes.
+4. If the check fails, restore the previous `.env` and proxy configuration, then run `./install.sh` again. The old passkey works on its original host. Each person needs a passkey for the new host.
 
 If every admin has lost their keys (a manager, or an admin while another admin still has a key, only needs a new link from the people list):
 
@@ -131,7 +138,9 @@ sudo cp deploy/ai-runner.service deploy/ai-runner.timer deploy/ai-runner-wake.se
 sudo systemctl enable --now ai-runner.service ai-runner.timer   # in ai-runner.service, name the user who is signed in to claude/codex/gemini
 ```
 
-The runner comes for tasks by itself once an hour. If the admin can reach it over the network (port 8788), give its address in the settings: the «Проверить» (Check) button says whether the port is open and which models the runner has, and the admin will wake it itself. The port does not have to be open to the internet: all it lets anyone do is wake the runner. Claude Code with nobody at the keyboard needs a long-lived sign-in: `claude setup-token`, and `CLAUDE_CODE_OAUTH_TOKEN` in the same settings file. At first checked edits wait for the «Применить» (Apply) button in «Помощник» (Helper); «Ставить проверенные правки на сайт самому» (Put checked edits on the site by itself) in the settings lets the helper apply them.
+The hourly timer wakes the runner over loopback. The listener defaults to `127.0.0.1:8788`. If WebAdmin reaches the runner from a different host or container, set `AI_RUNNER_HOST` explicitly in the runner's settings before upgrading the installed Python script. For a network listener, restrict port 8788 to WebAdmin and the local timer using a firewall or private network. Keep the timer's address matched to the listener. In WebAdmin, use «Проверить» (Check) to verify connectivity and model names after upgrading.
+
+Claude Code with nobody at the keyboard needs a long-lived sign-in: `claude setup-token`, and `CLAUDE_CODE_OAUTH_TOKEN` in the same settings file. At first checked edits wait for the «Применить» (Apply) button in «Помощник» (Helper); «Ставить проверенные правки на сайт самому» (Put checked edits on the site by itself) in the settings lets the helper apply them.
 
 ## Connecting a site
 
