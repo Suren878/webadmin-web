@@ -5,6 +5,7 @@ same for all of them. What differs between sites is their build and their settin
 
 - it serves each site's static build (tool pages and other pages; ready-made `.br`/`.gz` files when they exist); the site is picked by the `Host` header;
 - it keeps articles (guides, blog posts) in SQLite and renders them itself: it puts the text into the shell templates that the site build writes; it serves the article lists, the sitemaps and `/_api/articles`;
+- it searches each site's pages and articles (`/_api/search`, below), in the reader's language;
 - it counts its sites' visits itself, with no outside services and no cookies (below);
 - it answers the admin (WebAdmin: `../server` and `../web` of this repository) through the `/admin/api/*` API with the `ADMIN_API_KEY` key: sites from `_site.json`, articles from the database (search, filters, editing by language, publishing, deleting), visits.
 
@@ -76,6 +77,7 @@ The database is the only place where the articles live (the `data/` folder is no
 ## What the site build writes
 
 - `<folder>/_site.json` — the manifest: `id`, `name`, `origin`, `defaultLang`, `languages` (the live languages in order: `code`, `name`, `hreflang`, `dir`), `articles` (`"<type>": {route: "/guides/{slug}/", index: "/guides/", perPage: 20}`; optionally `title`/`description`, which are "language → text" maps for the list pages), `tools` (`"<id>": {route, langs}`), `stats` (the site's actions, see Visits), `pages` (static pages for the admin).
+- `<folder>/_search.json` — the texts of the build's own pages (not the articles) for the search: `{"pages": [{lang, href, type, tool, title, h1, description, lead, keywords, headings, text, faq: [{q, a}]}]}`, every live language (the kit's `searchIndex()` writes it).
 - `<folder>{prefix}/_shell/article/index.html` and `…/_shell/list/index.html` for every language (the prefix is empty for the default language, `/ru` and the like for the others) — complete pages with markers:
   - `@@name@@` — the value, HTML-escaped; `<!--@@name@@-->` — the value as is (HTML);
   - `<!--@@if:name-->…<!--@@end:name-->` — kept when the value is not empty (and not `false`/`0`);
@@ -109,7 +111,8 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | any other missing address | 404 with the site's `{prefix}/_shell/404/index.html` in the language of the address (its first segment, when it is one of the site's language prefixes), else the default language's, else the build's `404.html` |
 | `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited, and up to three of the text's own images per address). The first file also has the list pages in every language that has published articles |
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
-| `/_site.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
+| `GET /_api/search?q=&lang=&limit=` | the site's search (the kit's header uses it): its pages from `_search.json` and its published articles, in `lang` only, best first: `[{href, title, description, type, tool?, snippet?}]`; `snippet` is a piece of the text around the words when they are not in the title or description; `limit` 1–20 (8 by default). See `src/search.rs` for how texts are found and ranked |
+| `/_site.json`, `/_search.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
 | `GET /healthz` | `ok` |
 | `POST /api/e` | a counter beacon from a site's page; always 204 (400 if it is not a counter beacon) |
 | `GET /api/e.js` | the counter's script for the pages (empty with `STATS=off`) |

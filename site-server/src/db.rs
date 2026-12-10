@@ -253,6 +253,42 @@ pub fn list_page(c: &Connection, site: &str, lang: &str, q: &ListQuery, limit: i
     st.query_map(params![lang, site, q.kind, q.tool, q.exclude, limit, offset], list_item)?.collect()
 }
 
+/// A published article's text in one language, for the search.
+pub struct SearchText {
+    pub kind: String,
+    pub slug: String,
+    pub tool: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub h1: String,
+    pub lead: String,
+    pub body: String,
+    pub faq: String,
+    pub keywords: String,
+}
+
+/// Every published article of a site with a text in `lang`.
+pub fn search_texts(c: &Connection, site: &str, lang: &str) -> rusqlite::Result<Vec<SearchText>> {
+    let mut st = c.prepare(&format!(
+        "SELECT a.type, a.slug, a.tool, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords {LIST_FROM}"
+    ))?;
+    st.query_map(params![lang, site], |r| {
+        Ok(SearchText {
+            kind: r.get(0)?,
+            slug: r.get(1)?,
+            tool: r.get(2)?,
+            title: r.get(3)?,
+            description: r.get(4)?,
+            h1: r.get(5)?,
+            lead: r.get(6)?,
+            body: r.get(7)?,
+            faq: r.get(8)?,
+            keywords: r.get(9)?,
+        })
+    })?
+    .collect()
+}
+
 /// `(type, lang, newest text update)` for every type and live language with published articles.
 pub fn list_lastmod(c: &Connection, site: &str, langs: &[&str]) -> rusqlite::Result<Vec<(String, String, String)>> {
     let mut st = c.prepare(&format!(

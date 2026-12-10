@@ -107,8 +107,8 @@ async fn gone_or_404(st: &Shared, idx: usize, path: &str) -> Response {
     }
 }
 
-/// Paths only the server reads, never served, however they are spelled: `_site.json` (and its
-/// `.br`/`.gz` copies), and anything under a `_shell` folder at any depth (shells live under each
+/// Paths only the server reads, never served, however they are spelled: `_site.json` and
+/// `_search.json` (and their `.br`/`.gz` copies), and anything under a `_shell` folder at any depth (shells live under each
 /// language prefix). The check reads the path the way `ServeDir` does (percent-decoded, empty and
 /// `.` segments skipped) and ignores case, so `/%5Fshell/`, `//_shell/`, `/./_site.json` and
 /// `/_SHELL/` (case-insensitive disks) are caught too.
@@ -119,7 +119,7 @@ pub fn is_private(path: &str) -> bool {
     Path::new(&*decoded).components().any(|c| match c {
         Component::Normal(name) => {
             let name = name.to_string_lossy().to_ascii_lowercase();
-            name == "_shell" || name.starts_with("_site.json")
+            name == "_shell" || name.starts_with("_site.json") || name.starts_with("_search.json")
         }
         _ => false,
     })

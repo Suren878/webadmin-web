@@ -283,11 +283,12 @@ fn private_paths() {
     for p in [
         "/_shell", "/_shell/", "/%5Fshell/x", "/%5fshell/x", "//_shell/x", "/./_shell/x", "/_SHELL/x", "/_shell%2Fx",
         "/_site.json", "/_site.json.br", "/%5Fsite.json", "/_SITE.JSON",
+        "/_search.json", "/_search.json.gz", "/%5Fsearch.json", "/_Search.JSON",
         "/_shell/article/index.html", "/ru/_shell/list/index.html", "/ru/%5Fshell/list/", "/guides/_shell/",
     ] {
         assert!(statics::is_private(p), "{p}");
     }
-    for p in ["/", "/admin", "/_app/x.js", "/_shells/", "/site.json", "/shell/", "/guides/x/"] {
+    for p in ["/", "/admin", "/_app/x.js", "/_shells/", "/site.json", "/shell/", "/guides/x/", "/search.json", "/_api/search"] {
         assert!(!statics::is_private(p), "{p}");
     }
 }
@@ -672,6 +673,56 @@ async fn sitemaps() {
     assert_eq!(get(&f.st, "pdfmx.com", "/sitemap-articles-01.xml").await.status(), StatusCode::NOT_FOUND);
     // the static sitemap of a site without _site.json is untouched
     assert_eq!(get(&f.st, "tagwipe.com", "/sitemap.xml").await.status(), StatusCode::NOT_FOUND);
+}
+
+const SEARCH: &str = r#"{ "pages": [
+  { "lang": "en", "href": "/compress-pdf/", "type": "tools", "title": "Compress PDF online", "h1": "Compress PDF",
+    "description": "Make a PDF smaller in your browser.", "headings": ["What makes a PDF big"],
+    "text": "Almost always it is images: scanned pages and screenshots stored at a high resolution.",
+    "faq": [{ "q": "Will the text stay sharp?", "a": "Yes." }] },
+  { "lang": "ru", "href": "/ru/compress-pdf/", "type": "tools", "title": "Сжать PDF онлайн", "h1": "Сжать PDF",
+    "description": "Уменьшите размер PDF прямо в браузере." }
+] }"#;
+
+#[tokio::test]
+async fn search_api() {
+    let f = fixture(true);
+    write(&f.pdf.0, "_search.json", SEARCH);
+    seed(&f.st);
+    // the tool's page first, then the article about it
+    let res = get(&f.st, "pdfmx.com", "/_api/search?q=Compress&lang=en").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=300");
+    let v = json_of(res).await;
+    let hrefs: Vec<&str> = v.as_array().unwrap().iter().map(|x| x["href"].as_str().unwrap()).collect();
+    assert_eq!(hrefs, ["/compress-pdf/", "/guides/compress-pdf-for-email/"]);
+    assert_eq!((v[0]["title"].as_str(), v[0]["type"].as_str()), (Some("Compress PDF"), Some("tools")));
+    assert_eq!(v[1]["tool"], "compress");
+    // words of the text bring a snippet; the FAQ of an article (Markdown) is searched as text
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=screenshots").await).await;
+    assert!(v[0]["snippet"].as_str().unwrap().contains("screenshots"));
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=is+it+free").await).await;
+    assert_eq!(v[0]["href"], "/guides/compress-pdf-for-email/");
+    // the reader's language only; drafts never
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=%D1%81%D0%B6%D0%B0%D1%82%D1%8C&lang=ru").await).await;
+    let hrefs: Vec<&str> = v.as_array().unwrap().iter().map(|x| x["href"].as_str().unwrap()).collect();
+    assert_eq!(hrefs, ["/ru/compress-pdf/", "/ru/guides/compress-pdf-for-email/"]);
+    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/search?q=draft").await).await, json!([]));
+    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/search?q=").await).await, json!([]));
+    // a new article is found at once (an admin write clears the cache)
+    let res = send(
+        &f.st,
+        Req::write(Method::POST, "/admin/api/articles", json!({ "site": "pdf", "type": "guides", "slug": "scan", "text": { "title": "Scan receipts", "description": "Receipts to PDF with your phone camera, in seconds.", "h1": "Scan receipts", "lead": "", "body": "Use the camera.", "faq": [] } })),
+    )
+    .await;
+    let id = json_of(res).await["id"].as_i64().unwrap();
+    send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/status"), json!({ "status": "published" }))).await;
+    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=receipts").await).await;
+    assert_eq!(v[0]["href"], "/guides/scan/");
+    // the build's file is the server's own
+    assert_eq!(get(&f.st, "pdfmx.com", "/_search.json").await.status(), StatusCode::NOT_FOUND);
+    // a site without _site.json has no search
+    assert_eq!(get(&f.st, "tagwipe.com", "/_api/search?q=pdf").await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

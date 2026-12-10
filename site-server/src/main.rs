@@ -12,6 +12,7 @@ mod db;
 mod imagesize;
 mod manifest;
 mod markdown;
+mod search;
 mod sites;
 mod statics;
 mod stats;

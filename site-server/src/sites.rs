@@ -8,6 +8,7 @@ use tower_http::services::ServeDir;
 use crate::{
     AppState,
     manifest::{FileCache, Manifest, Shells},
+    search::SearchFile,
 };
 
 pub struct Site {
@@ -17,6 +18,8 @@ pub struct Site {
     pub serve_dir: ServeDir,
     /// `<dir>/_site.json`, written by the site's build.
     pub manifest: FileCache<Manifest>,
+    /// `<dir>/_search.json`: the texts of the build's pages, for `/_api/search`.
+    pub search: FileCache<SearchFile>,
     /// `<dir>{prefix}/_shell/{article,list}/index.html`
     pub shells: Shells,
 }
@@ -31,14 +34,17 @@ impl Site {
                 .precompressed_br()
                 .precompressed_gzip(),
             manifest: FileCache::new(dir.join("_site.json"), Manifest::parse),
+            search: FileCache::new(dir.join("_search.json"), SearchFile::parse),
             shells: Shells::default(),
         }
     }
 
-    /// Changes whenever `_site.json` or one of its shells changes (checked by the cache watcher).
+    /// Changes whenever `_site.json`, `_search.json` or one of the shells changes (checked by the
+    /// cache watcher).
     pub fn fingerprint(&self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         crate::manifest::stamp(&self.manifest.path).hash(h);
+        crate::manifest::stamp(&self.search.path).hash(h);
         if let Ok(m) = self.manifest.get() {
             for l in &m.languages {
                 for kind in ["article", "list"] {

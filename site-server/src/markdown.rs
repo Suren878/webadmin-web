@@ -286,6 +286,37 @@ pub fn image_srcs(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// A Markdown text as plain text, for the search: its headings, and the rest (a `{{tool}}`
+/// paragraph left out, image descriptions kept).
+pub fn plain(src: &str) -> (Vec<String>, String) {
+    let mut headings = Vec::new();
+    let mut text = String::new();
+    let mut heading: Option<String> = None;
+    for e in Parser::new_ext(src, options()) {
+        match e {
+            Event::Start(Tag::Heading { .. }) => heading = Some(String::new()),
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(h) = heading.take().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()) {
+                    headings.push(h);
+                }
+            }
+            Event::Text(t) | Event::Code(t) => match heading.as_mut() {
+                Some(h) => h.push_str(&t),
+                None if t.trim() == "{{tool}}" => {}
+                None => text.push_str(&t),
+            },
+            Event::SoftBreak | Event::HardBreak => text.push(' '),
+            Event::End(end) if !matches!(end, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => {
+                if !text.ends_with(' ') && !text.is_empty() {
+                    text.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    (headings, text.trim().to_owned())
+}
+
 /// Words of a Markdown text (for list items' reading time).
 pub fn words(src: &str) -> f64 {
     Parser::new_ext(src, options())

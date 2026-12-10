@@ -1,8 +1,9 @@
 <script>
-	// The header every site has: its logo, its links, the language menu and the light/dark switch,
-	// and room for one call to action (`cta`). On an article page (`shell`) the server fills the
+	// The header every site has: its logo, its links, the search, the language menu and the
+	// light/dark switch, and room for one call to action (`cta`). On an article page (`shell`) the server fills the
 	// languages of that article.
 	import Icon from './Icon.svelte';
+	import Search from './Search.svelte';
 	import { ICONS } from './icons.js';
 	import { SITE } from '../site.js';
 	import { useI18n } from '../i18n.js';
@@ -52,6 +53,7 @@
 			<nav class="nav" aria-label={t('nav.tools')}>
 				{#each links as l (l.href)}<a href={l.href}>{l.label}</a>{/each}
 			</nav>
+			<Search lang={current} />
 			{#if shell || languages.length > 1}
 				<details class="lang-menu" bind:this={menu}>
 					<summary class="ghost" aria-label={`${t('nav.language')}: ${currentName}`}>

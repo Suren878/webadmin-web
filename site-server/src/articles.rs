@@ -1,5 +1,5 @@
 //! Article pages, list pages, sitemaps and `/_api/articles`, rendered from SQLite into the
-//! site's shell templates. Results are cached in memory per (site, path) and the cache is
+//! site's shell templates (and `/_api/search`, answered by `search.rs`). Results are cached in memory per (site, path) and the cache is
 //! dropped on any DB write and when `_site.json` or a shell changes.
 
 use std::{
@@ -51,6 +51,8 @@ const JSON: &str = "application/json; charset=utf-8";
 pub struct PageCache {
     cap: usize,
     inner: Mutex<CacheInner>,
+    /// The search's prepared texts per site and language, dropped with the pages.
+    corpora: Mutex<HashMap<String, Arc<Vec<crate::search::Doc>>>>,
 }
 
 #[derive(Default)]
@@ -62,14 +64,14 @@ struct CacheInner {
 
 impl PageCache {
     pub fn new(cap_bytes: usize) -> Self {
-        Self { cap: cap_bytes, inner: Mutex::default() }
+        Self { cap: cap_bytes, inner: Mutex::default(), corpora: Mutex::default() }
     }
 
-    fn get(&self, key: &str) -> Option<Arc<Page>> {
+    pub(crate) fn get(&self, key: &str) -> Option<Arc<Page>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
     }
 
-    fn put(&self, key: String, page: Arc<Page>) {
+    pub(crate) fn put(&self, key: String, page: Arc<Page>) {
         let size = page.body.len() + key.len() + 64;
         if size > self.cap / 4 {
             return;
@@ -91,6 +93,21 @@ impl PageCache {
 
     pub fn clear(&self) {
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = CacheInner::default();
+        self.corpora.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The search's texts for `key`, made by `make` the first time.
+    pub(crate) fn corpus<E>(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> Result<Arc<Vec<crate::search::Doc>>, E>,
+    ) -> Result<Arc<Vec<crate::search::Doc>>, E> {
+        if let Some(c) = self.corpora.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+            return Ok(c.clone());
+        }
+        let made = make()?;
+        self.corpora.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned(), made.clone());
+        Ok(made)
     }
 
     #[cfg(test)]
@@ -111,6 +128,9 @@ pub enum Answer {
 pub fn answer(st: &AppState, site_idx: usize, path: &str, query: &str) -> Answer {
     let site = &st.sites[site_idx];
     let Ok(m) = site.manifest.get() else { return Answer::Pass };
+    if path == "/_api/search" {
+        return crate::search::answer(st, site_idx, &m, query);
+    }
     let key = if path == "/_api/articles" { format!("{site_idx}\0{path}?{query}") } else { format!("{site_idx}\0{path}") };
     if let Some(p) = st.pages.get(&key) {
         return Answer::Page(p);
