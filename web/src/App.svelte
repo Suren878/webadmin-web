@@ -4,7 +4,7 @@
 	import { fade } from 'svelte/transition';
 	import { cubicOut } from 'svelte/easing';
 	import Loading from './components/Loading.svelte';
-	import { app, loadAuth, loadSites, loadGsc, applyTheme, currentSiteKey, rememberSite, allSites, isAdmin, toast } from './lib/state.svelte.js';
+	import { app, loadAuth, loadSites, loadGsc, loadUpdate, applyTheme, currentSiteKey, rememberSite, allSites, isAdmin, toast } from './lib/state.svelte.js';
 	import { route, go, overlays, to } from './lib/router.svelte.js';
 	import Login from './components/Login.svelte';
 	import Sidebar from './components/Sidebar.svelte';
@@ -49,6 +49,7 @@
 		if (app.signedIn) {
 			await loadSites();
 			loadGsc();
+			loadUpdate();
 		}
 	});
 

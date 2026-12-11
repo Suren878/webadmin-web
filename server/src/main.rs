@@ -16,6 +16,7 @@ mod people;
 mod proxy;
 mod seo;
 mod servers;
+mod update;
 mod util;
 
 use std::{
@@ -48,6 +49,8 @@ pub struct AppState {
     /// Google Search Console: its data and the work on it
     pub gsc: gsc::Gsc,
     pub web_dir: PathBuf,
+    /// Updates of the admin itself from git, through the updater (`update.rs`)
+    pub updates: update::Updates,
 }
 
 pub type Shared = Arc<AppState>;
@@ -63,6 +66,10 @@ struct Config {
     admin_host: Option<String>,
     /// The path it is served under (`BASE_PATH`, `/webadmin`), or empty: the domain's root.
     base: String,
+    /// The folder shared with the updater (`UPDATE_DIR`, default `update` next to the database)
+    update_dir: PathBuf,
+    /// The commit this admin was built from (`WEBADMIN_COMMIT`, set by install.sh and the updater)
+    commit: String,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -82,6 +89,8 @@ impl Config {
             host: var("HOST").unwrap_or_else(|| "127.0.0.1".into()),
             port,
             search_path: var("SEARCH_DB").map_or_else(|| db_path.with_file_name("search.sqlite"), PathBuf::from),
+            update_dir: var("UPDATE_DIR").map_or_else(|| db_path.with_file_name("update"), PathBuf::from),
+            commit: var("WEBADMIN_COMMIT").unwrap_or_default(),
             db_path,
             web_dir: var("WEB_DIR").map_or_else(|| here("web/dist", "../web/dist"), PathBuf::from),
             admin_host: var("ADMIN_HOST").map(|h| h.trim_end_matches('/').trim_start_matches("https://").to_ascii_lowercase()),
@@ -173,6 +182,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(search, gsc::google::API),
         web_dir: cfg.web_dir.clone(),
+        updates: update::Updates::new(cfg.update_dir.clone(), cfg.commit.clone()),
     });
     let addr: SocketAddr = format!("{}:{}", if cfg.host.contains(':') && !cfg.host.starts_with('[') { format!("[{}]", cfg.host) } else { cfg.host.clone() }, cfg.port)
         .parse()
@@ -226,7 +236,8 @@ async fn signed_in(State(st): State<Shared>, mut req: Request, next: Next) -> Re
     next.run(req).await
 }
 
-/// For admins only: the servers, Google, the people. A manager gets 403.
+/// For admins only: the servers, Google, the people, the AI helper's settings, the updates. A
+/// manager gets 403.
 fn admin(m: MethodRouter<Shared>) -> MethodRouter<Shared> {
     m.route_layer(middleware::from_fn(|req: Request, next: Next| async move {
         match req.extensions().get::<auth::Who>() {
@@ -258,6 +269,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/ai/jobs/{server}/{site}", get(ai::jobs))
         .route("/api/ai/plan/{server}/{site}", admin(post(ai::plan_now)))
         .route("/api/ai/job/{id}/{act}", admin(post(ai::act)))
+        .route("/api/update", admin(get(update::status)))
+        .route("/api/update/repo", admin(post(update::set_repo).delete(update::forget_repo)))
+        .route("/api/update/{act}", admin(post(update::act)))
         .route("/api/gsc", get(gsc::status))
         .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
         .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))

@@ -8,6 +8,9 @@
 #   - behind a site's Caddy in Docker (pdfmx.com/webadmin):
 #       COMPOSE_FILE=docker-compose.yml:deploy/behind-site.yml  SITE_NETWORK=<that Caddy's network>
 #   - behind a Caddy without Docker:  COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml
+#
+# Updates from the admin's settings («Обновления») need the updater (COMPOSE_PROFILES=updater and
+# WEBADMIN_DIR=<this folder>); install.sh turns it on unless .env has UPDATER=off.
 name: webadmin
 
 services:
@@ -18,11 +21,37 @@ services:
         BASE_PATH: ${BASE_PATH:-/webadmin}
     environment:
       ADMIN_HOST: "${ADMIN_HOST:?ADMIN_HOST is not set, run ./install.sh <domain> or put it in .env}"
+      # the commit it was built from, shown in the settings (install.sh and the updater set it)
+      WEBADMIN_COMMIT: ${WEBADMIN_COMMIT:-}
     volumes:
       - webadmin_data:/data
     restart: unless-stopped
     expose:
       - "8090"
+
+  # Updates the admin from git when an admin asks for it in the settings (deploy/updater.sh): it
+  # moves this folder to the version asked for and rebuilds the admin's container. The admin
+  # leaves it requests in /data/update. It drives Docker through its socket, which is as much as
+  # root on this server can do; UPDATER=off in .env and ./install.sh take it away.
+  updater:
+    profiles: [updater]
+    build:
+      context: deploy
+      dockerfile: updater.Dockerfile
+    command: ["${WEBADMIN_DIR:-/opt/webadmin}/deploy/updater.sh"]
+    working_dir: ${WEBADMIN_DIR:-/opt/webadmin}
+    environment:
+      WEBADMIN_DIR: ${WEBADMIN_DIR:-/opt/webadmin}
+      BASE_PATH: ${BASE_PATH:-/webadmin}
+      UPDATE_DIR: /data/update
+    volumes:
+      - webadmin_data:/data
+      # the folder at the same path as on the server: Compose finds its files where they are
+      - ${WEBADMIN_DIR:-/opt/webadmin}:${WEBADMIN_DIR:-/opt/webadmin}
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - webadmin
+    restart: unless-stopped
 
   # HTTPS of its own, for a server where no site's Caddy answers 80/443 (COMPOSE_PROFILES=caddy)
   caddy:

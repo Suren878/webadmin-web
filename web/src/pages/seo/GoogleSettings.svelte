@@ -8,12 +8,8 @@
 	import { shortDate } from '../../lib/seo.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 
-	/** @type {{ focus?: boolean }} */
-	let { focus = false } = $props();
-
 	let key = $state('');
 	let busy = $state('');
-	let el = $state(/** @type {HTMLElement | null} */ (null));
 	let timer = 0;
 
 	const g = $derived(app.gsc);
@@ -30,7 +26,6 @@
 
 	onMount(() => {
 		loadGsc();
-		if (focus) setTimeout(() => el?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 250);
 		return () => clearTimeout(timer);
 	});
 
@@ -92,7 +87,7 @@
 	}
 </script>
 
-<section class="panel" id="google" bind:this={el}>
+<section class="panel" id="google">
 	<div class="panel-head">
 		<h2>Google Search Console</h2>
 		{#if g?.account}<button class="btn ghost small danger" onclick={disconnect}>Отключить</button>{/if}

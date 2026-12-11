@@ -2,7 +2,7 @@
 	// Signing in with a passkey; and the two links that make one: the first admin's (#setup=…,
 	// printed by the server) and an invitation (#invite=…, made by an admin).
 	import { to } from '../lib/router.svelte.js';
-	import { app, loadAuth, loadSites, loadGsc } from '../lib/state.svelte.js';
+	import { app, loadAuth, loadSites, loadGsc, loadUpdate } from '../lib/state.svelte.js';
 	import { api } from '../lib/api.js';
 	import { date } from '../lib/format.js';
 	import { signIn, makeKey, supported, why } from '../lib/passkey.js';
@@ -39,6 +39,7 @@
 			if (app.signedIn) {
 				await loadSites();
 				loadGsc();
+				loadUpdate();
 			}
 		} catch (e) {
 			message = why(e);

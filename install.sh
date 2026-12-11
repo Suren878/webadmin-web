@@ -7,6 +7,8 @@
 # It looks at what answers HTTPS here (a site's Caddy in Docker, a Caddy on the server, or
 # nothing), writes .env, builds and starts the container and prints the one-time link that makes
 # the first passkey. Run it again after `git pull` to update: the data stays in its volume.
+# It also starts the updater, which lets an admin update the admin from git in its settings
+# («Обновления»); UPDATER=off ./install.sh (or UPDATER=off in .env) leaves it out.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -23,6 +25,8 @@ docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is needed (the 
 
 configured_host="$(was ADMIN_HOST)"
 configured_base="$(was BASE_PATH)"
+# read before a reconfiguration writes .env anew
+configured_updater="$(was UPDATER)"
 domain="${1:-$configured_host}"
 if [ -z "$domain" ] && [ -t 0 ]; then
 	read -rp "The domain the admin will be on (for example pdfmx.com): " domain
@@ -80,9 +84,36 @@ else
 	configure_proxy
 fi
 
+# ---- the updater -------------------------------------------------------------------------------
+# a line of .env, replaced or added
+put_env() {
+	{
+		grep -vE "^$1=" .env || true
+		printf '%s=%s\n' "$1" "$2"
+	} >.env.new
+	mv .env.new .env
+}
+updater="${UPDATER:-$configured_updater}"
+[ "$updater" = off ] || updater=on
+profiles="$(was COMPOSE_PROFILES | tr ',' '\n' | grep -vx -e updater -e '' | paste -sd, - || true)"
+[ "$updater" = on ] && profiles="${profiles:+$profiles,}updater"
+put_env UPDATER "$updater"
+put_env WEBADMIN_DIR "$PWD"
+if [ -n "$profiles" ]; then
+	put_env COMPOSE_PROFILES "$profiles"
+else
+	grep -v '^COMPOSE_PROFILES=' .env >.env.new || true
+	mv .env.new .env
+fi
+[ "$updater" = on ] || docker compose --profile updater rm -sf updater >/dev/null 2>&1 || true
+
 # ---- build and start ---------------------------------------------------------------------------
 say "Building and starting (a few minutes the first time)…"
+# the version, shown in the settings
+WEBADMIN_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
+export WEBADMIN_COMMIT
 docker compose up -d --build --remove-orphans
+[ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)"
 
 # ---- the site's Caddy forwards to the admin ----------------------------------------------------
 # What to add to that Caddy's Caddyfile: a part of the site's block (pdfmx.com/webadmin), or a

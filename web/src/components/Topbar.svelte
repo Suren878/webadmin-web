@@ -99,8 +99,15 @@
 	const notes = $derived.by(() => {
 		const out = [];
 		for (const srv of app.servers ?? []) {
-			if (srv.error) out.push({ id: `srv:${srv.id}:${srv.error}`, kind: 'danger', icon: I.server, text: `Сервер «${srv.name}» не отвечает`, sub: srv.error, href: '/settings' });
+			if (srv.error) out.push({ id: `srv:${srv.id}:${srv.error}`, kind: 'danger', icon: I.server, text: `Сервер «${srv.name}» не отвечает`, sub: srv.error, href: '/settings#servers' });
 		}
+		// a new version of the admin in its repository, or an update that failed
+		const up = app.update;
+		const st = up?.repo && up.state?.url === up.repo.url ? up.state : null;
+		if (st?.behind > 0 && st.job?.phase !== 'running') {
+			out.push({ id: `update:${st.latest?.commit}`, kind: '', icon: I.upload, text: 'Новая версия админки', sub: `${st.behind} ${plural(st.behind, 'изменение', 'изменения', 'изменений')} в ${up.repo.branch}`, href: '/settings#updates' });
+		}
+		if (st?.job?.phase === 'failed') out.push({ id: `update-failed:${st.job.id}`, kind: 'danger', icon: I.upload, text: 'Обновление админки не удалось', sub: 'подробности в настройках', href: '/settings#updates' });
 		for (const s of sites) {
 			const check = app.seo.find((r) => String(r.server) === String(s.serverId) && r.site === s.id);
 			const errors = check?.counts?.error ?? 0;
@@ -233,7 +240,7 @@
 					<div class="pop-sep"></div>
 					<button class="pop-item" onclick={() => open('/settings')}>
 						<Icon d={I.sliders} size={16} />
-						<span class="item-text"><span>{isAdmin() ? 'Все настройки' : 'Настройки'}</span><span class="sub">{isAdmin() ? 'серверы, Google Search Console, участники, ключи' : 'мои ключи входа'}</span></span>
+						<span class="item-text"><span>{isAdmin() ? 'Все настройки' : 'Настройки'}</span><span class="sub">{isAdmin() ? 'серверы, Google, участники, ИИ, обновления, ключи' : 'мои ключи входа'}</span></span>
 					</button>
 				</div>
 			{/if}

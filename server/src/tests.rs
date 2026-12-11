@@ -93,6 +93,7 @@ fn state() -> Shared {
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(gsc::Store::memory(), "http://127.0.0.1:9"),
         web_dir: std::env::temp_dir().join("admin-test-no-web"),
+        updates: crate::update::Updates::new(test_dir("update"), String::new()),
     })
 }
 
@@ -108,6 +109,69 @@ async fn call(st: &Shared, method: Method, path: &str, body: Option<Value>, sign
 
 async fn json_of(res: Response) -> Value {
     serde_json::from_slice(&to_bytes(res.into_body(), 10 << 20).await.unwrap()).unwrap()
+}
+
+/// A new empty folder of its own for one test.
+fn test_dir(what: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("webadmin-test-{what}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[tokio::test]
+async fn updates_from_git() {
+    let st = state();
+    let dir = test_dir("updates");
+    let st = Arc::new(AppState { updates: crate::update::Updates::new(dir.clone(), "0123abc".into()), ..Arc::into_inner(st).unwrap() });
+    // for admins only
+    let manager = format!("admin={}", st.auth.test_session_as(2, false));
+    let req = Request::builder().uri("/api/update").header(header::HOST, "localhost:8090").header(header::COOKIE, manager).body(Body::empty()).unwrap();
+    assert_eq!(router(st.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!((v["repo"].is_null(), v["running"].as_str(), v["updater"]["alive"].as_bool()), (true, Some("0123abc"), Some(false)));
+    // nothing to check without a repository; a bad address is refused
+    assert_eq!(call(&st, Method::POST, "/api/update/check", None, true).await.status(), StatusCode::BAD_REQUEST);
+    let res = call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "https://tok@github.com/a/b", "branch": "main" })), true).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // an address: kept for the updater, and checked at once
+    let v = json_of(call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "github.com/Suren878/webadmin-web.git", "branch": "" })), true).await).await;
+    assert_eq!(v["repo"], json!({ "url": "https://github.com/Suren878/webadmin-web.git", "branch": "main" }));
+    let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["url"], "https://github.com/Suren878/webadmin-web.git");
+    assert_eq!((v["pending"]["action"].as_str(), v["pending"]["branch"].as_str()), (Some("check"), Some("main")));
+    // one request at a time
+    assert_eq!(call(&st, Method::POST, "/api/update/check", None, true).await.status(), StatusCode::CONFLICT);
+
+    // the updater takes it and answers; it runs
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    std::fs::write(dir.join("alive"), "").unwrap();
+    std::fs::write(dir.join("log.txt"), (1..=100).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+    std::fs::write(dir.join("state.json"), r#"{"latest":{"commit":"89abcdef"},"behind":2,"job":null}"#).unwrap();
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!((v["updater"]["alive"].as_bool(), v["state"]["behind"].as_u64(), v["pending"].is_null()), (Some(true), Some(2), true));
+    let log = v["log"].as_str().unwrap();
+    assert!(log.starts_with("line 21\n") && log.ends_with("line 100"), "{log}");
+
+    // an update needs the version the page showed
+    assert_eq!(call(&st, Method::POST, "/api/update/apply", Some(json!({})), true).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(call(&st, Method::POST, "/api/update/apply", Some(json!({ "commit": "zz; rm" })), true).await.status(), StatusCode::BAD_REQUEST);
+    let v = json_of(call(&st, Method::POST, "/api/update/apply", Some(json!({ "commit": "89ABCDEF" })), true).await).await;
+    assert_eq!((v["pending"]["action"].as_str(), v["pending"]["commit"].as_str()), (Some("update"), Some("89abcdef")));
+    // while it runs, no second update (a check is fine)
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    std::fs::write(dir.join("state.json"), r#"{"job":{"phase":"running"}}"#).unwrap();
+    assert_eq!(call(&st, Method::POST, "/api/update/rollback", None, true).await.status(), StatusCode::CONFLICT);
+    assert_eq!(call(&st, Method::POST, "/api/update/check", None, true).await.status(), StatusCode::OK);
+    assert_eq!(call(&st, Method::POST, "/api/update/nope", None, true).await.status(), StatusCode::NOT_FOUND);
+
+    // forgetting the repository drops its request too
+    let v = json_of(call(&st, Method::DELETE, "/api/update/repo", None, true).await).await;
+    assert!(v["repo"].is_null() && v["pending"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -234,6 +298,7 @@ fn tls_state_under(base: &str) -> Shared {
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(gsc::Store::memory(), "http://127.0.0.1:9"),
         web_dir: std::env::temp_dir().join("admin-test-no-web"),
+        updates: crate::update::Updates::new(test_dir("update"), String::new()),
     })
 }
 

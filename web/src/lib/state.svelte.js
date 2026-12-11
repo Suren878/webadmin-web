@@ -12,13 +12,15 @@ export const app = $state({
 	seo: /** @type {any[]} */ ([]),
 	/** Google Search Console: the account, its properties, each connected site (null: not asked yet) */
 	gsc: /** @type {any} */ (null),
+	/** the admin's own updates from git, for admins (`/api/update`; null: not asked yet) */
+	update: /** @type {any} */ (null),
 	/** visitors on each site now, by site key */
 	live: /** @type {Record<string, number>} */ ({}),
 	sitesError: '',
 	toast: /** @type {{ text: string, kind: string } | null} */ (null),
 	/** requests in flight (the loading bar) */
 	busy: 0,
-	/** the settings dialog: null closed, else the part to show ('' — the top, 'google', 'keys') */
+	/** the settings dialog: null closed, else its tab ('' — the last one opened; 'servers', 'google', 'people', 'ai', 'updates', 'keys') */
 	settings: /** @type {string | null} */ (null),
 	/** the open page's own name, for the breadcrumbs (an article's title) */
 	title: '',
@@ -74,6 +76,16 @@ export async function loadGsc() {
 		app.gsc = await api('/gsc', { quiet: true });
 	} catch {
 		/* not signed in */
+	}
+}
+
+/** The admin's updates from git (admins only): the repository, the updater, a new version. */
+export async function loadUpdate() {
+	if (!isAdmin()) return;
+	try {
+		app.update = await api('/update', { quiet: true });
+	} catch {
+		/* not signed in, or an admin from before the updates */
 	}
 }
 

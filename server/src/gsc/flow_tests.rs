@@ -252,6 +252,7 @@ async fn from_google_to_what_to_do() {
         seo: seo::Runs::default(),
         gsc: Gsc::new(Store::memory(), &format!("http://{g}")),
         web_dir: std::env::temp_dir(),
+        updates: crate::update::Updates::new(std::env::temp_dir().join("webadmin-gsc-test-update"), String::new()),
     });
     st.db
         .with(|c| {
