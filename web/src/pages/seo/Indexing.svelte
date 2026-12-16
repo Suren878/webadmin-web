@@ -8,7 +8,7 @@
 	import { onMount } from 'svelte';
 	import { api } from '../../lib/api.js';
 	import { toast } from '../../lib/state.svelte.js';
-	import { num, langName, ago, plural } from '../../lib/format.js';
+	import { num, langName, plural } from '../../lib/format.js';
 	import { coverage, shortDate } from '../../lib/seo.js';
 	import { setQuery } from '../../lib/router.svelte.js';
 	import Icon, { I } from '../../components/Icon.svelte';
@@ -20,15 +20,37 @@
 	let error = $state('');
 	let open = $state(/** @type {Record<string, boolean>} */ ({}));
 	let timer = 0;
+	let sequence = 0;
+	let status = $state('');
+	let lang = $state('');
+	let q = $state('');
+	let offset = $state(0);
+	const date = (iso) => iso ? new Date(iso).toLocaleDateString('ru-RU') : '—';
+	const labels = {
+		indexed: 'В индексе', notIndexed: 'Не в индексе', unchecked: 'Ещё не проверены',
+		error: 'Ошибка проверки', unknown: 'Статус неизвестен', stale: 'Проверка старше недели',
+		translation: 'Устаревший перевод', canonical: 'Другой канонический URL', shown: 'С показами'
+	};
+	function filter(delay = 0) {
+		clearTimeout(timer);
+		sequence++;
+		offset = 0;
+		timer = setTimeout(() => load(true), delay);
+	}
 	/** false once the tab is gone: no request is started after that */
 	let alive = true;
 	const base = $derived(`/gsc/${site.serverId}/${encodeURIComponent(site.id)}/index`);
 
 	async function load(quiet = false) {
+		const id = ++sequence;
 		try {
-			data = await api(base, { quiet });
+			const params = new URLSearchParams({ status, lang, q, offset: String(offset) });
+			const next = await api(base + '?' + params, { quiet });
+			if (id !== sequence || !alive) return;
+			data = next;
 			error = '';
 		} catch (e) {
+			if (id !== sequence || !alive) return;
 			error = e.message;
 		}
 		clearTimeout(timer);
@@ -61,7 +83,11 @@
 	<div class="error-box">{error}</div>
 {:else if !data}
 	<div class="panel skeleton" style="height: 220px"></div>
+{:else if !data.connected}
+	<div class="panel empty">Подключите сайт к Search Console.</div>
 {:else}
+	{#if data.inventoryError}<p class="error-box">Список URL не обновился. {data.inventoryError}</p>{/if}
+	{#if data.inspectionError}<p class="error-box">Проверка URL прервана. {data.inspectionError}</p>{/if}
 	<section class="cards">
 		<div class="card panel">
 			<span class="big num ok">{num(t.indexed)}</span>
@@ -71,23 +97,67 @@
 		<div class="card panel">
 			<span class="big num" class:warn={t.notIndexed}>{num(t.notIndexed)}</span>
 			<span class="muted">не в индексе</span>
+			<span class="muted">Ошибки проверки · {num(t.errors)} · Статус неизвестен · {num(t.unknown)}</span>
 		</div>
 		<div class="card panel">
 			<span class="big num">{num(t.shown)}</span>
-			<span class="muted">показывались в поиске за 28 дней</span>
+			<span class="muted">показывались за 28 дней{data.shownThrough ? ` по ${date(data.shownThrough)}` : ''}</span>
 		</div>
 		<div class="card panel">
 			<span class="big num faint-num">{num(t.unchecked)}</span>
 			<span class="muted">ещё не проверены</span>
-			<button class="btn small" disabled={!!progress} onclick={check}>
-				{#if progress}<span class="spinner"></span>{num(progress.done)} из {num(progress.total)}{:else}<Icon d={I.refresh} size={14} />Спросить Google{/if}
+			<button class="btn small" disabled={!!progress || !(t.unchecked + t.stale)} onclick={check}>
+				{#if progress}<span class="spinner"></span>{num(progress.done)} из {num(progress.total)}{:else}<Icon d={I.refresh} size={14} />Проверить очередь{/if}
 			</button>
 		</div>
 	</section>
 	<p class="faint small foot">
-		Google проверяет каждую страницу сайта по запросу админки раз в неделю (до 2000 страниц в день).
-		{#if data.lastChecked}Последняя проверка {ago(data.lastChecked)}.{/if}
+		Список URL обновлён {date(data.inventoryAt)}. Последний запрос к Google · {date(data.lastChecked)}.
+		Итоги учитывают последние ответы. Проверок старше недели · {num(t.stale)}.
+		В очереди новые адреса и те, которые проверяли больше недели назад. За один запуск проверяем до 600 URL.
 	</p>
+
+	<section class="panel inventory">
+		<div class="panel-head"><h2>Проверка URL</h2><span class="muted small">Найдено · {num(data.matched)}</span></div>
+		<div class="filters">
+			<input class="input" type="search" aria-label="Поиск по пути" placeholder="Часть пути, например /de/" bind:value={q} oninput={() => filter(300)} />
+			<select class="select" aria-label="Статус" bind:value={status} onchange={() => filter()}>
+				<option value="">Все статусы</option>
+				{#each Object.entries(labels) as [key, label]}<option value={key}>{label}</option>{/each}
+			</select>
+			<select class="select" aria-label="Язык" bind:value={lang} onchange={() => filter()}>
+				<option value="">Все языки</option>
+				{#each data.langs as l (l.lang)}<option value={l.lang}>{langName(l.lang)} ({l.lang})</option>{/each}
+			</select>
+		</div>
+		<div class="records">
+			{#each data.items as it (it.path)}
+				<button class="record" onclick={() => detail(it.path)}>
+					<span class="path">{it.path}
+						{#if it.translation}<span class="flag">устаревший перевод</span>{/if}
+						{#if it.shown}<span class="flag">есть показы</span>{/if}
+					</span>
+					<span>
+						<strong>{labels[it.status]}</strong>
+						{#if it.error}<small>{it.error}</small>
+						{:else if it.coverage && coverage(it.coverage).title !== labels[it.status]}<small>{coverage(it.coverage).title}</small>{/if}
+						{#if it.googleCanonical && it.userCanonical && it.googleCanonical !== it.userCanonical}<small>Google выбрал {it.googleCanonical}</small>{/if}
+					</span>
+					<span class="muted" class:overdue={it.stale}>Запрос · {date(it.checked)}{it.stale ? ' · устарел' : ''}</span>
+					<span class="muted">Обход · {date(it.crawled)}</span>
+				</button>
+			{:else}
+				<div class="empty">Нет подходящих URL</div>
+			{/each}
+		</div>
+		{#if offset || data.matched > data.limit}
+			<div class="pagination">
+				<button class="btn small" disabled={!offset} onclick={() => { offset = Math.max(0, offset - data.limit); load(true); }}>Назад</button>
+				<span class="muted small">{num(offset + 1)}–{num(offset + data.items.length)} из {num(data.matched)}</span>
+				<button class="btn small" disabled={offset + data.limit >= data.matched} onclick={() => { offset += data.limit; load(true); }}>Далее</button>
+			</div>
+		{/if}
+	</section>
 
 	<div class="grid">
 		<section class="panel">
@@ -130,7 +200,7 @@
 												{#if it.crawled}<span class="faint">скан. {shortDate(it.crawled)}</span>{/if}
 											</button>
 										{/each}
-										{#if r.items.length > 60}<p class="faint small">И ещё {num(r.items.length - 60)}.</p>{/if}
+										{#if r.count > 60}<p class="faint small">И ещё {num(r.count - 60)}.</p>{/if}
 									</div>
 								{/if}
 							</div>
@@ -141,7 +211,7 @@
 
 			{#if data.canonicals?.length}
 				<section class="panel">
-					<div class="panel-head"><h2>Google выбрал другую главную</h2><span class="faint small">{num(data.canonicals.length)}</span></div>
+					<div class="panel-head"><h2>Google выбрал другую главную</h2><span class="faint small">{num(data.canonicalCount)}</span></div>
 					<p class="help muted pad">Страница указывает своим каноническим один адрес, а Google считает главным другой — и показывает тот. У переводов это значит, что Google считает их копиями.</p>
 					<div class="canon">
 						{#each data.canonicals.slice(0, 30) as c (c.path)}
@@ -174,6 +244,37 @@
 {/if}
 
 <style>
+	.inventory { margin-bottom: 14px; padding-bottom: 10px; }
+	.filters, .pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 14px; }
+	.filters .input { flex: 1 1 180px; }
+	.filters .select { width: auto; max-width: 100%; }
+	.pagination { justify-content: center; }
+	.records { max-height: 340px; overflow: auto; padding: 0 10px; }
+	.record {
+		display: grid;
+		grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 175px 135px;
+		gap: 10px;
+		width: 100%;
+		text-align: left;
+		color: var(--text);
+		background: none;
+		border: 0;
+		border-bottom: 1px solid var(--hairline);
+		padding: 9px 5px;
+		font: inherit;
+		font-size: 12.5px;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+	}
+	.record:hover { background: var(--hover); }
+	.record small { display: block; font-size: 12px; color: var(--muted); }
+	.overdue { color: var(--warn); }
+	@media (max-width: 850px) {
+		.record { grid-template-columns: 1fr 1fr; gap: 5px; }
+		.record .path { grid-column: 1 / -1; }
+		.record > :nth-child(2) { grid-column: 1 / -1; }
+	}
+
 	.small {
 		font-size: 12.5px;
 	}

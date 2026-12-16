@@ -9,6 +9,7 @@
 mod ai;
 mod auth;
 mod db;
+mod editorial;
 mod gsc;
 mod marks;
 mod passkey;
@@ -184,6 +185,22 @@ async fn run(cfg: Config) -> Result<(), String> {
         web_dir: cfg.web_dir.clone(),
         updates: update::Updates::new(cfg.update_dir.clone(), cfg.commit.clone()),
     });
+    if env::args().nth(1).as_deref() == Some("refresh-inventory") {
+        let site = env::args().nth(2).ok_or("usage: webadmin refresh-inventory SERVER/SITE [PATH ...]")?;
+        let paths: Vec<String> = env::args().skip(3).collect();
+        if paths.len() > 100 {
+            return Err("at most 100 explicit URL inspections per call".into());
+        }
+        gsc::refresh_inventory(&state, &site).await?;
+        if !paths.is_empty() {
+            let count = gsc::inspect_paths(&state, &site, &paths).await?;
+            eprintln!("inspected {count} of {} URLs", paths.len());
+            if count != paths.len() {
+                return Err("incomplete URL inspection".into());
+            }
+        }
+        return Ok(());
+    }
     let addr: SocketAddr = format!("{}:{}", if cfg.host.contains(':') && !cfg.host.starts_with('[') { format!("[{}]", cfg.host) } else { cfg.host.clone() }, cfg.port)
         .parse()
         .map_err(|_| format!("invalid HOST/PORT: {}:{}", cfg.host, cfg.port))?;
@@ -273,6 +290,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/update/repo", admin(post(update::set_repo).delete(update::forget_repo)))
         .route("/api/update/{act}", admin(post(update::act)))
         .route("/api/gsc", get(gsc::status))
+        .route("/api/editorial/{server}/{site}", get(editorial::show))
         .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
         .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))
         .route("/api/gsc/{server}/{site}/sync", post(gsc::sync_now))

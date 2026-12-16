@@ -43,3 +43,12 @@ CREATE TABLE IF NOT EXISTS inspected (
     robots TEXT NOT NULL DEFAULT '', fetch TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (site, page)
 ) WITHOUT ROWID;
+
+-- Refreshes are independent of Search Analytics. Only a complete inventory replaces the last one.
+CREATE TABLE IF NOT EXISTS index_status (
+    site TEXT PRIMARY KEY,
+    inventory_at INTEGER,
+    inventory_error TEXT,
+    stale_translations TEXT NOT NULL DEFAULT '[]',
+    inspection_error TEXT
+);

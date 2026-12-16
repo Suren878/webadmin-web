@@ -15,6 +15,7 @@
 	import Article from './pages/Article.svelte';
 	import Seo from './pages/Seo.svelte';
 	import Retention from './pages/Retention.svelte';
+	import Editorial from './pages/Editorial.svelte';
 	import SeoPart from './pages/SeoPart.svelte';
 	import { SECTION_IDS, MOVED_TABS } from './lib/sections.js';
 	import SettingsDialog from './components/SettingsDialog.svelte';
@@ -136,6 +137,8 @@
 				{#key site.key}<Articles {site} />{/key}
 			{:else if site && section === 'seo'}
 				{#key site.key}<Seo {site} />{/key}
+			{:else if site && section === 'editorial'}
+				{#key site.key}<Editorial {site} />{/key}
 			{:else if site && section === 'retention'}
 				{#key site.key}<Retention {site} />{/key}
 			{:else if site && MOVED_TABS.includes(section)}

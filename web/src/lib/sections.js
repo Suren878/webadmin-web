@@ -7,6 +7,7 @@ export const SECTIONS = [
 	{ id: 'retention', label: 'Удержание', icon: 'repeat' },
 	{ id: 'articles', label: 'Статьи', icon: 'doc' },
 	{ id: 'seo', label: 'Поиск Google', icon: 'growth' },
+	{ id: 'editorial', label: 'План работ', icon: 'calendar' },
 	{ id: 'ai', label: 'ИИ-ассистенты', icon: 'spark' },
 	{ id: 'helper', label: 'Помощник', icon: 'edit' },
 	{ id: 'audit', label: 'Аудит', icon: 'check' }

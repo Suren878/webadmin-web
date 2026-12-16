@@ -8,7 +8,7 @@
 	import { cubicOut } from 'svelte/easing';
 	import { marked } from 'marked';
 	import { serverApi } from '../lib/api.js';
-	import { go, beforeLeave } from '../lib/router.svelte.js';
+	import { go, beforeLeave, query } from '../lib/router.svelte.js';
 	import { trap } from '../lib/a11y.js';
 	import { app, toast } from '../lib/state.svelte.js';
 	import { ago, dateTime, langName, plural } from '../lib/format.js';
@@ -67,7 +67,8 @@
 			saved[source] = snapshot(forms[source]);
 			meta = { type: types[0] ?? 'guides', slug: '', tool: '' };
 		} else {
-			lang = source;
+			const requested = query().get('lang');
+			lang = languages.some((l) => l.code === requested) ? requested : source;
 			load();
 		}
 		const key = (e) => {

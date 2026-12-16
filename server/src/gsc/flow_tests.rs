@@ -167,6 +167,9 @@ async fn google(public_key: Vec<u8>) -> SocketAddr {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
                 let url = body["inspectionUrl"].as_str().unwrap_or("");
+                if url.ends_with("/quota/") {
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
                 if url.ends_with("/de/split/") {
                     return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "code": 400, "message": "URL not in property" } }))).into_response();
                 }
@@ -200,7 +203,7 @@ async fn site_server() -> SocketAddr {
                     json!({ "route": route, "title": title, "paths": { "en": route, "de": format!("/de{route}") } })
                 };
                 Json(json!({ "sites": [{ "host": "", "manifest": { "id": "demo", "name": "Demo", "origin": "https://demo.test", "defaultLang": "en",
-                    "languages": [{ "code": "en" }, { "code": "de" }],
+                    "languages": [{ "code": "en" }, { "code": "de" }], "articles": { "guide": { "index": "/guides/" } },
                     "pages": [page("/", "Home"), page("/compress/", "Compress PDF"), page("/merge/", "Merge PDF"), page("/split/", "Split PDF")] } }] }))
                 .into_response()
             }),
@@ -211,9 +214,9 @@ async fn site_server() -> SocketAddr {
                 if !ok(&h) {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
-                Json(json!({ "items": [{ "id": 7, "title": "How to compress a PDF", "langs": {
+                Json(json!({ "items": [{ "id": 7, "type": "guide", "status": "published", "title": "How to compress a PDF", "langs": {
                     "en": { "state": "published", "url": "https://demo.test/guides/how-to-compress/" },
-                    "de": { "state": "draft", "url": "https://demo.test/de/guides/how-to-compress/" } } }], "total": 1 }))
+                    "de": { "state": "draft", "url": "https://demo.test/de/guides/how-to-compress/" } } }], "total": 1, "per": 200, "page": 1 }))
                 .into_response()
             }),
         );
@@ -272,6 +275,8 @@ async fn from_google_to_what_to_do() {
     assert!(row.pages.contains(&"/de/split/".to_owned()));
     assert!(row.pages.contains(&"/guides/how-to-compress/".to_owned()), "published articles are pages");
     assert!(!row.pages.contains(&"/de/guides/how-to-compress/".to_owned()), "drafts are not");
+    assert!(row.pages.contains(&"/guides/".to_owned()));
+    assert!(!row.pages.contains(&"/de/guides/".to_owned()));
     assert_eq!(row.articles.get("/guides/how-to-compress/"), Some(&7));
     assert_eq!(row.sitemaps[0]["submitted"], 5);
 
@@ -339,11 +344,15 @@ async fn from_google_to_what_to_do() {
     assert!(o["gain"].as_f64().unwrap() > 0.0);
 
     // indexing: every page was asked about
-    let i = st.gsc.store.with(|c| report::index(c, &row)).unwrap();
+    let i = st.gsc.store.with(|c| report::index(c, &row, &Params::default())).unwrap();
     assert_eq!(i["totals"]["pages"], row.pages.len());
     assert_eq!(i["totals"]["unchecked"], 0, "an address Google refuses stops nothing");
     assert_eq!(i["totals"]["indexed"], 3, "the home page and both merge pages");
-    assert!(i["reasons"].as_array().unwrap().iter().any(|r| r["coverage"] == sync::INSPECTION_ERROR && r["items"][0]["path"] == "/de/split/"), "{}", i["reasons"]);
+    assert_eq!(i["totals"]["errors"], 1);
+    assert_eq!(i["totals"]["notIndexed"], row.pages.len() - 4);
+    assert!(i["items"].as_array().unwrap().iter().any(|r| r["status"] == "error" && r["path"] == "/de/split/"));
+    assert!(super::inspect_paths(&st, "1/demo", &["/unknown/".into()]).await.is_err());
+    assert_eq!(super::inspect_paths(&st, "1/demo", &["/".into(), "/".into(), "/de/split/".into()]).await.unwrap(), 1);
     assert!(i["reasons"].as_array().unwrap().iter().any(|r| r["coverage"] == "Crawled - currently not indexed"));
     assert_eq!(i["canonicals"][0]["path"], "/de/compress/");
 
@@ -355,6 +364,17 @@ async fn from_google_to_what_to_do() {
     assert_eq!(pg["inspection"]["coverage"], "Crawled - currently not indexed");
     assert_eq!(pg["changes"][0]["verdict"], "same");
     assert_eq!(pg["changes"][0]["metrics"]["after"]["impressions"], 150.0);
+
+    // A property-wide error does not turn a previous answer into a negative one.
+    st.gsc.store.with(|c| {
+        c.execute("UPDATE sites SET pages = ?1 WHERE site = '1/demo'", [json!(["/quota/"]).to_string()])?;
+        c.execute("INSERT INTO inspected(site, page, checked, verdict) VALUES ('1/demo', '/quota/', 1, 'PASS')", [])
+    }).unwrap();
+    assert!(super::inspect_paths(&st, "1/demo", &["/quota/".into()]).await.is_err());
+    let quota = st.gsc.store.with(|c| report::index(c, &read_site(c, "1/demo")?.unwrap(), &Params::default())).unwrap();
+    assert_eq!(quota["totals"]["indexed"], 1);
+    assert_eq!(quota["totals"]["stale"], 1);
+    assert!(quota["inspectionError"].is_string());
 
     // a second round loads only the last days again
     sync::load(&st, "1/demo").await;
@@ -368,6 +388,22 @@ async fn from_google_to_what_to_do() {
     let row3 = st.gsc.store.with(|c| read_site(c, "1/demo")).unwrap().unwrap();
     let r3 = st.gsc.store.with(|c| report::report(c, &row3, &p)).unwrap();
     assert_eq!(r3["range"]["to"], date_of(today() - 3));
+
+    // A disconnected site server cannot replace a complete list with a partial one.
+    st.db.with(|c| c.execute("UPDATE servers SET key = 'invalid' WHERE id = 1", [])).unwrap();
+    assert!(super::refresh_inventory(&st, "1/demo").await.is_err());
+    let saved = st.gsc.store.with(|c| read_site(c, "1/demo")).unwrap().unwrap();
+    assert_eq!(saved.pages, row.pages);
+    assert_eq!(saved.articles, row.articles);
+    st.gsc.store.with(|c| c.execute("UPDATE inspected SET checked = 1 WHERE page = '/de/merge/'", [])).unwrap();
+    let filter = Params { status: Some("stale".into()), lang: Some("de".into()), ..Default::default() };
+    let stale = st.gsc.store.with(|c| report::index(c, &saved, &filter)).unwrap();
+    assert!(stale["inventoryAt"].is_string() && stale["inventoryError"].is_string());
+    assert_eq!(stale["matched"], 1);
+    assert_eq!(stale["items"][0]["status"], "indexed");
+    assert_eq!(stale["items"][0]["checked"], "1970-01-01T00:00:01Z");
+    assert_eq!(stale["totals"]["stale"], 1);
+    st.db.with(|c| c.execute("UPDATE servers SET key = ?1 WHERE id = 1", [SITE_KEY])).unwrap();
 
     // a site turned off by hand stays off: the next round does not connect it again
     st.gsc.store.with(|c| super::set_property_row(c, "1/demo", "", "")).unwrap();

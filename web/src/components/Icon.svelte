@@ -1,6 +1,7 @@
 <script module>
 	export const I = {
 		home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z',
+		calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM7 3v4M17 3v4M3 10h18M8 14h2M14 14h2M8 17h2',
 		grid: 'M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z',
 		updown: 'M8 9.5l4-4 4 4M8 14.5l4 4 4-4',
 		growth: 'M3.5 17 9 11.5l4 4 7.5-7.5M15 8h5.5v5.5',

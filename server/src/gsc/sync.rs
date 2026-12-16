@@ -7,12 +7,11 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use axum::http::Method;
 use futures_util::{StreamExt, stream};
 use rusqlite::params;
 use serde_json::{Value, json};
 
-use super::{Job, SiteRow, all_keys, all_sites, countries, date_of, day_of, google::Google, read_site, save_info, set_property_row, store, today};
+use super::{Job, SiteRow, all_keys, all_sites, countries, date_of, day_of, google::Google, read_site, refresh_inventory, set_property_row, store, today};
 use crate::{Shared, servers, util::now_secs};
 
 /// Google keeps 16 months.
@@ -22,7 +21,7 @@ const REFRESH_DAYS: i64 = 4;
 /// Rows per request (Google's most).
 const PAGE_ROWS: usize = 25_000;
 /// Pages asked about again after a week.
-const INSPECT_AGAIN: i64 = 7 * 86_400;
+pub(super) const INSPECT_AGAIN: i64 = 7 * 86_400;
 
 /// One pass for every site: connects new sites to their properties (`look_for_sites`: it asks
 /// every site server and Google, so not every time), loads new days, asks about indexing. Run
@@ -66,62 +65,6 @@ async fn automap(st: &Shared, g: &Google) {
             }
         }
     }
-}
-
-/// What the site has, from its server: languages, every page address, titles, articles.
-async fn refresh(st: &Shared, row: &mut SiteRow) -> Result<(), String> {
-    let (server, id) = row.site.split_once('/').ok_or("неверный ключ сайта")?;
-    let server = servers::find(st, server.parse().map_err(|_| "неверный ключ сайта")?).await.map_err(|_| "сервер сайта больше не подключён к админке".to_owned())?;
-    let sites = servers::sites_of(st, &server).await?;
-    let site = sites.as_array().into_iter().flatten().find(|s| s["manifest"]["id"] == id).ok_or("у сервера больше нет этого сайта")?;
-    let m = &site["manifest"];
-    if let Some(o) = m["origin"].as_str().filter(|o| !o.is_empty()) {
-        row.origin = o.trim_end_matches('/').to_owned();
-    }
-    row.langs = m["languages"].as_array().into_iter().flatten().filter_map(|l| l["code"].as_str().map(str::to_owned)).collect();
-    row.default_lang = m["defaultLang"].as_str().unwrap_or("").to_owned();
-    let mut pages = BTreeSet::new();
-    row.titles.clear();
-    for p in m["pages"].as_array().into_iter().flatten() {
-        if let (Some(route), Some(title)) = (p["route"].as_str(), p["title"].as_str()) {
-            row.titles.insert(route.to_owned(), title.to_owned());
-        }
-        for path in p["paths"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()) {
-            pages.insert(path.to_owned());
-        }
-    }
-    // articles, published in some language
-    row.articles.clear();
-    let host = host_of(&row.origin);
-    for n in 1..=20 {
-        let (status, _, body) = servers::call(st, &server, Method::GET, &format!("articles?site={id}&per=200&page={n}"), "admin", None).await?;
-        if !status.is_success() {
-            break;
-        }
-        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let items = v["items"].as_array().cloned().unwrap_or_default();
-        for a in &items {
-            let Some(aid) = a["id"].as_i64() else { continue };
-            for (_, l) in a["langs"].as_object().into_iter().flatten() {
-                if l["state"] != "published" {
-                    continue;
-                }
-                let Some(url) = l["url"].as_str() else { continue };
-                let path = path_of(url, &host);
-                let route = row.split(&path).1;
-                row.articles.insert(route.clone(), aid);
-                if let Some(t) = a["title"].as_str() {
-                    row.titles.entry(route).or_insert_with(|| t.to_owned());
-                }
-                pages.insert(path);
-            }
-        }
-        if items.len() < 200 || (n as u64) * 200 >= v["total"].as_u64().unwrap_or(0) {
-            break;
-        }
-    }
-    row.pages = pages.into_iter().collect();
-    Ok(())
 }
 
 fn host_of(origin: &str) -> String {
@@ -215,13 +158,13 @@ pub async fn load(st: &Shared, site: &str) {
 
 async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
     let g = st.gsc.google(st).await.ok_or("Google Search Console не подключён")?;
-    let s = site.to_owned();
-    let mut row = store(st, move |c| read_site(c, &s)).await?.ok_or("сайт не подключён к Search Console")?;
-    // what the site has (when its server answers; else what was known)
-    if refresh(st, &mut row).await.is_ok() {
-        let r = row.clone();
-        let _ = store(st, move |c| save_info(c, &r)).await;
+    // A site server outage must not interrupt Search Analytics. The index report
+    // shows the failed refresh separately, together with the last complete inventory.
+    if let Err(e) = refresh_inventory(st, site).await {
+        eprintln!("search console: {site}: inventory: {e}");
     }
+    let s = site.to_owned();
+    let row = store(st, move |c| read_site(c, &s)).await?.ok_or("сайт не подключён к Search Console")?;
     let host = host_of(&row.origin);
     let end = today() - 1;
     let oldest = end - KEEP_DAYS + 1;
@@ -314,20 +257,47 @@ async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
 /// Asks Google about up to `limit` pages of a site not asked about for a week (Google allows
 /// 2000 a day per property).
 pub async fn inspect(st: &Shared, site: &str, limit: usize) {
-    let key = format!("{site}#index");
-    let Some(_job) = Job::start(st, &key, "Спрашиваю Google об индексации") else { return };
-    if let Err(e) = inspect_inner(st, site, &key, limit).await {
+    if let Err(e) = run_inspection(st, site, None, limit).await {
         eprintln!("search console: {site}: inspection: {e}");
     }
 }
 
-/// The coverage a page gets when Google could not answer about it (shown with its reason).
+/// Manual, explicit list. Check the entire list before using any quota.
+pub async fn inspect_paths(st: &Shared, site: &str, paths: &[String]) -> Result<usize, String> {
+    run_inspection(st, site, Some(paths), paths.len()).await
+}
+
 pub const INSPECTION_ERROR: &str = "inspection_error";
 
-async fn inspect_inner(st: &Shared, site: &str, key: &str, limit: usize) -> Result<(), String> {
-    let g = st.gsc.google(st).await.ok_or("not connected")?;
+async fn run_inspection(st: &Shared, site: &str, paths: Option<&[String]>, limit: usize) -> Result<usize, String> {
+    let key = format!("{site}#index");
+    let _job = Job::start(st, &key, "Спрашиваю Google об индексации").ok_or("проверка уже идёт")?;
     let s = site.to_owned();
-    let row = store(st, move |c| read_site(c, &s)).await?.ok_or("no site")?;
+    let row = store(st, move |c| read_site(c, &s)).await?.ok_or("сайт не подключён к Search Console")?;
+    let due = if let Some(paths) = paths {
+        let unique: BTreeSet<_> = paths.iter().cloned().collect();
+        if let Some(p) = unique.iter().find(|p| !row.pages.contains(p)) {
+            return Err(format!("адрес отсутствует в списке публичных страниц: {p}"));
+        }
+        unique.into_iter().collect()
+    } else {
+        due_paths(st, &row, limit).await?
+    };
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let result = inspect_inner(st, &row, &key, due).await;
+    let s = site.to_owned();
+    let error = result.as_ref().err().cloned();
+    store(st, move |c| c.execute(
+        "INSERT INTO index_status (site, inspection_error) VALUES (?1, ?2) ON CONFLICT(site) DO UPDATE SET inspection_error = ?2",
+        params![s, error],
+    )).await?;
+    result
+}
+
+async fn due_paths(st: &Shared, row: &SiteRow, limit: usize) -> Result<Vec<String>, String> {
+    let site = &row.site;
     let s = site.to_owned();
     let checked: HashMap<String, i64> = store(st, move |c| {
         let mut q = c.prepare("SELECT page, checked FROM inspected WHERE site = ?1")?;
@@ -338,22 +308,30 @@ async fn inspect_inner(st: &Shared, site: &str, key: &str, limit: usize) -> Resu
     let mut due: Vec<(i64, String)> = row.pages.iter().map(|p| (checked.get(p).copied().unwrap_or(0), p.clone())).filter(|(t, _)| now - t > INSPECT_AGAIN).collect();
     due.sort();
     due.truncate(limit);
-    if due.is_empty() {
-        return Ok(());
-    }
+    Ok(due.into_iter().map(|(_, p)| p).collect())
+}
+
+async fn inspect_inner(st: &Shared, row: &SiteRow, key: &str, due: Vec<String>) -> Result<usize, String> {
+    let g = st.gsc.google(st).await.ok_or("Google Search Console не подключён")?;
+    let site = &row.site;
     let total = due.len();
     st.gsc.step(key, |p| p.total = total);
-    let mut results = stream::iter(due.into_iter().map(|(_, path)| {
+    let mut results = stream::iter(due.into_iter().map(|path| {
         let (g, property, url) = (g.clone(), row.property.clone(), row.url(&path));
         async move { (path, g.inspect(&property, &url).await) }
     }))
     .buffered(4);
     let mut done = 0;
+    let mut successful = 0;
     while let Some((path, res)) = results.next().await {
         let r = match res {
-            Ok(r) => r,
-            // over the day's quota, or no access to the property: the rest waits for the next round
-            Err(e) if matches!(e.status, 0 | 401 | 403 | 429) => return if e.status == 429 { Ok(()) } else { Err(e.message) },
+            Ok(r) if r["verdict"].as_str().is_some_and(|s| !s.is_empty()) => {
+                successful += 1;
+                r
+            }
+            Ok(_) => return Err("Google не вернул статус индексации. Повторим запрос позже".into()),
+            // A quota, service or authentication error applies to the batch. Keep previous results.
+            Err(e) if e.status != 400 => return Err(e.message),
             // this page only (an address Google refuses): noted, and asked again in a week
             Err(e) => json!({ "coverageState": INSPECTION_ERROR, "pageFetchState": e.message }),
         };
@@ -371,7 +349,7 @@ async fn inspect_inner(st: &Shared, site: &str, key: &str, limit: usize) -> Resu
         done += 1;
         st.gsc.step(key, |p| p.done = done);
     }
-    Ok(())
+    Ok(successful)
 }
 
 #[cfg(test)]

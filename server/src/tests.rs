@@ -737,3 +737,28 @@ async fn ai_helper_edits_measures_and_takes_back() {
     let res = call(&st, Method::POST, &format!("/api/ai/job/{id}/undo"), None, true).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "nothing to undo any more");
 }
+
+#[tokio::test]
+async fn editorial_is_private_bounded_and_site_scoped() {
+    let dir = test_dir("editorial");
+    let file = dir.join("editorial/4-news.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = db::Db::open(&dir.join("admin.sqlite")).unwrap();
+    let st = Arc::new(AppState { db, ..Arc::into_inner(state()).unwrap() });
+    let path = "/api/editorial/4/news";
+    assert_eq!(call(&st, Method::GET, path, None, false).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(call(&st, Method::GET, path, None, true).await).await, json!({"available":false}));
+    let mut plan = json!({"server":4,"site":"news","available":true,"metrics":{},"tasks":[],"agents":[]});
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let res = call(&st, Method::GET, path, None, true).await;
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(json_of(res).await, plan);
+    assert_eq!(call(&st, Method::GET, "/api/editorial/4/..%2Fnews", None, true).await.status(), StatusCode::BAD_REQUEST);
+    plan["site"] = "elsewhere".into();
+    std::fs::write(&file, plan.to_string()).unwrap();
+    assert_eq!(call(&st, Method::GET, path, None, true).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    std::fs::write(&file, vec![b' '; (1 << 20) + 1]).unwrap();
+    assert_eq!(call(&st, Method::GET, path, None, true).await.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -8,7 +8,11 @@
 mod countries;
 pub mod google;
 pub mod report;
+mod inventory;
 mod sync;
+
+pub use inventory::refresh_inventory;
+pub use sync::inspect_paths;
 
 use std::{
     collections::HashMap,
@@ -234,7 +238,7 @@ impl Drop for Job {
 
 pub fn save_info(c: &Connection, r: &SiteRow) -> rusqlite::Result<usize> {
     c.execute(
-        "UPDATE sites SET origin = ?2, langs = ?3, default_lang = ?4, pages = ?5, titles = ?6, articles = ?7 WHERE site = ?1",
+        "UPDATE sites SET origin = ?2, langs = ?3, default_lang = ?4, pages = ?5, titles = ?6, articles = ?7 WHERE site = ?1 AND property != ''",
         params![
             r.site,
             r.origin,
@@ -483,7 +487,7 @@ async fn origin_of(st: &Shared, server: i64, site: &str) -> Result<String, Respo
 pub fn set_property_row(c: &Connection, site: &str, property: &str, origin: &str) -> rusqlite::Result<()> {
     let same = c.query_row("SELECT property FROM sites WHERE site = ?1", [site], |r| r.get::<_, String>(0)).optional()?.is_some_and(|p| p == property);
     if !same {
-        for t in ["pages", "queries", "inspected", "sites"] {
+        for t in ["pages", "queries", "inspected", "index_status", "sites"] {
             c.execute(&format!("DELETE FROM {t} WHERE site = ?1"), [site])?;
         }
     }
@@ -494,7 +498,7 @@ pub fn set_property_row(c: &Connection, site: &str, property: &str, origin: &str
 /// Everything of a server's sites (the server was removed from the admin).
 pub fn forget_server(c: &Connection, server: i64) -> rusqlite::Result<()> {
     let like = format!("{server}/%");
-    for t in ["pages", "queries", "inspected", "sites"] {
+    for t in ["pages", "queries", "inspected", "index_status", "sites"] {
         c.execute(&format!("DELETE FROM {t} WHERE site LIKE ?1"), [&like])?;
     }
     Ok(())
@@ -565,6 +569,8 @@ pub async fn inspect_now(State(st): State<Shared>, Path((server, site)): Path<(i
 
 #[derive(Deserialize, Default, Clone)]
 pub struct Params {
+    pub status: Option<String>,
+    pub offset: Option<usize>,
     #[serde(default)]
     pub days: Option<i64>,
     #[serde(default)]
@@ -586,8 +592,8 @@ pub struct Params {
 impl Params {
     fn cache_key(&self, what: &str, site: &str) -> String {
         format!(
-            "{what}|{site}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-            self.days, self.lang, self.country, self.device, self.route, self.path, self.q, self.parts
+            "{what}|{site}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.status, self.offset, self.days, self.lang, self.country, self.device, self.route, self.path, self.q, self.parts
         )
     }
 }
@@ -608,7 +614,12 @@ async fn funnel_of(st: &Shared, server: i64, site: &str) -> report::Funnel {
 
 async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Params) -> Response {
     let key = key_of(server, site);
-    let ck = p.cache_key(what, &key);
+    let mut ck = p.cache_key(what, &key);
+    // CLI refreshes run in another process. Bound the age of the index cache
+    // without an extra database round trip for every filter or page.
+    if what == "index" {
+        ck.push_str(&format!("|{}", now_secs() / 30));
+    }
     if let Some(v) = st.gsc.cached(&ck) {
         return json_ok(&*v);
     }
@@ -626,7 +637,7 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
                 "report" => report::report(c, &row, &p)?,
                 "opportunities" => report::opportunities(c, &row, &p, &meta, &funnel)?,
                 "page" => report::page(c, &row, &p, &meta, &changes)?,
-                "index" => report::index(c, &row)?,
+                "index" => report::index(c, &row, &p)?,
                 _ => report::changes(c, &row, &changes)?,
             };
             Ok(Some((v, row)))
@@ -637,8 +648,8 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
         Ok(Ok(Some((mut v, row)))) => {
             v["site"] = site_json(st, &row);
             let v = Arc::new(v);
-            // the progress of a load is live: no cache while it runs
-            if st.gsc.running(&key_of(server, site)).is_none() {
+            // Progress changes during both Search Analytics and URL Inspection.
+            if st.gsc.running(&key_of(server, site)).is_none() && st.gsc.running(&format!("{server}/{site}#index")).is_none() {
                 st.gsc.keep(ck, generation, v.clone());
             }
             json_ok(&*v)
@@ -683,8 +694,8 @@ pub async fn page(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
 }
 
 /// `GET /api/gsc/{server}/{site}/index` — indexing by language, from Google's inspections.
-pub async fn index(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>) -> Response {
-    reply(&st, server, &site, "index", Params::default()).await
+pub async fn index(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>, Query(p): Query<Params>) -> Response {
+    reply(&st, server, &site, "index", p).await
 }
 
 /// `GET /api/gsc/{server}/{site}/changes` — titles and descriptions changed, and what followed.

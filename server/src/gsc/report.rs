@@ -906,82 +906,144 @@ pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Me
 
 // ---------------------------------------------------------------- indexing
 
-pub fn index(c: &Connection, row: &SiteRow) -> rusqlite::Result<Value> {
-    let mut inspected: HashMap<String, (i64, String, String, String, String, String)> = HashMap::new();
+pub fn index(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Value> {
+    use crate::util::{now_secs, rfc3339};
+    use rusqlite::OptionalExtension;
+    let (inventory_at, inventory_error, inspection_error, stale_json): (Option<i64>, Option<String>, Option<String>, String) = c.query_row(
+        "SELECT inventory_at, inventory_error, inspection_error, stale_translations FROM index_status WHERE site = ?1",
+        [&row.site], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?.unwrap_or_default();
+    let translations: HashSet<String> = serde_json::from_str(&stale_json).unwrap_or_default();
+    let cutoff = now_secs() - super::sync::INSPECT_AGAIN;
+    let last = last_day(c, row)?;
+    const LIMIT: usize = 50;
+    let offset = p.offset.unwrap_or_default();
+    let mut matched = 0;
+    let mut items = Vec::new();
+    let mut inspected: HashMap<String, (i64, String, String, String, String, String, String)> = HashMap::new();
     {
-        let mut q = c.prepare("SELECT page, checked, verdict, coverage, crawled, google_canonical, user_canonical FROM inspected WHERE site = ?1")?;
+        let mut q = c.prepare("SELECT page, checked, verdict, coverage, crawled, google_canonical, user_canonical, fetch FROM inspected WHERE site = ?1")?;
         let mut rows = q.query([&row.site])?;
         while let Some(r) = rows.next()? {
-            inspected.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?));
+            inspected.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?));
         }
     }
     let mut shown: HashSet<String> = HashSet::new();
-    if let Some(last) = last_day(c, row)? {
+    if let Some(last) = last {
         scan_pages(c, &row.site, last - 27, last, "", "", |_, page, _, _, _, im, _| {
             if im > 0 && !shown.contains(page) {
                 shown.insert(page.to_owned());
             }
         })?;
     }
-    #[derive(Default)]
-    struct L {
+    #[derive(Default, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Counts {
         pages: usize,
         indexed: usize,
-        not: usize,
+        not_indexed: usize,
         unchecked: usize,
+        errors: usize,
+        unknown: usize,
+        stale: usize,
+        stale_translations: usize,
         shown: usize,
     }
-    let mut langs: HashMap<String, L> = HashMap::new();
-    let mut reasons: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut langs: HashMap<String, Counts> = HashMap::new();
+    let mut reasons: HashMap<String, (usize, Vec<Value>)> = HashMap::new();
     let mut canonicals: Vec<Value> = Vec::new();
+    let mut canonical_count = 0;
     let mut last_checked = 0;
-    let mut total = L::default();
+    let mut total = Counts::default();
     for path in &row.pages {
         let (lang, _) = row.split(path);
-        let l = langs.entry(lang).or_default();
-        l.pages += 1;
-        total.pages += 1;
-        if shown.contains(path) {
-            l.shown += 1;
-            total.shown += 1;
-        }
-        match inspected.get(path) {
-            None => {
-                l.unchecked += 1;
-                total.unchecked += 1;
+        let inspection = inspected.get(path);
+        let stale = inspection.is_some_and(|i| i.0 < cutoff);
+        let translation = translations.contains(path);
+        let status = match inspection.map(|i| i.1.as_str()) {
+            None => "unchecked",
+            Some("PASS") => "indexed",
+            Some("FAIL" | "NEUTRAL") => "notIndexed",
+            Some("ERROR") => "error",
+            _ => "unknown",
+        };
+        let has_shows = shown.contains(path);
+        for l in [&mut total, langs.entry(lang.clone()).or_default()] {
+            l.pages += 1;
+            l.shown += has_shows as usize;
+            l.stale += stale as usize;
+            l.stale_translations += translation as usize;
+            match status {
+                "unchecked" => l.unchecked += 1,
+                "indexed" => l.indexed += 1,
+                "notIndexed" => l.not_indexed += 1,
+                "error" => l.errors += 1,
+                _ => l.unknown += 1,
             }
-            Some((checked, verdict, coverage, crawled, gc, uc)) => {
-                last_checked = last_checked.max(*checked);
-                if verdict == "PASS" {
-                    l.indexed += 1;
-                    total.indexed += 1;
-                } else {
-                    l.not += 1;
-                    total.not += 1;
-                    let list = reasons.entry(if coverage.is_empty() { verdict.clone() } else { coverage.clone() }).or_default();
-                    if list.len() < 300 {
-                        list.push(json!({ "path": path, "crawled": crawled, "googleCanonical": gc, "userCanonical": uc, "shown": shown.contains(path) }));
-                    }
+        }
+        let mut canonical = false;
+        if let Some((checked, verdict, coverage, crawled, gc, uc, _)) = inspection {
+            last_checked = last_checked.max(*checked);
+            if status == "notIndexed" {
+                let reason = if coverage.is_empty() { verdict } else { coverage };
+                let (count, sample) = reasons.entry(reason.clone()).or_default();
+                *count += 1;
+                if sample.len() < 60 {
+                    sample.push(json!({ "path": path, "crawled": crawled, "checked": rfc3339(*checked), "stale": stale, "shown": has_shows }));
                 }
-                if !gc.is_empty() && !uc.is_empty() && gc != uc && canonicals.len() < 200 {
+            }
+            if !gc.is_empty() && !uc.is_empty() && gc != uc {
+                canonical = true;
+                canonical_count += 1;
+                if canonicals.len() < 30 {
                     canonicals.push(json!({ "path": path, "google": gc, "user": uc }));
                 }
             }
         }
+        let filter = p.status.as_deref().unwrap_or("");
+        if p.lang.as_deref().is_some_and(|l| !l.is_empty() && l != lang)
+            || p.q.as_deref().is_some_and(|q| !path.contains(q.trim()))
+            || !match filter {
+                "" => true,
+                "stale" => stale,
+                "translation" => translation,
+                "canonical" => canonical,
+                "shown" => has_shows,
+                _ => status == filter,
+            }
+        {
+            continue;
+        }
+        matched += 1;
+        if matched > offset && items.len() < LIMIT {
+            let mut item = json!({ "path":path, "lang":lang, "status":status, "stale":stale, "translation":translation, "shown":has_shows });
+            if let Some((checked, verdict, coverage, crawled, gc, uc, fetch)) = inspection {
+                item["checked"] = json!(rfc3339(*checked));
+                item["crawled"] = json!(crawled);
+                item["coverage"] = json!(coverage);
+                item["verdict"] = json!(verdict);
+                item["googleCanonical"] = json!(gc);
+                item["userCanonical"] = json!(uc);
+                if status == "error" {
+                    item["error"] = json!(fetch);
+                }
+            }
+            items.push(item);
+        }
     }
-    let mut langs: Vec<(String, L)> = langs.into_iter().collect();
+    let mut langs: Vec<_> = langs.into_iter().collect();
     langs.sort_by(|a, b| b.1.indexed.cmp(&a.1.indexed).then(a.0.cmp(&b.0)));
-    let mut reasons: Vec<(String, Vec<Value>)> = reasons.into_iter().collect();
-    reasons.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-    let lj = |l: &L| json!({ "pages": l.pages, "indexed": l.indexed, "notIndexed": l.not, "unchecked": l.unchecked, "shown": l.shown });
+    let mut reasons: Vec<_> = reasons.into_iter().collect();
+    reasons.sort_by(|(a, (x, _)), (b, (y, _))| y.cmp(x).then(a.cmp(b)));
     Ok(json!({
-        "connected": true,
-        "totals": lj(&total),
-        "langs": langs.iter().map(|(code, l)| { let mut v = lj(l); v["lang"] = json!(code); v }).collect::<Vec<_>>(),
-        "reasons": reasons.into_iter().map(|(r, items)| json!({ "coverage": r, "count": items.len(), "items": items })).collect::<Vec<_>>(),
-        "canonicals": canonicals,
-        "sitemaps": row.sitemaps,
-        "lastChecked": if last_checked > 0 { Value::from(crate::util::rfc3339(last_checked)) } else { Value::Null },
+        "connected": true, "totals": total, "items": items, "matched": matched, "limit": LIMIT,
+        "langs": langs.iter().map(|(code, l)| { let mut v = json!(l); v["lang"] = json!(code); v }).collect::<Vec<_>>(),
+        "reasons": reasons.into_iter().map(|(r, (count, items))| json!({ "coverage": r, "count": count, "items": items })).collect::<Vec<_>>(),
+        "canonicals": canonicals, "canonicalCount": canonical_count,
+        "sitemaps": row.sitemaps, "inventoryAt": inventory_at.map(rfc3339),
+        "inventoryError": inventory_error, "inspectionError": inspection_error,
+        "shownThrough": last.map(date_of),
+        "lastChecked": (last_checked > 0).then(|| rfc3339(last_checked)),
     }))
 }
 

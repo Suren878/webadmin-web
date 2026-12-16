@@ -115,7 +115,9 @@ impl Google {
         let v: Value = res.json().await.unwrap_or(Value::Null);
         let Some(tok) = v["access_token"].as_str().filter(|_| status == 200) else {
             let why = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or("");
-            return Err(gerr(status, format!("Google не принял ключ сервисного аккаунта ({status}{}{why})", if why.is_empty() { "" } else { ": " })));
+            // A 400 from the token endpoint is an authentication failure affecting
+            // every URL. Keep it separate from a 400 for an individual inspection.
+            return Err(gerr(0, format!("Google не принял ключ сервисного аккаунта ({status}{}{why})", if why.is_empty() { "" } else { ": " })));
         };
         let exp = now + v["expires_in"].as_i64().unwrap_or(3600);
         *t = Some((tok.to_owned(), exp));
