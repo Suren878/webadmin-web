@@ -778,41 +778,49 @@ pub async fn marks(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): 
     let st2 = st.clone();
     let res = blocking(move || {
         st2.db.with(|c| {
-            let dl = m.default_lang.clone();
-            let time = |col: &str| format!("CAST(strftime('%s', {col}) AS INTEGER)");
-            let sql = format!(
-                "SELECT 'publish', a.type, a.slug, ?4, {p} AS t FROM articles a WHERE a.site = ?1 AND a.published IS NOT NULL AND t >= ?2 AND t < ?3 \
-                 UNION ALL \
-                 SELECT 'translation', a.type, a.slug, r.lang, MIN({s}) AS t FROM revisions r JOIN articles a ON a.id = r.article_id \
-                   WHERE a.site = ?1 AND a.published IS NOT NULL AND r.lang != ?4 GROUP BY r.article_id, r.lang HAVING t >= ?2 AND t < ?3 \
-                 UNION ALL \
-                 SELECT 'edit', a.type, a.slug, r.lang, MIN({s}) AS t FROM revisions r JOIN articles a ON a.id = r.article_id \
-                   WHERE a.site = ?1 AND a.published IS NOT NULL AND {s} >= ?2 AND {s} < ?3 \
-                     AND r.id != (SELECT MIN(r2.id) FROM revisions r2 WHERE r2.article_id = r.article_id AND r2.lang = r.lang) \
-                   GROUP BY r.article_id, r.lang, {s} / 86400 \
-                 UNION ALL \
-                 SELECT l.what, a.type, a.slug, ?4, {l} AS t FROM article_log l JOIN articles a ON a.id = l.article_id \
-                   WHERE a.site = ?1 AND t >= ?2 AND t < ?3 \
-                 ORDER BY t",
-                p = time("a.published"),
-                s = time("r.saved"),
-                l = time("l.at"),
-            );
-            let mut stmt = c.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params![m.id, from, to, dl], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
+            // The first saved date determines translation, while the first id is excluded
+            // from edits. Keep both tests over the entire history, even for short periods.
+            // Resolve titles in the same statement, preferring the event language.
+            let mut stmt = c.prepare(
+                "WITH events(kind, article_id, lang, t) AS (
+                    SELECT 'publish', a.id, ?4, CAST(strftime('%s', a.published) AS INTEGER) AS ts
+                      FROM articles a
+                     WHERE a.site = ?1 AND a.published IS NOT NULL AND ts >= ?2 AND ts < ?3
+                    UNION ALL
+                    SELECT 'translation', r.article_id, r.lang, MIN(CAST(strftime('%s', r.saved) AS INTEGER)) AS ts
+                      FROM revisions r JOIN articles a ON a.id = r.article_id
+                     WHERE a.site = ?1 AND a.published IS NOT NULL AND r.lang != ?4
+                     GROUP BY r.article_id, r.lang HAVING ts >= ?2 AND ts < ?3
+                    UNION ALL
+                    SELECT 'edit', r.article_id, r.lang, MIN(CAST(strftime('%s', r.saved) AS INTEGER))
+                      FROM revisions r JOIN articles a ON a.id = r.article_id
+                     WHERE a.site = ?1 AND a.published IS NOT NULL
+                       AND CAST(strftime('%s', r.saved) AS INTEGER) >= ?2
+                       AND CAST(strftime('%s', r.saved) AS INTEGER) < ?3
+                       AND EXISTS (SELECT 1 FROM revisions prev
+                                    WHERE prev.article_id = r.article_id AND prev.lang = r.lang AND prev.id < r.id)
+                     GROUP BY r.article_id, r.lang, CAST(strftime('%s', r.saved) AS INTEGER) / 86400
+                    UNION ALL
+                    SELECT l.what, a.id, ?4, CAST(strftime('%s', l.at) AS INTEGER) AS ts
+                      FROM article_log l JOIN articles a ON a.id = l.article_id
+                     WHERE a.site = ?1 AND ts >= ?2 AND ts < ?3
+                 )
+                 SELECT e.kind, a.type, a.slug, e.lang, e.t,
+                        COALESCE(local.title, base.title,
+                            (SELECT title FROM texts WHERE article_id = e.article_id ORDER BY lang LIMIT 1))
+                   FROM events e JOIN articles a ON a.id = e.article_id
+                   LEFT JOIN texts local ON local.article_id = e.article_id AND local.lang = e.lang
+                   LEFT JOIN texts base ON base.article_id = e.article_id AND base.lang = ?4
+                  ORDER BY e.t",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![m.id, from, to, m.default_lang], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (kind, typ, slug, lang, t) = row?;
-                let Some(page) = m.article_path(&typ, &slug, &dl) else { continue };
-                let title: Option<String> = c
-                    .query_row(
-                        "SELECT t.title FROM texts t JOIN articles a ON a.id = t.article_id WHERE a.site = ?1 AND a.type = ?2 AND a.slug = ?3 ORDER BY t.lang = ?4 DESC, t.lang = ?5 DESC LIMIT 1",
-                        rusqlite::params![m.id, typ, slug, lang, dl],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+                let (kind, typ, slug, lang, t, title) = row?;
+                let Some(page) = m.article_path(&typ, &slug, &m.default_lang) else { continue };
                 out.push(json!({ "t": t, "kind": kind, "page": page, "lang": lang, "title": title }));
             }
             Ok(out)

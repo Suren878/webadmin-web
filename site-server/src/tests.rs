@@ -1177,6 +1177,42 @@ async fn funnel_paths_speed_and_marks() {
 }
 
 #[tokio::test]
+async fn marks_keep_history_across_the_range_and_resolve_titles() {
+    let f = fixture(true);
+    let st = &f.st;
+    let (a, b, _, _, _) = seed(st);
+    st.db.with(|c| {
+        // An older translation, two edits on one day and a translation whose
+        // text has since been removed. The end of the range is exclusive.
+        c.execute("DELETE FROM revisions WHERE article_id IN (?1, ?2)", [a, b])?;
+        for (id, lang, sec) in [
+            (a, "ru", 99), (a, "ru", 100), (a, "ru", 101), (a, "ru", 200),
+            (b, "fr", 120), (b, "en", 130), (b, "en", 150),
+        ] {
+            c.execute(
+                "INSERT INTO revisions (article_id, lang, saved, author, data)
+                 VALUES (?1, ?2, datetime(?3, 'unixepoch'), 'test', '{}')",
+                rusqlite::params![id, lang, sec],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    let v = json_of(send(st, Req::get("pdfmx.com", "/admin/api/marks?site=pdf&from=100&to=200").auth()).await).await;
+    let marks = v["marks"].as_array().unwrap();
+    assert_eq!(marks.len(), 3);
+    for (m, (kind, lang, t, title)) in marks.iter().zip([
+        ("edit", "ru", 100, "Сжать для почты"),
+        ("translation", "fr", 120, "Second"),
+        ("edit", "en", 150, "Second"),
+    ]) {
+        assert_eq!(m["kind"], kind);
+        assert_eq!(m["lang"], lang);
+        assert_eq!(m["t"], t);
+        assert_eq!(m["title"], title);
+    }
+}
+
+#[tokio::test]
 async fn visits_are_counted() {
     let f = fixture(true);
     write(&f.pdf.0, "compress-pdf/index.html", "compress");

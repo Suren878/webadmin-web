@@ -11,4 +11,6 @@ CREATE TABLE IF NOT EXISTS revisions (id INTEGER PRIMARY KEY, article_id INTEGER
 -- for the marks on the admin's charts.
 CREATE TABLE IF NOT EXISTS article_log (id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, at TEXT NOT NULL, what TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS gone (site TEXT NOT NULL, path TEXT NOT NULL, redirect TEXT, removed TEXT NOT NULL, PRIMARY KEY (site, path));
+-- Keep first-revision lookups and the chart's history scan off the full revision bodies.
+CREATE INDEX IF NOT EXISTS revisions_history ON revisions (article_id, lang, id, saved);
 CREATE INDEX IF NOT EXISTS articles_list ON articles (site, type, status, published);
