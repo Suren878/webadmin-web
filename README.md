@@ -287,3 +287,7 @@ A period never reaches past the present moment by more than a minute, and can be
 ## License
 
 AGPL-3.0-or-later. The logic of the visit counter (on the site servers) was written anew after [Betterlytics](https://github.com/betterlytics/betterlytics) (AGPL-3.0): a daily salt, visits kept in memory, one engagement message per page, sources classified when a report is built.
+
+### План работ
+
+В разделе «План работ» для каждого сайта доступны сводка поисковых показателей и целей, календарь рекомендаций, задачи по переводу и перелинковке, наблюдение за экспериментом. Админка читает готовый отчёт. Подготовка данных и запуск агентов выполняются на машине оператора. [Настройка планировщика и контрольных замеров](deploy/editorial/README.md).
