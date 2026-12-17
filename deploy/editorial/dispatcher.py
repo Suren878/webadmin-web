@@ -247,24 +247,46 @@ def launch(cfg, log, state, settings):
     marker = folder / "history" / f"{day(now)}-writer.json"
     started = False
 
+    def settings_changed(current):
+        effective = strategy.settings(cfg, current)
+        return effective["automation"] != settings or (key in PAUSABLE and effective["profile"]["paused"])
+
     def before_call(role):
         nonlocal started
         if key != role and (key, role) != ("writer", "proofreader"):
             raise RuntimeError("Unexpected model role")
         current = strategy.decisions(cfg)
-        effective = strategy.settings(cfg, current)
-        if effective["automation"] != settings or (key in PAUSABLE and effective["profile"]["paused"]):
-            raise Changed
+        revoked = settings_changed(current)
         if key == "writer":
-            brief = planner.read(marker)["id"]
-            if current.get("decisions", {}).get(brief) != state.get("decisions", {}).get(brief):
-                raise Changed
+            attempt = planner.read(marker)
+            brief = attempt["id"]
+            original = state.get("decisions", {}).get(brief, {})
+            latest = current.get("decisions", {}).get(brief, {})
+            revoked |= original != latest
+            # prepare() creates the marker and calls us under planner.run's site lock.
+            # Release only this writer's reservation here, before unwinding that lock.
+            if revoked and role == "writer" and not started:
+                ticket = attempt.get("ticket")
+                expected = dict(id=brief, site=cfg["site"], server=cfg["server"], ticket=ticket, status="started")
+                if attempt == expected and any(
+                    d.get("status") == "approved" and d.get("ticket") == ticket for d in (original, latest)
+                ):
+                    marker.unlink()
+        if revoked:
+            raise Changed
         started = True
 
     token = reviewers.BEFORE_CALL.set(before_call)
     try:
         publish_status(cfg)
-        if planner.run(cfg, key):
+        failed = planner.run(cfg, key)
+        # A pause can bypass the model hook entirely. Discovery may even return
+        # yesterday's cached error. Neither outcome is a new attempt.
+        if key in ("keyword", "competitor", "mentions") and not started and (
+            not failed or settings_changed(strategy.decisions(cfg))
+        ):
+            event.update(status="skipped", cost=0, reason="Запуск пропущен до обращения к модели.")
+        elif failed:
             event.update(status="error", reason="Агент не завершил задание. Проверьте журнал.")
         elif key in ("index", "overlap", "strategist") and planner.read(folder / "latest.json", {}).get("period") == {}:
             event.update(status="skipped", cost=0, reason="Ожидаем первую выгрузку Search Console.")

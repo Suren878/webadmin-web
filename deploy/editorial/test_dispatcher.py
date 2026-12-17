@@ -64,6 +64,8 @@ class DispatcherTests(unittest.TestCase):
         runs = d.report(cfg)
         if role:
             self.assertEqual(runs["history"][0]["status"], "running")
+        if role in ("keyword", "competitor", "mentions"):
+            reviewers.BEFORE_CALL.get()(role)
         if role == "writer":
             planner.save(Path(cfg["state"]) / "history" / f"{d.day(self.now)}-writer.json", {"status": "ok"})
         plan = dict(site=cfg["site"], server=cfg["server"], runs=runs, inputsHash=platform_data.inputs_hash(cfg))
@@ -294,25 +296,124 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(plan["runs"], d.report(self.config))
         self.assertEqual(plan["runs"]["history"][0]["status"], "ok")
 
-    def test_planner_integration_mentions_and_missing_gsc(self):
+    def use_planner(self, *answers):
+        # Exercise the real BEFORE_CALL hook. Only the external process and the site corpus are fake.
+        replies = iter(answers)
+
+        def reply(cmd, **kwargs):
+            path = Path(cmd[cmd.index("--output-last-message") + 1])
+            path.write_text(json.dumps(next(replies)))
+            stderr = f"model: {reviewers.MODEL}\nreasoning effort: {reviewers.EFFORT}"
+            return subprocess.CompletedProcess(cmd, 0, stderr=stderr)
+
         self.runner.side_effect = self.planner_run
         self.config.update(origin="https://example.org", language="en", type="tips", goalEvent="done")
         self.settings["questions"] = ["What works?"]
+        self.enterContext(patch("planner.corpus", return_value=({}, {}, [])))
+        return self.enterContext(patch("reviewers.subprocess.run", side_effect=reply))
+
+    def test_planner_integration_mentions_and_missing_gsc(self):
+        invoke = self.use_planner({"answers": [{"number": 1, "answer": "A test."}]})
         self.request("mentions", 1)
-        with (
-            patch("planner.corpus", return_value=({}, {}, [])),
-            patch("reviewers.subprocess.run", side_effect=AssertionError("External call forbidden")),
-            patch("reviewers.invoke", return_value={"answers": [{"number": 1, "answer": "A test."}]}) as invoke,
-        ):
-            self.tick()
-            self.request("index", 2)
-            self.tick()
-            invoke.assert_called_once()
+        self.tick()
+        self.request("index", 2)
+        self.tick()
+        invoke.assert_called_once()
         plan = planner.read(strategy.in_admin(self.config, ".json"))
         self.assertEqual(plan["mentions"]["answers"][0]["answer"], "A test.")
         self.assertEqual(plan["runs"]["today"], 1)
         self.assertEqual(plan["runs"]["history"][0]["status"], "skipped")
         self.assertEqual(plan["runs"]["history"][1]["status"], "ok")
+
+    def test_pause_after_reservation_allows_new_request_after_resume(self):
+        ideas = {"summary": "test", "items": []}
+        planner.save(self.folder / "keyword.json", dict(ideas, status="error", at=self.now - 86400))
+        invoke = self.use_planner(ideas, ideas, {"answers": [{"number": 1, "answer": "A test."}]})
+
+        def pause(cfg, role=None):
+            if role:
+                self.edits(**strategy.decisions(cfg), profile={"paused": True})
+            return self.planner_run(cfg, role)
+
+        for i, role in enumerate(("keyword", "competitor", "mentions")):
+            with self.subTest(role=role):
+                self.runner.side_effect = pause
+                self.request(role, 2 * i + 1)
+                self.tick()
+                runs = d.report(self.config)
+                event = runs["history"][0]
+                self.assertEqual((event["role"], event["status"], event["cost"]), (role, "skipped", 0))
+                self.assertEqual((runs["today"], invoke.call_count), (i, i))
+
+                self.runner.side_effect = self.planner_run
+                self.request(role, 2 * i + 2, profile={"paused": False})
+                self.tick()
+                runs = d.report(self.config)
+                self.assertEqual(runs["history"][0]["status"], "ok")
+                self.assertEqual((runs["today"], invoke.call_count), (i + 1, i + 1))
+
+    def test_writer_releases_only_unstarted_reservation_and_can_retry(self):
+        draft = dict(slug="verify-portrait", h1="Portrait", description="Check", lead="Start", body="word " * 100, faq=[])
+        invoke = self.use_planner(draft, {"accept": True})
+        today = str(d.day(self.now))
+        brief = strategy.keyword_id("verify portrait")
+        decisions = {brief: {"status": "approved", "ticket": 1, "date": today}}
+        idea = dict(id=brief, date=today, title="Verify a portrait", keyword="verify portrait",
+                    detail="Check the author", evidence=["https://docs.example.com/photo"])
+        planner.save(self.folder / "ideas.json", [idea])
+        marker = self.folder / "history" / f"{today}-writer.json"
+        updated = dict(self.settings, monthlyBudget=1)
+        compose = strategy.compose
+
+        def change_budget(cfg, task, data):
+            self.assertEqual(planner.read(marker)["status"], "started")
+            self.edits(**strategy.decisions(cfg), automation=updated)
+            return compose(cfg, task, data)
+
+        unlink = Path.unlink
+
+        def check_lock(path, *args, **kwargs):
+            if path == marker:
+                with (self.folder / "lock").open("a") as probe, self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return unlink(path, *args, **kwargs)
+
+        self.request("writer", 1, decisions=decisions)
+        with patch("strategy.compose", side_effect=change_budget), patch.object(Path, "unlink", check_lock):
+            self.tick()
+        invoke.assert_not_called()
+        runs = d.report(self.config)
+        self.assertEqual((runs["history"][0]["status"], runs["draftsToday"], runs["spent"]), ("skipped", 0, 0))
+        self.assertFalse(marker.exists())
+
+        self.request("writer", 2, decisions=decisions, automation=updated)
+        self.tick()
+        self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(planner.read(marker)["status"], "ok")
+        runs = d.report(self.config)
+        self.assertEqual((runs["history"][0]["status"], runs["draftsToday"], runs["spent"]), ("ok", 1, 0.1))
+
+    def test_writer_cancellation_cannot_clear_another_ticket(self):
+        brief = "a" * 20
+        today = str(d.day(self.now))
+        marker = self.folder / "history" / f"{today}-writer.json"
+        other = dict(id=brief, server=1, site="alpha", ticket=2, status="started")
+        planner.save(self.folder / "ideas.json", [{"id": brief}])
+        self.request("writer", 1, decisions={brief: {"status": "approved", "ticket": 1, "date": today}})
+
+        def cancel(cfg, role=None):
+            if role:
+                with (self.folder / "lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    planner.save(marker, other)
+                    self.edits(**strategy.decisions(cfg), profile={"paused": True})
+                    reviewers.BEFORE_CALL.get()(role)
+            return self.run_plan(cfg, role)
+
+        self.runner.side_effect = cancel
+        self.tick()
+        self.assertEqual(planner.read(marker), other)
+        self.assertEqual(d.report(self.config)["draftsToday"], 0)
 
     def test_pause_between_reservation_and_first_external_call(self):
         self.request("editor", 1)
@@ -348,7 +449,10 @@ class DispatcherTests(unittest.TestCase):
         with patch("reviewers.subprocess.run") as invoke:
             self.tick(expected=1)
             invoke.assert_not_called()
-        self.assertEqual(d.report(self.config)["draftsToday"], 1)
+        marker = self.folder / "history" / f"{d.day(self.now)}-writer.json"
+        self.assertEqual(planner.read(marker)["status"], "started")
+        runs = d.report(self.config)
+        self.assertEqual((runs["history"][0]["status"], runs["draftsToday"], runs["spent"]), ("error", 1, 0.1))
 
     def test_invalid_site_does_not_block_others(self):
         self.request("index", 1)
