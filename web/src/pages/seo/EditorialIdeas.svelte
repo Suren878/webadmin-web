@@ -135,6 +135,9 @@
 									<span>Клики {num(task.clicks)}</span>
 									<span>Позиция {position(task.position)}</span>
 								</div>
+								<div class="muted">Данные Search Console по совпадению с запросом существующей страницы за 28 дней.</div>
+							{:else}
+								<div class="muted">По этому запросу нет сопоставимых данных Search Console. Спрос пока не подтверждён.</div>
 							{/if}
 							{#if task.detail}<div class="detail">{task.detail}</div>{/if}
 							{#if task.source}<div class="muted">{task.source}</div>{/if}

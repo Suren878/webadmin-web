@@ -58,7 +58,9 @@
 
 	async function load() {
 		try {
-			fill(await serverApi(site.serverId, `articles/${id}`));
+			const result = await serverApi(site.serverId, `articles/${id}`);
+			if (result.article?.site !== site.id) throw new Error('Статья относится к другому проекту.');
+			fill(result);
 			error = '';
 		} catch (e) {
 			error = e.message;

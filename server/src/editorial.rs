@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Shared, gsc,
+    Shared, gsc, servers,
     util::{blocking, error, json_ok, parse},
 };
 
@@ -315,10 +315,52 @@ pub async fn edit(
     Path((server, site)): Path<(i64, String)>,
     body: Bytes,
 ) -> Response {
-    match parse(&body) {
-        Ok(change) => handle(st, server, site, Request::Update(change)).await,
-        Err(r) => r,
+    let change: Change = match parse(&body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if change.status.as_deref() == Some("drafted") {
+        let Some(id) = change.article.filter(|id| *id > 0) else {
+            return error(StatusCode::BAD_REQUEST, "Не указан номер черновика");
+        };
+        // One site server can host several projects. Only link the actual draft
+        // returned by that server, never trust an article number from a browser.
+        let s = match servers::find(&st, server).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let res = servers::call(
+            &st,
+            &s,
+            axum::http::Method::GET,
+            &format!("articles/{id}"),
+            "editorial",
+            None,
+        )
+        .await;
+        match res {
+            Ok((code, _, bytes)) if code.is_success() => {
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let a = &v["article"];
+                if a["id"] != id || a["site"] != site || a["status"] != "draft" {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Указанная статья не является черновиком этого проекта",
+                    );
+                }
+            }
+            Ok((StatusCode::NOT_FOUND, _, _)) => {
+                return error(StatusCode::NOT_FOUND, "Черновик не найден");
+            }
+            _ => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "Не удалось проверить сохранённый черновик",
+                );
+            }
+        }
     }
+    handle(st, server, site, Request::Update(change)).await
 }
 
 pub async fn draft(

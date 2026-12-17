@@ -819,7 +819,21 @@ async fn editorial_changes_are_private_durable_and_versioned() {
         assert_eq!(res.status(),status);
         if status == StatusCode::OK { assert_eq!(json_of(res).await["body"],"Text"); }
     }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cms = Router::new().route("/admin/api/articles/{id}", get(|h: HeaderMap, axum::extract::Path(id): axum::extract::Path<i64>| async move {
+        assert!(authed(&h));
+        if id > 123 { return StatusCode::NOT_FOUND.into_response(); }
+        Json(json!({"article":{"id":id,"site":if id==121 {"other"} else {"news"},"status":if id==122 {"published"} else {"draft"}}})).into_response()
+    }));
+    tokio::spawn(async move { axum::serve(listener, cms).await.unwrap() });
+    st.db.with(|c| c.execute("INSERT INTO servers (id,name,url,key,created) VALUES (4,'Demo',?1,?2,'2026-01-01')",rusqlite::params![format!("http://{addr}"),KEY])).unwrap();
     let link = json!({"id":id,"revision":updated["revision"],"date":"2026-02-28","status":"drafted","article":123});
+    for (article,status) in [(121,StatusCode::BAD_REQUEST),(122,StatusCode::BAD_REQUEST),(124,StatusCode::NOT_FOUND)] {
+        let mut bad = link.clone();
+        bad["article"] = json!(article);
+        assert_eq!(call(&st,Method::POST,path,Some(bad),true).await.status(),status);
+    }
     let done = json_of(call(&st, Method::POST, path, Some(link), true).await).await;
     assert_eq!(done["tasks"][0]["article"],123);
     assert_eq!(call(&st, Method::GET, &draft, None, true).await.status(),StatusCode::NOT_FOUND);

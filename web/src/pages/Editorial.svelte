@@ -196,7 +196,11 @@
 		</div>
 		<div class="search muted num">
 			<div class="line">
-				{#if plan.period?.from && plan.period?.to}<span>{day(plan.period.from)} — {day(plan.period.to)} · UTC</span>{/if}
+				{#if plan.period?.from && plan.period?.to}
+					<span>{day(plan.period.from)} — {day(plan.period.to)} · UTC</span>
+				{:else if strategy}
+					<span>Ожидаем первую выгрузку Search Console. Сравнение показателей пока недоступно.</span>
+				{/if}
 				<a class="link" href={seo}>Поиск Google →</a>
 				<span>Показы <b>{num(m.impressions)}</b></span>
 				<span>Клики <b>{num(m.clicks)}</b></span>
@@ -209,7 +213,7 @@
 		</div>
 
 		{#if strategy && plan.strategy}
-			<EditorialStrategy strategy={plan.strategy} {pageLink} {day} />
+			<EditorialStrategy hasPeriod={!!plan.period?.to} strategy={plan.strategy} {pageLink} {day} />
 		{/if}
 
 		{#if agents.length || profile}

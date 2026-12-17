@@ -119,10 +119,23 @@ def graph(originals, origin):
 
 def google(cfg, pages):
     key = str(cfg["server"]) + "/" + cfg["site"]
-    with db(Path(cfg["admin"]) / "search.sqlite") as c:
+    search_file = Path(cfg["admin"]) / "search.sqlite"
+
+    def unavailable():
+        # A new project can propose briefs from public sources before the first sync.
+        # Existing pilots must never advance without their required measurements.
+        if cfg.get("strategy") and not cfg.get("pairs"):
+            return {}, {}, None, None
+        raise ValueError("Missing site or no final GSC data")
+
+    if not search_file.exists():
+        return unavailable()
+    with db(search_file) as c:
         site = c.execute("SELECT origin,final,pages FROM sites WHERE site=?", (key,)).fetchone()
-        if not site or site["origin"].rstrip("/") != cfg["origin"] or site["final"] is None:
-            raise ValueError("Missing site, origin mismatch or no final GSC data")
+        if site and site["origin"].rstrip("/") != cfg["origin"]:
+            raise ValueError("GSC site origin mismatch")
+        if not site or site["final"] is None:
+            return unavailable()
         end = site["final"]
         inspections = {
             r["page"]: dict(r)
@@ -180,7 +193,7 @@ def snapshot(cfg):
     pages, originals, stale = corpus(cfg)
     links, repeats = graph(originals, cfg["origin"])
     inspections, search, end, inventory = google(cfg, pages)
-    outcomes_by_url = outcomes(cfg, pages, end)
+    outcomes_by_url = outcomes(cfg, pages, end) if end is not None else {}
     states = {p: status(inspections.get(p)) for p in pages}
     counts = Counter(states.values())
     metrics = {k: counts[k] for k in LABELS}
@@ -196,20 +209,24 @@ def snapshot(cfg):
         goals=sum(r["goals"] for r in outcomes_by_url.values()),
         goalEvent=cfg["goalEvent"],
     )
+    if end is None:
+        metrics.update(impressions=None, clicks=None, sessions=None, goals=None, indexed=None)
     return {
         "pages": pages,
         "samples": {p: o["body"][:1600] for p, o in originals.items()},
         "titles": {p: o["title"] for p, o in originals.items()},
         "links": links,
         "repeats": repeats,
-        "missing": sorted(pages.keys() - inventory),
+        "missing": sorted(pages.keys() - inventory) if inventory is not None else [],
         "stale": stale,
         "inspections": inspections,
         "states": states,
         "search": search,
         "outcomes": outcomes_by_url,
         "metrics": metrics,
-        "period": {"from": str(EPOCH + timedelta(days=end - 27)), "to": str(EPOCH + timedelta(days=end))},
+        "period": {"from": str(EPOCH + timedelta(days=end - 27)), "to": str(EPOCH + timedelta(days=end))}
+        if end is not None
+        else {},
     }
 
 
@@ -453,6 +470,18 @@ def run(cfg, role=None, baseline=False, publish=True):
         failure = False
         if cfg.get("agents"):
             for key, (name, _) in ROLES.items():
+                if key == "index" and not data["period"]:
+                    plan["agents"].append(
+                        dict(
+                            name=name,
+                            model=MODEL,
+                            effort=EFFORT,
+                            status="pending",
+                            at=0,
+                            summary="Ожидаем первую выгрузку Search Console.",
+                        )
+                    )
+                    continue
                 path = folder / (key + ".json")
                 result = read(
                     path,

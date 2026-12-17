@@ -1,7 +1,7 @@
 <script>
 	import { num } from '../../lib/format.js';
 
-	let { strategy, day, pageLink } = $props();
+	let { strategy, day, pageLink, hasPeriod = true } = $props();
 
 	const groups = [
 		['impact', 'После правок', 'Сравниваем равные периоды до и после правки без дня изменения. На показатели могли повлиять и другие факторы.', 'Пока нет правок с достаточными данными за 7, 14, 30 или 90 дней до и после изменения.'],
@@ -26,7 +26,7 @@
 				</button>
 			{/each}
 		</div>
-		<p class="muted">{rows.length ? group[2] : group[3]}</p>
+		<p class="muted">{!hasPeriod && group[0] !== 'clusters' ? 'Пока нет завершённого периода Search Console.' : rows.length ? group[2] : group[3]}</p>
 		{#each rows.slice(0, limit) as row}
 			<div class="line item">
 				{@render pageLink(row.path)}

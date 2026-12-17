@@ -154,3 +154,31 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(tasks), 30)
         self.assertEqual(len({t["date"] for t in tasks}), 30)
         self.assertEqual(s.keyword_id(" How to Verify PORTRAIT? "), self.id)
+
+    def test_discovery_before_first_gsc_sync_without_advancing_pilot(self):
+        self.cfg["goalEvent"] = "done"
+        self.save({})
+        import sqlite3
+
+        connection = sqlite3.connect(self.root / "search.sqlite")
+        with connection:
+            connection.executescript("""
+                CREATE TABLE sites (site TEXT,origin TEXT,final INTEGER,pages TEXT);
+                INSERT INTO sites VALUES ('1/demo','https://example.org',NULL,'[]');
+            """)
+        connection.close()
+        result = dict(self.result, status="ok", model="test", effort="", summary="ok", at=int(s.time.time()))
+        with (
+            patch("planner.corpus", return_value=({}, {}, [])),
+            patch("discovery.discover", return_value=result) as run,
+        ):
+            self.assertEqual(planner.run(self.cfg, "keyword", publish=False), 0)
+            run.assert_called_once()
+            plan = planner.read(self.root / "latest.json")
+            self.assertFalse(plan["period"])
+            self.assertIsNone(plan["metrics"]["impressions"])
+            self.assertEqual([r["action"] for r in plan["tasks"]], ["write"])
+            with self.assertRaises(ValueError):
+                planner.snapshot(dict(self.cfg, pairs=[{"src": "sample"}]))
+            with self.assertRaises(ValueError):
+                planner.snapshot(dict(self.cfg, origin="https://other.example.org"))

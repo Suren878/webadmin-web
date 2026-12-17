@@ -228,6 +228,18 @@ def build(cfg, role, data, locked, today, plan, tasks, publish):
     failure = False
     ideas = []
     for key in ROLES:
+        if key in ("overlap", "strategist") and not data.get("period"):
+            plan["agents"].append(
+                {
+                    "name": ROLES[key][0],
+                    "model": "Локальные правила",
+                    "effort": "",
+                    "status": "pending",
+                    "at": 0,
+                    "summary": "Ожидаем первую выгрузку Search Console.",
+                }
+            )
+            continue
         result = role_result(cfg, key, role, data, locked, today)
         plan["agents"].append({k: v for k, v in result.items() if k != "items"})
         if result["status"] != "ok":
@@ -239,7 +251,16 @@ def build(cfg, role, data, locked, today, plan, tasks, publish):
             if not cfg["profile"]["paused"]:
                 ideas.append(result)
             continue
+        # Weekly decisions are cached. Refresh the underlying facts on every snapshot.
+        current = signals.analyze(cfg, key, data, locked, today, limit=30)
+        plan["agents"][-1]["summary"] = current["summary"]
+        candidates = {(r["path"], r["related"], r["title"]): r for r in current["items"]}
         for item in result["items"]:
+            fresh = candidates.get((item["path"], item["related"], item["title"]))
+            if not fresh:
+                continue
+            if not item["detail"].startswith(fresh["detail"]):
+                item = fresh
             p, related = item["path"], item.get("related", "")
             if (
                 any(u and (u in locked or u not in data["titles"]) for u in (p, related))
