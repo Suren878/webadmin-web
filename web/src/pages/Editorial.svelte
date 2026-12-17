@@ -193,9 +193,9 @@
 					<span class="muted">Расписание</span>
 					<b><span class="dot" class:ok={plan.automation.enabled} class:warn={!plan.automation.enabled}></span>
 						{plan.automation.enabled ? 'Включено' : 'Пауза'}</b>
-					<span class="muted">Активных ролей · {Object.values(plan.automation.roles).filter(r=>r.enabled).length}</span>
+					<span class="muted">По расписанию · {Object.values(plan.automation.roles).filter(r=>r.enabled).length}</span>
 				</a>
-				<a href={path('queries')}><span class="muted">Запросы Google</span><strong>{num(m.clicks)}</strong><span class="muted">Кликов за 28 дней</span></a>
+				<a href={path('queries')}><span class="muted">Запросы Google</span><strong>{num(plan.insights?.queries?.rows?.filter(r=>r.current?.impressions).length)}</strong><span class="muted">Фраз с показами в отчёте за 28 дней</span></a>
 				<a href={path('map')}><span class="muted">Карта статей</span><strong>{num(m.originals)}</strong><span class="muted">Связей · {num(m.edges)}</span></a>
 				<a href={path('mentions')}><span class="muted">Ответы ИИ</span><strong>{(plan.mentions?.answers?.length ?? 0)+(plan.observations?.length ?? 0)}</strong><span class="muted">Сохранено для анализа</span></a>
 			</div>

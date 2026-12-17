@@ -9,6 +9,7 @@ import time
 from datetime import date
 from pathlib import Path
 
+import discovery
 import reviewers
 
 
@@ -69,7 +70,7 @@ def mentions(cfg, role, today, plan):
     if (role=="mentions" and questions and settings["enabled"] and not cfg["profile"].get("paused")
             and (result["status"]!="ok" or date.fromtimestamp(result["at"])!=today)):
         try:
-            if len(questions)>10 or not all(isinstance(q,str) and 1<=len(q)<=240 and "@" not in q and "://" not in q for q in questions):
+            if len(questions)>10 or not all(isinstance(q,str) and 1<=len(q)<=240 and not discovery.SENSITIVE.search(q) for q in questions):
                 raise ValueError("Invalid public questions")
             rows=probe(questions,today)
             result={"at":int(time.time()),"status":"ok","answers":rows}

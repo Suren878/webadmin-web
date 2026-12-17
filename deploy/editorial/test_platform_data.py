@@ -64,6 +64,8 @@ class PlatformTests(unittest.TestCase):
         self.assertFalse(platform_data.mentions(self.cfg, "mentions", today, {}))
         self.cfg["automation"]["enabled"] = True
         self.assertFalse(platform_data.mentions(self.cfg, None, today, {}))
+        self.cfg["automation"]["questions"] = ["What does /etc/example mean?"]
+        self.assertTrue(platform_data.mentions(self.cfg, "mentions", today, {}))
         invoke.assert_not_called()
         self.cfg["automation"]["questions"] = [f"Question {i}?" for i in range(10)]
         invoke.return_value = {"answers": [{"number": 1, "answer": "Only one out of three"}]}

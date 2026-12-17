@@ -20,6 +20,7 @@
 	];
 	const weekdays = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
 	const events = { running:'Выполняется', error:'Ошибка', skipped:'Пропущено', ok:'Готово' };
+	const berlin = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Berlin'});
 	const formatMoney = new Intl.NumberFormat('ru-RU',{style:'currency',currency:'EUR'});
 	const price = (amount) => formatMoney.format(amount);
 	const current = $derived(plan.automation);
@@ -27,10 +28,14 @@
 	const history = $derived(journal.history ?? []);
 	const pending = $derived(new Set([...(plan.requested ?? []), ...(journal.pending ?? []), ...history.filter(h=>h.status==='running').map(h=>h.role)]));
 	const name = (id) => roles.find(r=>r[0]===id)?.[1] ?? id;
-	const last = (id,i) => history.find(h=>h.role===id) ?? (i===-2 ? plan.mentions : plan.agents?.[i]);
+	const cached = (i) => i===-2 ? plan.mentions : plan.agents?.[i];
+	const last = (id,i) => history.find(h=>h.role===id) ?? cached(i);
+	let today = $state(berlin.format(Date.now()));
+	const done = (event) => event?.status==='ok' && !!event.at && berlin.format(event.at*1000)===today;
+	const complete = (id) => done(cached(roles.find(r=>r[0]===id)?.[3])) || history.some(h=>h.role===id && done(h));
 	const when = (timer) => timer.days.length === 7 ? 'Каждый день' : weekdays.filter((_,i)=>timer.days.includes(i+1)).join(' · ');
 	const isPaused = (id) => !current.enabled || (plan.profile?.paused && ['keyword','competitor','writer','mentions'].includes(id));
-	const canRun = (id) => !loading && !pending.has(id) && !isPaused(id) && current.dailyLimit>0 &&
+	const canRun = (id) => !loading && !pending.has(id) && !complete(id) && !isPaused(id) && current.dailyLimit>0 &&
 		(id!=='writer' || current.draftLimit>0) && (id!=='mentions'||current.questions.length);
 	let editing = $state(null);
 	let original = $state('');
@@ -44,7 +49,12 @@
 	const visible = $derived(filter ? history.filter(h=>h.role===filter) : history);
 	onMount(() => {
 		const stop = beforeLeave(()=>!!dirty);
-		const timer=setInterval(()=>{if(!document.hidden && !editing && !confirmRole && pending.size) reload()},30000);
+		const timer=setInterval(()=>{
+			if(document.hidden)return;
+			const day=berlin.format(Date.now());
+			if(!editing && !confirmRole && (pending.size || today!==day)) reload();
+			today=day;
+		},30000);
 		return ()=>{stop();clearInterval(timer)};
 	});
 	function start(){
@@ -139,7 +149,7 @@
 								<span class="muted">{latest?.reason || latest?.model || (latest ? events[latest.status] : '')}</span>
 							</div>
 							{#if isAdmin()}
-								<button type="button" class="btn small" onclick={()=>confirmRole=id} disabled={!canRun(id)} aria-label={'Запустить · '+title}>Запустить</button>
+								<button type="button" class="btn small" onclick={()=>confirmRole=id} disabled={!canRun(id)} aria-label={(complete(id)?'Готово сегодня · ':'Запустить · ')+title}>{complete(id)?'Готово сегодня':'Запустить'}</button>
 							{/if}
 						{/if}
 					</div>

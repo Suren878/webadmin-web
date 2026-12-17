@@ -27,7 +27,7 @@
 	let layout=$state(0);
 	const slug=$derived(title.toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,55).replace(/^-|-$/g,'') || 'cover');
 	const filename=$derived(slug+'-'+hash(title+theme+layout).toString(36)+'.webp');
-	const alt=$derived((description.trim() || title.trim()).replace(/[\[\]\\]/g,'').slice(0,ALT_MAX));
+	const alt=$derived((description.trim() || title.trim()).replace(/[\[\]\\]/g,'').replace(/\s+/g,' ').trim().slice(0,ALT_MAX));
 	const markdown=$derived('!['+alt+'](/images/'+filename+')');
 	function hash(text){
 		let n=0;
