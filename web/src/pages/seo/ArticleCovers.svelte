@@ -1,4 +1,5 @@
 <script>
+	import { untrack } from 'svelte';
 	import { query } from '../../lib/router.svelte.js';
 	import { toast } from '../../lib/state.svelte.js';
 	import { ALT_MAX, IMAGE_BYTES_MAX, COVER_WIDTH_MIN } from '../../../../kit/src/seo-lint.js';
@@ -37,13 +38,14 @@
 		key=id;
 		title=(ideas.find(t=>t.id===id) ?? pages.find(n=>n.path===id))?.title?.slice(0,160) ?? '';
 		description='';
-		theme=hash(title)%palettes.length;
-		layout=hash(title)%layouts.length;
+		const pattern=hash(title);
+		theme=pattern%palettes.length;
+		layout=pattern%layouts.length;
 	}
 	$effect.pre(()=>{
-		if(!canvas)return;
+		// Only navigation sets the initial article. Edits and refreshed plans keep the user's selection.
 		const id=query().get('idea');
-		select(ideas.find(t=>t.id===id)?.id ?? ideas[0]?.id ?? pages[0]?.path ?? '');
+		untrack(()=>select(ideas.find(t=>t.id===id)?.id ?? ideas[0]?.id ?? pages[0]?.path ?? ''));
 	});
 	function draw(ctx,text,brand,style,variant){
 		const [,bg,ink,accent]=style;
@@ -159,7 +161,7 @@
 				{/each}
 			</div>
 			<label class="field"><span class="label">Описание изображения</span>
-				<input class="input" placeholder={title} bind:value={description} maxlength={ALT_MAX}/>
+				<input class="input" placeholder="По умолчанию — надпись" bind:value={description} maxlength={ALT_MAX}/>
 			</label>
 		</div>
 		<div class="stack">
@@ -179,6 +181,7 @@
 	.panel {container-type:inline-size}
 	.grid {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:24px;font-size:13px}
 	.stack {display:flex;flex-direction:column;gap:14px;min-width:0}
+	.field {grid-template-columns:minmax(0,1fr);overflow:clip}
 	.field,.select,.input,.textarea {max-width:100%;min-width:0}
 	canvas {width:100%;height:auto;border-radius:12px}
 	.line,.swatches {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
