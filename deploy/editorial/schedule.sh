@@ -20,7 +20,7 @@ case "$1" in
       python3 -B checkpoints.py "$config" "${EDITORIAL_CONTAINER:?missing operator container}"
     done
     ;;
-  index|editor|research)
+  index|editor|research|keyword|competitor|architect|overlap|strategist|writer)
     python3 -B planner.py "$configs/${2:?site}.json" --role "$1"
     ;;
   *) exit 2 ;;

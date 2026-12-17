@@ -413,6 +413,12 @@ def run(cfg, role=None, baseline=False, publish=True):
     today = date.today()
     with (folder / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if cfg.get("strategy"):
+            import strategy
+
+            cfg = strategy.settings(cfg, strategy.decisions(cfg))
+        elif role in ("keyword", "competitor", "architect", "overlap", "strategist", "writer"):
+            raise ValueError("Enable strategy in the site configuration first")
         data = snapshot(cfg)
         if baseline:
             capture_baseline(cfg["pairs"], data, folder / "baseline.json", today)
@@ -538,13 +544,18 @@ def run(cfg, role=None, baseline=False, publish=True):
                             r["target"],
                         )
                     )
+        if cfg.get("strategy") and cfg.get("agents"):
+            failure |= strategy.build(cfg, role, data, locked, today, plan, tasks, publish)
         previous = read(folder / "latest.json", {})
         earlier = {t["id"]: t["date"] for t in previous.get("tasks", [])}
         unique = {}
         for task in tasks:
-            task["date"] = earlier.get(task["id"], task["date"])
+            if task["action"] != "write":
+                task["date"] = earlier.get(task["id"], task["date"])
             unique[task["id"]] = task
-        plan["tasks"] = sorted(unique.values(), key=lambda t: (t["priority"], t["date"], t["id"]))[:250]
+        ordered = sorted(unique.values(), key=lambda t: (t["priority"], t["date"], t["id"]))
+        # A burst of indexing errors must not evict an approved brief from the editor.
+        plan["tasks"] = [t for i, t in enumerate(ordered) if i < 250 or t["action"] == "write"]
         plan["generatedAt"] = int(time.time())
         save(folder / "latest.json", plan)
         save(
@@ -554,6 +565,7 @@ def run(cfg, role=None, baseline=False, publish=True):
                 "period": data["period"],
                 "at": plan["generatedAt"],
                 "pages": data["pages"],
+                "tasks": [{k: t[k] for k in ("id", "path", "action")} for t in plan["tasks"]],
                 "states": data["states"],
                 "search": data["search"],
                 "outcomes": data["outcomes"],
@@ -577,7 +589,20 @@ def run(cfg, role=None, baseline=False, publish=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
-    parser.add_argument("--role", choices=["index", "editor", "research"])
+    parser.add_argument(
+        "--role",
+        choices=[
+            "index",
+            "editor",
+            "research",
+            "keyword",
+            "competitor",
+            "architect",
+            "overlap",
+            "strategist",
+            "writer",
+        ],
+    )
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--no-publish", action="store_true")
     args = parser.parse_args()

@@ -762,3 +762,67 @@ async fn editorial_is_private_bounded_and_site_scoped() {
     drop(st);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn editorial_changes_are_private_durable_and_versioned() {
+    let dir = test_dir("strategy");
+    let file = dir.join("editorial/4-news.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = db::Db::open(&dir.join("admin.sqlite")).unwrap();
+    let st = Arc::new(AppState { db, ..Arc::into_inner(state()).unwrap() });
+    let path = "/api/editorial/4/news";
+    let id = "fedcba0123456789abcd";
+    let draft = format!("{path}/draft/{id}");
+    let mut plan = json!({"server":4,"site":"news","available":true,"metrics":{},"strategyEnabled":true,
+        "calendar":{"from":"2026-02-01","to":"2026-03-02"},"generatedAt":1,"articleType":"tips",
+        "tasks":[{"id":id,"action":"write","title":"Photo caption","keyword":"photo metadata","date":"2026-02-15","status":"pending"},
+                 {"id":"00000000000000000000","action":"review"}],"agents":[]});
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let rev = json_of(call(&st, Method::GET, path, None, true).await).await["revision"].clone();
+    let approve = json!({"id":id,"revision":rev,"date":"2026-02-28","reason":"","status":"approved"});
+    assert_eq!(call(&st, Method::POST, path, Some(approve.clone()), false).await.status(), StatusCode::UNAUTHORIZED);
+    for (url,method,admin,origin) in [(path,"POST",false,"localhost"),(path,"POST",true,"elsewhere"),(&draft,"GET",false,"localhost")] {
+        let session = st.auth.test_session_as(2,admin);
+        let req = Request::builder().method(method).uri(url).header(header::HOST, "localhost").header(header::ORIGIN,format!("http://{origin}"))
+            .header(header::COOKIE,format!("admin={session}")).body(Body::from(approve.to_string())).unwrap();
+        assert_eq!(router(st.clone()).oneshot(req).await.unwrap().status(),StatusCode::FORBIDDEN);
+    }
+    assert_eq!(call(&st, Method::GET, &draft, None, true).await.status(), StatusCode::NOT_FOUND);
+    for (field,val) in [("id","00000000000000000000"),("date","2026-02-29"),("date","2026-03-03"),("status","drafted"),("status","published")] {
+        let mut bad = approve.clone();
+        bad[field] = json!(val);
+        assert_eq!(call(&st, Method::POST, path, Some(bad), true).await.status(),StatusCode::BAD_REQUEST);
+    }
+    let ok = json_of(call(&st, Method::POST, path, Some(approve.clone()), true).await).await;
+    assert_eq!(ok["tasks"][0]["status"],"approved");
+    assert_eq!(call(&st, Method::POST, path, Some(approve), true).await.status(),StatusCode::CONFLICT);
+    let initial = json_of(call(&st, Method::GET, &draft, None, true).await).await;
+    assert_eq!(initial["keywords"],"photo metadata");
+    assert_eq!(initial["type"],"tips");
+    let profile = json!({"audience":"a","goal":"b","facts":["f"],"avoid":["no promises"],"voice":"plain","paused":true});
+    let save = json!({"revision":ok["revision"],"profile":profile});
+    let mut bad = save.clone();
+    bad["profile"]["state"]=json!("/etc");
+    assert_eq!(call(&st, Method::POST, path, Some(bad), true).await.status(),StatusCode::BAD_REQUEST);
+    assert_eq!(call(&st, Method::POST, path, Some(save), true).await.status(),StatusCode::OK);
+    plan["generatedAt"] = json!(2);
+    plan["tasks"][0]["draftTicket"] = json!(1);
+    plan["tasks"][0]["draftReady"] = json!(true);
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let updated = json_of(call(&st, Method::GET, path, None, true).await).await;
+    assert_eq!(updated["tasks"][0]["date"],"2026-02-28");
+    assert_eq!(updated["profile"],profile);
+    let proposal = file.with_file_name(format!("4-news-{id}.draft.json"));
+    for (ticket,status) in [(2,StatusCode::CONFLICT),(1,StatusCode::OK)] {
+        std::fs::write(&proposal,json!({"server":4,"site":"news","id":id,"ticket":ticket,"body":"Text"}).to_string()).unwrap();
+        let res = call(&st, Method::GET, &draft, None, true).await;
+        assert_eq!(res.status(),status);
+        if status == StatusCode::OK { assert_eq!(json_of(res).await["body"],"Text"); }
+    }
+    let link = json!({"id":id,"revision":updated["revision"],"date":"2026-02-28","status":"drafted","article":123});
+    let done = json_of(call(&st, Method::POST, path, Some(link), true).await).await;
+    assert_eq!(done["tasks"][0]["article"],123);
+    assert_eq!(call(&st, Method::GET, &draft, None, true).await.status(),StatusCode::NOT_FOUND);
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
+}
