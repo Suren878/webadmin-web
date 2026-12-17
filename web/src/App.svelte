@@ -15,7 +15,6 @@
 	import Article from './pages/Article.svelte';
 	import Seo from './pages/Seo.svelte';
 	import Retention from './pages/Retention.svelte';
-	import Editorial from './pages/Editorial.svelte';
 	import SeoPart from './pages/SeoPart.svelte';
 	import { SECTION_IDS, MOVED_TABS } from './lib/sections.js';
 	import SettingsDialog from './components/SettingsDialog.svelte';
@@ -138,7 +137,13 @@
 			{:else if site && section === 'seo'}
 				{#key site.key}<Seo {site} />{/key}
 			{:else if site && section === 'editorial'}
-				{#key site.key}<Editorial {site} />{/key}
+				{#await import('./pages/Editorial.svelte')}
+					<div class="boot"><span class="spinner"></span></div>
+				{:then {default: Editorial}}
+					{#key site.key}<Editorial {site} view={parts[3] ?? ''} />{/key}
+				{:catch}
+					<div class="error-box">Не удалось загрузить SEO-студию. Обновите страницу.</div>
+				{/await}
 			{:else if site && section === 'retention'}
 				{#key site.key}<Retention {site} />{/key}
 			{:else if site && MOVED_TABS.includes(section)}

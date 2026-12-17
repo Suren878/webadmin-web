@@ -196,6 +196,7 @@ def discover(cfg, role, data, locked, today):
             "title": item.get("title"),
             "keyword": item.get("keyword"),
             "detail": signal + " " + angle,
+            **({"signal": signal, "angle": angle} if role == "competitor" else {}),
             "evidence": urls,
         })
     items = filter_ideas(proposals, data, locked)

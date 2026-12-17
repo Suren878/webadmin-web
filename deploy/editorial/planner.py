@@ -433,8 +433,12 @@ def run(cfg, role=None, baseline=False, publish=True):
         if cfg.get("strategy"):
             import strategy
 
+            if cfg.get("automation"):
+                import platform_data
+
+                before = platform_data.inputs_hash(cfg)
             cfg = strategy.settings(cfg, strategy.decisions(cfg))
-        elif role in ("keyword", "competitor", "architect", "overlap", "strategist", "writer"):
+        elif role in ("keyword", "competitor", "architect", "overlap", "strategist", "writer", "mentions"):
             raise ValueError("Enable strategy in the site configuration first")
         data = snapshot(cfg)
         if baseline:
@@ -575,6 +579,14 @@ def run(cfg, role=None, baseline=False, publish=True):
                     )
         if cfg.get("strategy") and cfg.get("agents"):
             failure |= strategy.build(cfg, role, data, locked, today, plan, tasks, publish)
+            if cfg.get("automation"):
+                import dispatcher
+                import insights
+
+                plan.update(origin=cfg["origin"], automation=cfg["automation"], inputsHash=before)
+                plan["runs"] = dispatcher.report(cfg)
+                failure |= platform_data.mentions(cfg, role, today, plan)
+                plan["insights"] = insights.collect(cfg, data, locked, today)
         previous = read(folder / "latest.json", {})
         earlier = {t["id"]: t["date"] for t in previous.get("tasks", [])}
         unique = {}
@@ -586,6 +598,8 @@ def run(cfg, role=None, baseline=False, publish=True):
         # A burst of indexing errors must not evict an approved brief from the editor.
         plan["tasks"] = [t for i, t in enumerate(ordered) if i < 250 or t["action"] == "write"]
         plan["generatedAt"] = int(time.time())
+        if len(json.dumps(plan, ensure_ascii=False, separators=(",", ":")).encode()) > 1024 * 1024:
+            raise ValueError("Plan exceeds WebAdmin limit")
         save(folder / "latest.json", plan)
         save(
             folder / "daily" / f"{today}.json",
@@ -630,6 +644,7 @@ if __name__ == "__main__":
             "overlap",
             "strategist",
             "writer",
+            "mentions",
         ],
     )
     parser.add_argument("--baseline", action="store_true")

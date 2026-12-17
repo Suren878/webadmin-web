@@ -6,7 +6,7 @@
 	import Icon, { I } from '../../components/Icon.svelte';
 	import EditorialEvidence from './EditorialEvidence.svelte';
 
-	let { site, ideas, calendar, day, save, loading, paused } = $props();
+	let { platform = false, site, ideas, calendar, day, save, loading, paused } = $props();
 
 	const states = {
 		pending: 'На рассмотрении',
@@ -142,6 +142,9 @@
 							{#if task.detail}<div class="detail">{task.detail}</div>{/if}
 							{#if task.source}<div class="muted">{task.source}</div>{/if}
 							<EditorialEvidence evidence={task.evidence} />
+							{#if platform}
+								<a class="link" href={to(`/editorial/${site.key}/covers?idea=${encodeURIComponent(task.id)}`)}>Создать обложку →</a>
+							{/if}
 							{#if state === 'declined' && task.reason}<div>Причина отказа · {task.reason}</div>{/if}
 							{#if state === 'approved' && task.draftError}
 								<div class="error-box">Не удалось подготовить текст. {task.draftError}</div>

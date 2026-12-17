@@ -4,8 +4,11 @@ import json
 import subprocess
 import tempfile
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
+# A dispatcher can recheck permissions just before each external call, including proofreading.
+BEFORE_CALL = ContextVar("editorial_before_call", default=None)
 MODEL = "gpt-6.3-astra"
 EFFORT = "high"
 ROLES = {
@@ -121,6 +124,8 @@ def invoke(role, context, *, schema=SCHEMA, instructions=None, web_search=None):
             str(output),
             "-",
         ]
+        if check := BEFORE_CALL.get():
+            check(role)
         run = subprocess.run(
             cmd,
             cwd=work,

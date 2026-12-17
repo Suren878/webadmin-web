@@ -840,3 +840,138 @@ async fn editorial_changes_are_private_durable_and_versioned() {
     drop(st);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn editorial_controls_are_admin_only_versioned_and_site_scoped() {
+    use StatusCode as S;
+
+    const PLAN: &str = "/api/editorial/4/news";
+    const IMPORT: &str = "/api/editorial/4/news/keywords";
+    async fn post(st: &Shared, path: &str, body: Value, expected: StatusCode) -> Value {
+        let response = call(st, Method::POST, path, Some(body.clone()), true).await;
+        assert_eq!(response.status(), expected, "{path} {body}");
+        json_of(response).await
+    }
+
+    let dir = test_dir("editorial-controls");
+    let file = dir.join("editorial/4-news.json");
+    let decisions = file.with_file_name("4-news.state.json");
+    let keywords = file.with_file_name("4-news.keywords.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let db = db::Db::open(&dir.join("admin.sqlite")).unwrap();
+    let st = Arc::new(AppState { db, ..Arc::into_inner(state()).unwrap() });
+
+    let mut settings = json!({
+        "enabled":false,"timezone":"Europe/Berlin","dailyLimit":5,"draftLimit":1,"monthlyBudget":0,"costPerRun":0,
+        "roles":{},"competitors":[],"keywords":[],"questions":[]
+    });
+    for role in ["index", "editor", "research", "keyword", "competitor", "architect", "overlap", "strategist", "writer", "mentions"] {
+        settings["roles"][role] = json!({"enabled":false,"time":"00:00","days":[1,3,5]});
+    }
+    let mut plan = json!({"server":4,"site":"news","origin":"https://www.news.example/","available":true,"metrics":{},
+        "tasks":[],"agents":[],"strategyEnabled":true,"generatedAt":1,"automation":settings,"runs":{}});
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let initial = json_of(call(&st, Method::GET, PLAN, None, true).await).await;
+    let rev = initial["revision"].as_u64().unwrap();
+    let metrics = json!({"server":4,"site":"news","source":"Manual export","market":"DE","date":"2024-02-29","rows":[
+        {"query":"Example","volume":100,"difficulty":null},{"query":"Other","volume":null,"difficulty":0}
+    ]});
+
+    settings["enabled"] = json!(true);
+    settings["roles"]["keyword"] = json!({"enabled":true,"time":"23:59","days":[1,7]});
+    settings["costPerRun"] = json!(0.29);
+    settings["monthlyBudget"] = json!(30.25);
+    settings["competitors"] = json!(["search.example","tools.other.example"]);
+    let enable = json!({"revision":rev,"automation":settings});
+    for (path, body) in [(PLAN, &enable), (IMPORT, &metrics)] {
+        assert_eq!(call(&st, Method::POST, path, Some(body.clone()), false).await.status(), S::UNAUTHORIZED);
+        for (admin, origin) in [(false, "localhost"), (true, "elsewhere")] {
+            let session = st.auth.test_session_as(2, admin);
+            let req = Request::builder().method(Method::POST).uri(path).header(header::HOST, "localhost")
+                .header(header::ORIGIN, format!("http://{origin}")).header(header::COOKIE, format!("admin={session}"))
+                .body(Body::from(body.to_string())).unwrap();
+            assert_eq!(router(st.clone()).oneshot(req).await.unwrap().status(), S::FORBIDDEN);
+        }
+    }
+    post(&st, PLAN, json!({"revision":rev,"run":"keyword"}), S::BAD_REQUEST).await;
+    post(&st, PLAN, json!({"revision":rev,"automation":settings,"run":"keyword"}), S::BAD_REQUEST).await;
+    for (field, value) in [
+        ("/roles/keyword/time", json!("24:00")), ("/roles/keyword/time", json!("23:60")),
+        ("/roles/keyword/time", json!("7:30")), ("/roles/keyword/days", json!([1,1])),
+        ("/roles/keyword/days", json!([0,8])), ("/timezone", json!("UTC")),
+        ("/dailyLimit", json!(21)), ("/draftLimit", json!(2)), ("/monthlyBudget", json!(-1)),
+        ("/monthlyBudget", json!(1_000_001)), ("/costPerRun", json!(0.001)), ("/costPerRun", json!(0)),
+        ("/costPerRun", json!(1.00000001)), ("/monthlyBudget", json!(0.000000001)),
+        ("/competitors", json!(["news.example"])), ("/competitors", json!(["sub.news.example"])),
+        ("/competitors", json!(["127.0.0.1"])), ("/competitors", json!(["host.internal"])),
+        ("/competitors", json!(["https://search.example"])), ("/competitors", json!(["search.example","search.example"])),
+    ] {
+        let mut bad = settings.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        post(&st, PLAN, json!({"revision":rev,"automation":bad}), S::BAD_REQUEST).await;
+    }
+    assert!(!decisions.exists() && !keywords.exists());
+    let saved = post(&st, PLAN, enable.clone(), S::OK).await;
+    assert_eq!(saved["revision"], rev + 1);
+    assert_eq!(saved["automation"], settings);
+    post(&st, PLAN, enable, S::CONFLICT).await;
+
+    // Duplicate requests with either an old or the latest revision cannot replace the first request.
+    for role in ["unknown", "mentions"] {
+        post(&st, PLAN, json!({"revision":rev+1,"run":role}), S::BAD_REQUEST).await;
+    }
+    let run = json!({"revision":rev+1,"run":"keyword"});
+    let queued = post(&st, PLAN, run.clone(), S::OK).await;
+    assert_eq!(queued["requested"], json!(["keyword"]));
+    post(&st, PLAN, run, S::CONFLICT).await;
+    post(&st, PLAN, json!({"revision":rev+2,"run":"keyword"}), S::BAD_REQUEST).await;
+    let state: Value = serde_json::from_slice(&std::fs::read(&decisions).unwrap()).unwrap();
+    assert_eq!(state["revision"], 2);
+    assert_eq!(state["requests"]["keyword"]["id"], 2);
+
+    // Replacing a host snapshot acknowledges the request and preserves the operator's settings.
+    plan["generatedAt"] = json!(2);
+    plan["runs"]["lastRequests"]["keyword"] = json!(2);
+    std::fs::write(&file, plan.to_string()).unwrap();
+    let refreshed = json_of(call(&st, Method::GET, PLAN, None, true).await).await;
+    assert_eq!(refreshed["automation"], settings);
+    assert_eq!(refreshed["requested"], json!([]));
+    settings["enabled"] = json!(false);
+    post(&st, PLAN, json!({"revision":rev+2,"automation":settings}), S::CONFLICT).await;
+    let paused = post(&st, PLAN, json!({"revision":refreshed["revision"],"automation":settings}), S::OK).await;
+    assert_eq!(paused["automation"]["enabled"], false);
+    let rev = paused["revision"].as_u64().unwrap();
+    post(&st, PLAN, json!({"revision":rev,"run":"keyword"}), S::BAD_REQUEST).await;
+
+    let answer = json!({"question":"Как найти статью?","provider":"ChatGPT","date":"2024-01-01","answer":"  В поиске.  "});
+    let mut extra = answer.clone();
+    extra["id"] = json!(100);
+    post(&st, PLAN, json!({"revision":rev,"observation":extra}), S::BAD_REQUEST).await;
+    let added = post(&st, PLAN, json!({"revision":rev,"observation":answer}), S::OK).await;
+    let id = added["observations"][0]["id"].as_u64().unwrap();
+    assert_eq!(added["observations"][0]["answer"], "В поиске.");
+    post(&st, PLAN, json!({"revision":rev+1,"observation":answer}), S::BAD_REQUEST).await;
+    post(&st, PLAN, json!({"revision":rev+1,"observation":{"remove":id+1}}), S::BAD_REQUEST).await;
+    post(&st, PLAN, json!({"revision":rev+1,"observation":{"remove":id,"answer":"unexpected"}}), S::BAD_REQUEST).await;
+    let removed = post(&st, PLAN, json!({"revision":rev+1,"observation":{"remove":id}}), S::OK).await;
+    assert_eq!(removed["observations"], json!([]));
+
+    // A keyword import has its own file. A rejected replacement must leave both files intact.
+    let before = std::fs::read(&decisions).unwrap();
+    assert_eq!(post(&st, IMPORT, metrics.clone(), S::OK).await, json!({"ok":true}));
+    for (field, value) in [
+        ("/server", json!(5)), ("/site", json!("other")), ("/market", json!("de")),
+        ("/date", json!("2025-02-29")), ("/date", json!("2999-01-01")), ("/source", json!(" ")),
+        ("/rows", json!([])), ("/rows/1/query", json!("example")), ("/rows/1/difficulty", json!(101)),
+        ("/rows/0/volume", json!(-1)), ("/rows/0/volume", Value::Null),
+    ] {
+        let mut bad = metrics.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        post(&st, IMPORT, bad, S::BAD_REQUEST).await;
+    }
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(keywords).unwrap()).unwrap(), metrics);
+    assert_eq!(std::fs::read(decisions).unwrap(), before);
+    assert_eq!(json_of(call(&st, Method::GET, PLAN, None, true).await).await, removed);
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
+}

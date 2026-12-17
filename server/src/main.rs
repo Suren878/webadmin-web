@@ -15,6 +15,7 @@ mod marks;
 mod passkey;
 mod people;
 mod proxy;
+mod publications;
 mod seo;
 mod servers;
 mod update;
@@ -291,6 +292,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/update/{act}", admin(post(update::act)))
         .route("/api/gsc", get(gsc::status))
         .route("/api/editorial/{server}/{site}", get(editorial::show).merge(admin(post(editorial::edit))))
+        .route("/api/editorial/{server}/{site}/publications", admin(get(publications::show).post(publications::edit)))
+        .route("/api/editorial/{server}/{site}/keywords", admin(post(editorial::import_metrics)))
         .route("/api/editorial/{server}/{site}/draft/{id}", admin(get(editorial::draft)))
         .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
         .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))

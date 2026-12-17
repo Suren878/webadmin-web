@@ -48,7 +48,12 @@ def settings(cfg, state):
     for k in ("voice", "avoid", "facts", "audience", "goal", "paused"):
         if k in state.get("profile", {}):
             profile[k] = state["profile"][k]
-    return dict(cfg, profile=profile)
+    updated = dict(cfg, profile=profile)
+    if "automation" in cfg:
+        settings = state.get("automation", cfg["automation"])
+        updated["automation"] = settings
+        updated["competitors"] = settings.get("competitors", [])
+    return updated
 
 
 def keyword_id(keyword):

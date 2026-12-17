@@ -1,5 +1,6 @@
 //! The host owns the replaceable plan, WebAdmin owns editorial decisions. A refresh
 //! can never overwrite a decision. Only explicitly approved briefs can be drafted.
+mod controls;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -25,7 +26,7 @@ const LIMIT: usize = 1024 * 1024;
 // Single WebAdmin process. The host only reads this state by atomic pathname.
 static WRITER: Mutex<()> = Mutex::new(());
 
-fn read(path: &FilePath, max: usize) -> io::Result<Value> {
+pub(crate) fn read(path: &FilePath, max: usize) -> io::Result<Value> {
     let file = File::open(path)?;
     let mut bytes = vec![];
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
@@ -35,7 +36,7 @@ fn read(path: &FilePath, max: usize) -> io::Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn replace(path: &FilePath, value: &Value) -> io::Result<()> {
+pub(crate) fn replace(path: &FilePath, value: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::other("editorial decisions full"));
@@ -64,6 +65,9 @@ fn replace(path: &FilePath, value: &Value) -> io::Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct Change {
     revision: u64,
+    automation: Option<Value>,
+    run: Option<String>,
+    observation: Option<Value>,
     profile: Option<Value>,
     id: Option<String>,
     status: Option<String>,
@@ -94,6 +98,15 @@ fn overlay(plan: &mut Value, state: &Value) {
     // Include the snapshot generation so a stale tab cannot approve a changed brief.
     let rev = state["revision"].as_u64().unwrap_or(0);
     plan["revision"] = json!(plan["generatedAt"].as_u64().unwrap_or(0) * 1_000_000 + rev);
+    if plan["automation"].is_object() {
+        if state["automation"].is_object() {
+            plan["automation"] = state["automation"].clone();
+        }
+        plan["requested"] = json!(controls::pending(plan, state));
+        if state["observations"].is_array() {
+            plan["observations"] = state["observations"].clone();
+        }
+    }
     if state["profile"].is_object() {
         plan["profile"] = state["profile"].clone();
     }
@@ -126,7 +139,42 @@ fn update(plan: &Value, state: &mut Value, c: Change) -> Result<(), Response> {
         ));
     }
     let rev = state["revision"].as_u64().unwrap_or(0) + 1;
-    if let Some(p) = c.profile {
+    let ops = [
+        c.automation.is_some(),
+        c.run.is_some(),
+        c.observation.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
+    if ops > 0
+        && (ops != 1
+            || !plan["automation"].is_object()
+            || c.profile.is_some()
+            || c.id.is_some()
+            || c.date.is_some()
+            || c.reason.is_some()
+            || c.article.is_some()
+            || c.status.is_some())
+    {
+        return Err(invalid());
+    }
+    if let Some(a) = c.automation {
+        if !controls::validate(&a, plan["origin"].as_str().unwrap_or_default()) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Проверьте расписание, лимиты и списки проекта",
+            ));
+        }
+        state["automation"] = a;
+    } else if let Some(role) = c.run {
+        controls::enqueue(plan, state, &role, rev)
+            .map_err(|why| error(StatusCode::BAD_REQUEST, why))?;
+    } else if let Some(observation) = c.observation {
+        if !controls::observation(state, observation) {
+            return Err(invalid());
+        }
+    } else if let Some(p) = c.profile {
         if !valid_profile(&p)
             || c.id.is_some()
             || c.status.is_some()
@@ -183,11 +231,12 @@ fn update(plan: &Value, state: &mut Value, c: Change) -> Result<(), Response> {
 enum Request {
     Show,
     Update(Change),
+    Metrics(Value),
     Draft(String),
 }
 
 fn serve(dir: &FilePath, server: i64, site: &str, request: Request) -> io::Result<Response> {
-    let _guard = matches!(&request, Request::Update(_))
+    let _guard = matches!(&request, Request::Update(_) | Request::Metrics(_))
         .then(|| WRITER.lock().unwrap_or_else(|e| e.into_inner()));
     let name = format!("{server}-{site}");
     let mut plan = match read(&dir.join(format!("{name}.json")), LIMIT) {
@@ -229,6 +278,19 @@ fn serve(dir: &FilePath, server: i64, site: &str, request: Request) -> io::Resul
     overlay(&mut plan, &state);
     match request {
         Request::Show => (),
+        Request::Metrics(value) => {
+            if !plan["automation"].is_object()
+                || !controls::keyword_file(&value, server, site)
+                || serde_json::to_vec(&value)?.len() > 128 * 1024
+            {
+                return Ok(error(
+                    StatusCode::BAD_REQUEST,
+                    "Проверьте проект, дату, рынок и показатели фраз",
+                ));
+            }
+            replace(&dir.join(format!("{name}.keywords.json")), &value)?;
+            return Ok(json_ok(&json!({"ok":true})));
+        }
         Request::Update(c) => {
             if let Err(r) = update(&plan, &mut state, c) {
                 return Ok(r);
@@ -368,4 +430,15 @@ pub async fn draft(
     Path((server, site, id)): Path<(i64, String, String)>,
 ) -> Response {
     handle(st, server, site, Request::Draft(id)).await
+}
+
+pub async fn import_metrics(
+    State(st): State<Shared>,
+    Path((server, site)): Path<(i64, String)>,
+    body: Bytes,
+) -> Response {
+    match parse(&body) {
+        Ok(v) => handle(st, server, site, Request::Metrics(v)).await,
+        Err(r) => r,
+    }
 }

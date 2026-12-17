@@ -12,7 +12,21 @@
 	import EditorialTasks from './seo/EditorialTasks.svelte';
 	import EditorialProfile from './seo/EditorialProfile.svelte';
 
-	let { site } = $props();
+	let { site, view = '' } = $props();
+
+	const platform = $derived(!!plan?.automation && strategy);
+	const nav = $derived([
+		['', 'План работ', I.calendar],
+		['agents', 'Агенты', I.sliders],
+		['queries', 'Запросы', I.search],
+		['competitors', 'Конкуренты', I.growth],
+		['map', 'Карта статей', I.grid],
+		['mentions', 'Ответы ИИ', I.spark],
+		['covers', 'Обложки', I.doc],
+		...(isAdmin() ? [['releases', 'Публикации', I.upload]] : [])
+	]);
+	const section = $derived(nav.some(n => n[0] === view) ? view : '');
+	const path = (key) => to('/editorial/' + site.key + (key ? '/' + key : ''));
 
 	let plan = $state.raw(null);
 	let error = $state('');
@@ -134,6 +148,16 @@
 		</div>
 	</header>
 
+	{#if platform}
+		<nav class="studio-nav" aria-label="SEO-студия">
+			{#each nav as [key,title,icon]}
+				<a href={path(key)} aria-current={section===key ? 'page' : undefined}>
+					<Icon d={icon} size={16}/>{title}
+					{#if key==='agents' && plan.requested?.length}<span class="pill">{plan.requested.length}</span>{/if}
+				</a>
+			{/each}
+		</nav>
+	{/if}
 	{#if error}<div class="error-box" role="alert">{error}</div>{/if}
 	{#if !plan}
 		{#if loading}<div class="empty" role="status">Загружаем план…</div>{/if}
@@ -149,13 +173,39 @@
 				</div>
 			</div>
 		</section>
+	{:else if platform && section}
+		{#key section}
+			{#await (section === 'agents' ? import('./seo/AgentControl.svelte') :
+				section === 'releases' ? import('./seo/PublicationQueue.svelte') :
+				section === 'mentions' ? import('./seo/AnswerMonitor.svelte') :
+				section === 'covers' ? import('./seo/ArticleCovers.svelte') : import('./seo/Insights.svelte'))}
+				<div class="empty" role="status">Загружаем раздел…</div>
+			{:then {default: Panel}}
+				<Panel {plan} {site} {save} {loading} {section} reload={load} />
+			{:catch}
+				<div class="error-box">Не удалось загрузить раздел. Обновите страницу.</div>
+			{/await}
+		{/key}
 	{:else}
+		{#if platform}
+			<div class="studio-summary">
+				<a href={path('agents')}>
+					<span class="muted">Расписание</span>
+					<b><span class="dot" class:ok={plan.automation.enabled} class:warn={!plan.automation.enabled}></span>
+						{plan.automation.enabled ? 'Включено' : 'Пауза'}</b>
+					<span class="muted">Активных ролей · {Object.values(plan.automation.roles).filter(r=>r.enabled).length}</span>
+				</a>
+				<a href={path('queries')}><span class="muted">Запросы Google</span><strong>{num(m.clicks)}</strong><span class="muted">Кликов за 28 дней</span></a>
+				<a href={path('map')}><span class="muted">Карта статей</span><strong>{num(m.originals)}</strong><span class="muted">Связей · {num(m.edges)}</span></a>
+				<a href={path('mentions')}><span class="muted">Ответы ИИ</span><strong>{(plan.mentions?.answers?.length ?? 0)+(plan.observations?.length ?? 0)}</strong><span class="muted">Сохранено для анализа</span></a>
+			</div>
+		{/if}
 		{#if strategy}
 			<EditorialProfile profile={plan.profile ?? {}} {save} {loading} />
 			{#await import('./seo/EditorialIdeas.svelte')}
 				<div class="empty" role="status">Загружаем календарь…</div>
 			{:then { default: EditorialIdeas }}
-				<EditorialIdeas {site} {ideas} calendar={plan.calendar} {day} {save} {loading} paused={plan.profile?.paused} />
+				<EditorialIdeas {platform} {site} {ideas} calendar={plan.calendar} {day} {save} {loading} paused={plan.profile?.paused} />
 			{:catch}
 				<div class="error-box" role="alert">Не удалось загрузить календарь. Обновите страницу.</div>
 			{/await}
@@ -279,6 +329,18 @@
 </div>
 
 <style>
+	.studio-nav { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin:-2px 0 18px; padding-bottom:12px; border-bottom:1px solid var(--hairline) }
+	.studio-nav a { display:inline-flex; align-items:center; gap:6px; color:var(--muted); font-weight:550; border-radius:9px; padding:8px 10px; white-space:nowrap; }
+	.studio-nav a:hover,.studio-summary a:hover { background:var(--fill); color:var(--text); }
+	.studio-nav [aria-current] { color:var(--accent-text); background:var(--accent-soft); }
+	.studio-summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin:0 0 14px; gap:10px; }
+	.studio-summary a { display:grid; gap:5px; padding:14px 16px; background:var(--card); border:1px solid var(--hairline); border-radius:14px; }
+	.studio-summary strong,.studio-summary b { font-size:22px; line-height:1.35; letter-spacing:-.03em; }
+	.studio-summary b { display:flex;align-items:center;gap:7px; font-size:16px; }
+	.studio-summary .muted { font-size:12px; }
+	@media(max-width:1020px){ .studio-summary { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+	@media(max-width:620px){ .studio-nav { display:grid; grid-template-columns:1fr 1fr; gap:3px; } .studio-nav a { font-size:12px; padding:8px 5px; white-space:normal; } .studio-summary a { padding:10px; } .studio-summary b { font-size:14px; }}
+
 	.page {
 		overflow-wrap: anywhere;
 		font-size: 13px;
