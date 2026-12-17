@@ -5,7 +5,7 @@
 	import { query, setQuery, to } from '../../lib/router.svelte.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 
-	let { site, tasks, pageLink, day } = $props();
+	let { site, tasks, pageLink, day, strategy } = $props();
 
 	const actions = {
 		inspect: 'Индексация',
@@ -13,15 +13,18 @@
 		refresh: 'Обновление',
 		translate: 'Перевод',
 		write: 'Новая статья',
+		architect: 'Структура разделов',
+		overlap: 'Пересечение запросов',
+		strategist: 'Стратегия',
 		review: 'Проверка',
 		watch: 'Наблюдение'
 	};
 	const priorities = ['Высокий', 'Средний', 'Низкий'];
 	const limit = 12;
 	const q = $derived(query());
-	const action = $derived(q.get('action') || '');
-	const lang = $derived(q.get('lang') || '');
-	const priority = $derived(q.get('priority') || '');
+	const action = $derived(kinds.includes(q.get('action')) ? q.get('action') : '');
+	const lang = $derived(langs.includes(q.get('lang')) ? q.get('lang') : '');
+	const priority = $derived(priorities.some((_, i) => String(i) === q.get('priority')) ? q.get('priority') : '');
 	const text = $derived(q.get('q') || '');
 	const when = $derived(tasks.some((t) => t.date === q.get('date')) ? q.get('date') : '');
 	const kinds = $derived([...new Set(tasks.map((t) => t.action))]);
@@ -69,7 +72,7 @@
 
 <section class="panel">
 	<div class="panel-head">
-		<h2>Задачи <span class="muted num" aria-live="polite">{num(filtered.length)} из {num(tasks.length)}</span></h2>
+		<h2>{strategy ? 'Задачи по страницам' : 'Задачи'} <span class="muted num" aria-live="polite">{num(filtered.length)} из {num(tasks.length)}</span></h2>
 		{#if when || action || priority || lang || text}
 			<button class="btn small ghost" onclick={reset}><Icon d={I.x} size={14} />Сбросить фильтры</button>
 		{/if}
@@ -80,7 +83,7 @@
 				<input class="input" type="search" value={search} oninput={(e) => typed(e.currentTarget.value)} aria-label="Поиск по задачам" placeholder="Задача, адрес или источник" />
 				<select class="select" aria-label="Вид работы" value={action} onchange={(e) => setQuery({ action: e.currentTarget.value })}>
 					<option value="">Все виды работ</option>
-					{#each kinds as k}<option value={k}>{actions[k]}</option>{/each}
+					{#each kinds as k}<option value={k}>{actions[k] ?? k}</option>{/each}
 				</select>
 				<select class="select" aria-label="Приоритет" value={priority} onchange={(e) => setQuery({ priority: e.currentTarget.value })}>
 					<option value="">Все приоритеты</option>
@@ -97,7 +100,7 @@
 					<button class="btn" aria-pressed={!when} onclick={() => setQuery({ date: null })}>Все даты <b>{num(matching.length)}</b></button>
 					{#each dates as [d, count]}
 						<button class="btn" title={day(d)} aria-pressed={when === d} onclick={() => setQuery({ date: d })}>
-							{d.startsWith(year + '-') && day(d) !== '—' ? shortDate(d) : day(d)} <b>{num(count)}</b>
+							{d.startsWith(year + '-') && day(d) !== '—' ? shortDate(d + 'T12:00:00') : day(d)} <b>{num(count)}</b>
 						</button>
 					{/each}
 				</div>
@@ -106,7 +109,7 @@
 				<article>
 					<div class="line muted">
 						<span class="pill" class:warn={task.priority === 0} class:accent={task.priority === 1}>{priorities[task.priority]} приоритет</span>
-						<b>{actions[task.action]}</b>
+						<b>{actions[task.action] ?? task.action}</b>
 						{#if task.lang}<span title={langName(task.lang)}>{task.lang.toUpperCase()}</span>{/if}
 						{#if task.source}<span>{task.source}</span>{/if}
 						<time datetime={task.date}>{day(task.date)}</time>
@@ -135,7 +138,7 @@
 				<button class="btn" onclick={() => shown += limit}>Показать ещё {Math.min(limit, filtered.length - shown)}</button>
 			{/if}
 		{:else}
-			<p class="muted">В плане пока нет задач. <a class="link" href={to(`/seo/${site.key}`)}>Что улучшить в Google →</a></p>
+			<p class="muted">{strategy ? 'Для страниц пока нет задач.' : 'В плане пока нет задач.'} <a class="link" href={to(`/seo/${site.key}`)}>Что улучшить в Google →</a></p>
 		{/if}
 	</div>
 </section>

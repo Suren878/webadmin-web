@@ -1,12 +1,16 @@
 <script>
 	import { onMount } from 'svelte';
 	import { api } from '../lib/api.js';
+	import { planPath } from '../lib/editorial.js';
+	import { isAdmin, toast } from '../lib/state.svelte.js';
 	import { actionName } from '../lib/actions.js';
 	import { to } from '../lib/router.svelte.js';
 	import { sectionName } from '../lib/sections.js';
 	import { num, pct, date, dateTime, ago } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
+	import EditorialStrategy from './seo/EditorialStrategy.svelte';
 	import EditorialTasks from './seo/EditorialTasks.svelte';
+	import EditorialProfile from './seo/EditorialProfile.svelte';
 
 	let { site } = $props();
 
@@ -17,7 +21,11 @@
 	const seo = $derived(to(`/seo/${site.key}`));
 	const m = $derived(plan?.metrics);
 	const pilot = $derived(plan?.pilot);
-	const profile = $derived(plan?.profile);
+	const strategy = $derived(plan?.strategyEnabled === true);
+	const profile = $derived(strategy ? null : plan?.profile);
+	const tasks = $derived(plan?.tasks ?? []);
+	const ideas = $derived(tasks.filter((t) => t.action === 'write'));
+	const pages = $derived(strategy ? tasks.filter((t) => t.action !== 'write') : tasks);
 	const agents = $derived(plan?.agents ?? []);
 	const statuses = { ok: 'Готово', pending: 'Ожидается', error: 'Ошибка' };
 	// Calendar dates belong to the plan, regardless of the reader's time zone.
@@ -26,15 +34,49 @@
 		return Number.isFinite(stamp) ? date(stamp) : '—';
 	}
 
+	async function request(body) {
+		const data = await api(planPath(site), { method: body ? 'POST' : 'GET', body, signal: ctl.signal });
+		if (typeof data?.available !== 'boolean' || (data.available && (!data.metrics || !Array.isArray(data.tasks)))
+			|| (data.site != null && data.site !== site.id) || (data.server != null && data.server !== site.serverId)) {
+			throw new Error('Не удалось прочитать план работ.');
+		}
+		if (!ctl.signal.aborted) plan = data;
+	}
+
 	async function load() {
+		if (loading) return;
 		loading = true;
 		error = '';
 		try {
-			const data = await api(`/editorial/${site.serverId}/${encodeURIComponent(site.id)}`, { signal: ctl.signal });
-			if (typeof data?.available !== 'boolean') throw new Error('Не удалось прочитать план работ.');
-			plan = data;
+			await request();
 		} catch (e) {
 			if (!ctl.signal.aborted) error = e.message;
+		} finally {
+			loading = false;
+		}
+	}
+
+	async function save(changes, message) {
+		if (!isAdmin() || !strategy || loading || ctl.signal.aborted) return false;
+		loading = true;
+		error = '';
+		try {
+			await request({ ...changes, revision: plan.revision });
+			if (ctl.signal.aborted) return false;
+			toast(message);
+			return true;
+		} catch (e) {
+			if (ctl.signal.aborted) return false;
+			if (e.status === 409) {
+				try {
+					await request();
+					error = 'План изменился. Проверьте обновлённые данные и повторите действие.';
+				} catch (refreshError) {
+					error = refreshError.message;
+				}
+			} else error = e.message;
+			if (!ctl.signal.aborted) toast(error, 'error');
+			return false;
 		} finally {
 			loading = false;
 		}
@@ -108,6 +150,16 @@
 			</div>
 		</section>
 	{:else}
+		{#if strategy}
+			<EditorialProfile profile={plan.profile ?? {}} {save} {loading} />
+			{#await import('./seo/EditorialIdeas.svelte')}
+				<div class="empty" role="status">Загружаем календарь…</div>
+			{:then { default: EditorialIdeas }}
+				<EditorialIdeas {site} {ideas} calendar={plan.calendar} {day} {save} {loading} paused={plan.profile?.paused} />
+			{:catch}
+				<div class="error-box" role="alert">Не удалось загрузить календарь. Обновите страницу.</div>
+			{/await}
+		{/if}
 		<div class="grid-2">
 			<section class="panel">
 				<div class="panel-head">
@@ -155,6 +207,10 @@
 				{#if m.sessions > 0 && m.goals != null}<span>Конверсия <b>{pct(m.goals / m.sessions, 1)}</b></span>{/if}
 			</div>
 		</div>
+
+		{#if strategy && plan.strategy}
+			<EditorialStrategy strategy={plan.strategy} {pageLink} {day} />
+		{/if}
 
 		{#if agents.length || profile}
 			<details class="panel">
@@ -214,7 +270,7 @@
 			</details>
 		{/if}
 
-		<EditorialTasks {site} {pageLink} {day} tasks={plan.tasks} />
+		<EditorialTasks {site} {pageLink} {day} tasks={pages} {strategy} />
 	{/if}
 </div>
 

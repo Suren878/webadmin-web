@@ -8,9 +8,11 @@
 	import { cubicOut } from 'svelte/easing';
 	import { marked } from 'marked';
 	import { serverApi } from '../lib/api.js';
-	import { go, beforeLeave, query } from '../lib/router.svelte.js';
+	import { linkDraft, readIdea } from '../lib/editorial.js';
+	import EditorialEvidence from './seo/EditorialEvidence.svelte';
+	import { go, to, beforeLeave, query } from '../lib/router.svelte.js';
 	import { trap } from '../lib/a11y.js';
-	import { app, toast } from '../lib/state.svelte.js';
+	import { app, isAdmin, toast } from '../lib/state.svelte.js';
 	import { ago, dateTime, langName, plural } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
 	import { checkArticle, describe, width, TITLE_MAX, DESCRIPTION_MAX } from '../../../kit/src/seo-lint.js';
@@ -27,6 +29,9 @@
 
 	let data = $state(/** @type {any} */ (null));
 	let error = $state('');
+	const ctl = new AbortController();
+	const ideaId = query().get('idea');
+	let idea = $state.raw(null);
 	let lang = $state('');
 	let busy = $state('');
 	/** the form of each language */
@@ -60,12 +65,34 @@
 		}
 	}
 
+	// Open the editor only once the assignment has arrived. A slow response
+	// can never replace text that the author has started to type.
+	async function startArticle() {
+		lang = source;
+		meta = { type: types[0] ?? 'guides', slug: '', tool: '' };
+		const text = empty();
+		if (ideaId !== null) {
+			try {
+				if (!isAdmin()) throw new Error('Задания из плана доступны только администратору.');
+				const draft = await readIdea(site, ideaId, ctl.signal);
+				if (ctl.signal.aborted) return;
+				idea = draft;
+				for (const key of Object.keys(text)) text[key] = draft[key] ?? text[key];
+				if (draft.type && (!types.length || types.includes(draft.type))) meta.type = draft.type;
+				meta.slug = draft.slug || slugify(text.title);
+				meta.slugTouched = !!draft.slug;
+			} catch (e) {
+				if (!ctl.signal.aborted) error = e.message;
+				return;
+			}
+		}
+		forms[source] = text;
+		saved[source] = snapshot(text);
+	}
+
 	onMount(() => {
 		if (isNew) {
-			lang = source;
-			forms[source] = empty();
-			saved[source] = snapshot(forms[source]);
-			meta = { type: types[0] ?? 'guides', slug: '', tool: '' };
+			startArticle();
 		} else {
 			const requested = query().get('lang');
 			lang = languages.some((l) => l.code === requested) ? requested : source;
@@ -88,6 +115,7 @@
 		addEventListener('beforeunload', leave);
 		const unguard = beforeLeave(() => !leaving && dirtyAny());
 		return () => {
+			ctl.abort();
 			unguard();
 			removeEventListener('keydown', key);
 			removeEventListener('beforeunload', leave);
@@ -175,11 +203,20 @@
 		try {
 			const slug = meta.slug.trim() || slugify(form.title);
 			const v = await serverApi(site.serverId, 'articles', { method: 'POST', body: { site: site.id, type: meta.type, slug, tool: meta.tool || null, text: form } });
+			let warning = '';
+			if (idea) {
+				try {
+					await linkDraft(site, ideaId, idea, v.id);
+				} catch (e) {
+					warning = `Черновик №${v.id} создан, но план не обновлён. ${e.message}`;
+				}
+			}
+			if (ctl.signal.aborted) return;
 			saved[source] = snapshot(form);
-			toast('Черновик создан');
+			toast(warning || 'Черновик создан', warning ? 'error' : 'ok');
 			go(`/articles/${site.key}/${v.id}`, { replace: true });
 		} catch (e) {
-			toast(e.message, 'error');
+			if (!ctl.signal.aborted) toast(e.message, 'error');
 		} finally {
 			busy = '';
 		}
@@ -274,7 +311,7 @@
 					<button class="btn" disabled={!!busy} onclick={() => setStatus('published')}><Icon d={I.upload} size={16} />Опубликовать</button>
 				{/if}
 			{/if}
-			<button class="btn primary" disabled={!!busy || (!isNew && !canSave(lang))} onclick={save}>
+			<button class="btn primary" disabled={!form || !!busy || (!isNew && !canSave(lang))} onclick={save}>
 				{#if busy === 'save'}<span class="spinner"></span>{/if}
 				{isNew ? 'Создать черновик' : 'Сохранить'}
 				<kbd>⌘S</kbd>
@@ -283,10 +320,24 @@
 	</header>
 
 	{#if error}
-		<div class="error-box">{error}</div>
-	{:else if !isNew && !data}
+		<div class="error-box" role="alert">
+			{error}
+			{#if isNew && ideaId !== null}<a class="link" href={to(`/editorial/${site.key}`)}>Вернуться в план</a>{/if}
+		</div>
+	{:else if !form}
 		<div class="panel skeleton" style="height: 480px"></div>
-	{:else if form}
+	{:else}
+		{#if idea}
+			<section class="note assignment">
+				<div class="row">
+					<a class="link" href={to(`/editorial/${site.key}`)}>← План работ</a>
+					<b>{idea.body ? 'ИИ подготовил текст. Проверьте факты и ссылки перед сохранением.' : 'Текст пока не готов. Можно написать статью вручную.'}</b>
+				</div>
+				{#if idea.detail}<div>{idea.detail}</div>{/if}
+				<EditorialEvidence evidence={idea.evidence} />
+				<div>После сохранения черновик появится в списке статей. Опубликовать его можно отдельно.</div>
+			</section>
+		{/if}
 		{#if !isNew && languages.length > 1}
 			<div class="langs" role="tablist">
 				{#each languages as l (l.code)}
@@ -300,7 +351,7 @@
 			</div>
 		{/if}
 
-		<div class="layout">
+		<div class="layout" inert={isNew && !!busy}>
 			<section class="panel editor">
 				{#if !isSource}
 					<div class="note row">
@@ -315,7 +366,7 @@
 				{/if}
 				<label class="field">
 					<span class="label"><span>Заголовок для поиска (title)</span><span class="counter" class:over={counter(form.title, TITLE_MAX).over}>{counter(form.title, TITLE_MAX).n}/{TITLE_MAX}</span></span>
-					<input class="input" bind:value={form.title} oninput={() => isNew && !meta.slugTouched && (meta.slug = slugify(form.title))} />
+					<input class="input" bind:value={form.title} oninput={(e) => isNew && !meta.slugTouched && (meta.slug = slugify(e.currentTarget.value))} />
 				</label>
 				<label class="field">
 					<span class="label"><span>Описание для поиска (description)</span><span class="counter" class:over={counter(form.description, DESCRIPTION_MAX).over}>{counter(form.description, DESCRIPTION_MAX).n}/{DESCRIPTION_MAX}</span></span>
@@ -523,7 +574,16 @@
 		gap: 16px;
 		padding: 18px;
 	}
-	.note.row {
+	.assignment {
+		display: grid;
+		gap: 6px;
+		margin-bottom: 14px;
+		overflow-wrap: anywhere;
+	}
+	.assignment b {
+		color: var(--text);
+	}
+	.row {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
