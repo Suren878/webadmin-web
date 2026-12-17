@@ -137,8 +137,10 @@
 						</button>
 					{/each}
 				</div>
-				<Chart {series} {metric} step="day" {labels} {formats}
-					invert={metric === 'position'} minTop={metric === 'ctr' ? 0.01 : metric === 'position' ? 10 : 4} />
+				<div class="history">
+					<Chart {series} {metric} step="day" {labels} {formats}
+						invert={metric === 'position'} minTop={metric === 'ctr' ? 0.01 : metric === 'position' ? 10 : 4} />
+				</div>
 				<div class="muted caption">
 					{weeks ? 'По неделям, даты начала интервалов.' : 'По дням.'}
 					{metric === 'position' ? 'Позиция взвешена по показам. Чем ближе к 1, тем лучше.' : ''}
@@ -245,6 +247,8 @@
 	.move { font-size: 12px; font-weight: 600; white-space: nowrap; }
 	.up { color: var(--ok); }
 	.down { color: var(--danger); }
+	/* The chart rerenders one frame after its container shrinks. Keep room for the last date. */
+	.history { overflow: clip; padding: 0 16px 0 4px; }
 	.caption { font-size: 12px; margin: 10px 0; }
 	.landing { justify-content: space-between; padding-top: 6px; }
 	.market { margin-top: 12px; border-top: 1px solid var(--hairline); padding-top: 12px; }

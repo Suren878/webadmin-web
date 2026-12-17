@@ -86,7 +86,8 @@
 			<div class="error-box" role="alert">Файл показателей не прошёл проверку. Проверьте проект, формат и диапазоны значений.</div>
 		{:else if meta}
 			<b>{meta.source}</b> · {meta.market === 'GLOBAL' ? 'Все страны' : country(meta.market)} · {meta.date}
-			<div class="muted">Совпало запросов с выборкой в отчёте — {matched} из {meta.count}. Добавьте недостающие запросы в список отслеживаемых.</div>
+			<div class="muted">В отчёт вошло запросов из файла — {matched} из {meta.count}.
+				{#if matched < meta.count}Добавьте недостающие запросы в список отслеживаемых.{/if}</div>
 		{:else}
 			<div class="muted">Данные о числе запросов в месяц и сложности продвижения появятся после импорта из внешнего источника. Search Console показывает только видимость вашего сайта.</div>
 		{/if}

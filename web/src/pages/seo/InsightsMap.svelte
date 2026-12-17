@@ -27,10 +27,11 @@
 		(!group || group.members.includes(n.id)) &&
 		(n.path + ' ' + n.title).toLowerCase().includes(search) &&
 		(kind === 'all' || kind === 'isolated' && isolated(n) || kind === 'noIn' && !n.incoming ||
-		 kind === 'noOut' && !n.outgoing || kind === 'locked' && n.locked || kind === 'missing' && group?.missing.includes(n.id))));
+		 kind === 'noOut' && !n.outgoing || kind === 'locked' && n.locked || kind === 'missing' && group?.missing.includes(n.id)))
+		.sort((a, b) => b.incoming + b.outgoing - a.incoming - a.outgoing));
 	let limit = $derived((void visible, 20));
 	const active = $derived(visible.find((n) => n.path === path) ?? visible.find((n) => n.id === group?.hub)
-		?? visible.find((n) => !n.locked) ?? visible[0]);
+		?? visible[0]);
 	const incoming = $derived(active ? nodes.filter((n) => n.links.includes(active.id)) : []);
 	const outgoing = $derived(active?.links.map((id) => nodes[id]) ?? []);
 	const pageSize = 5;
