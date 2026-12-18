@@ -170,7 +170,7 @@
 					<div class="source">{managed.url} · {managed.branch}</div>
 					<div class="row">
 						<button class="btn primary" disabled={!!busy || running || waiting} onclick={() => save(managed)}>
-							{repo ? 'Восстановить источник WebAdmin' : 'Включить проверку'}
+							{repo ? 'Восстановить источник' : 'Включить проверку'}
 						</button>
 					</div>
 				</div>
@@ -324,8 +324,15 @@
 	}
 	.form {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 12px;
 		padding: 2px 0 6px;
+	}
+	.form .btn {
+		white-space: normal;
+		height: auto;
+		min-height: 34px;
+		padding-block: 6px;
 	}
 	.form p {
 		margin: 0;
