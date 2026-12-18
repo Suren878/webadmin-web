@@ -102,7 +102,7 @@ How the admin reaches the internet is chosen by the script:
 
 Another path: `BASE_PATH=/admin ./install.sh pdfmx.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
 
-To update: in the settings, «Обновления» (Updates) → «Обновить с гита» ([updates from git](#updates-from-git)), or by hand: `cd /opt/webadmin && git pull && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
+To update: in the settings, «WebAdmin» → «Обновить с гита» ([updates from git](#updates-from-git)), or by hand: `cd /opt/webadmin && git pull && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
 
 Use a dedicated HTTPS subdomain if the admin shares an origin with a public site. Treat a domain change as a separate deployment:
 
@@ -122,7 +122,7 @@ The admin forgets all people and their keys, and the script prints the link for 
 
 ### Updates from git
 
-An admin pastes the link of the admin's repository (this one or a fork; https, public) and a branch in the settings, «Обновления» (Updates). The admin shows the version running, what the repository has that it has not (the commits), and the button «Обновить с гита» (Update from git); it looks again once a day and the bell tells when there is a new version.
+An admin pastes the link of the admin's repository (this one or a fork; https, public) and a branch in the settings, «WebAdmin». The admin shows the version running, what the repository has that it has not (the commits), and the button «Обновить с гита» (Update from git); it looks again once a day and the bell tells when there is a new version.
 
 On managed installations the operator can supply `managedRepo` in the updater’s `state.json` with the HTTPS `url` and `branch` for WebAdmin. The settings then offer to enable, restore or disable checks for that source. The API rejects other repositories before changing the saved configuration. The updater must independently enforce the allowed source. Site deployments are separate.
 
@@ -135,6 +135,17 @@ The work is done by the updater (`deploy/updater.sh`), a small container next to
 A version that changes the installation's own files (`docker-compose.yml`, `install.sh`, `deploy/…`) is marked on the page: after updating, run `./install.sh` on the server. The first time, the updater itself comes with `git pull && ./install.sh`.
 
 The updater drives Docker through its socket, which is as much as root on the server can do, and it runs whatever the repository's branch holds: only admins set the link, and only a repository you trust belongs there. `UPDATER=off ./install.sh` takes the updater away (it stays off: `.env` keeps `UPDATER=off`); the settings then only show the version.
+
+## Site releases from Git
+
+Admins open **Settings → Сайты из Git** at `/settings#site-git`. Each connected site has its own check, change list, confirmation, history and optional rollback. The **WebAdmin** tab manages the admin application separately. A check never installs a release.
+
+The operator registers each site on its host. The site updater owns the repository, branch, read credentials, build rules, backups and health checks. Keep those outside the admin container and outside this repository. An installation without an operator shows an empty list. Use the following file protocol under `UPDATE_DIR/sites/` to connect one.
+
+* For server ID `9` and manifest ID `demo`, atomically publish UTF-8 JSON in `9-demo.status` (up to 128 KiB). Include `server` (number), `site`, `serverUrl` (exact registered server URL), `origin`, `repo` (HTTPS), `branch` and `current` (40-digit Git hash). Update `9-demo.alive` more frequently than every 30 seconds.
+* Report `checked` (Unix seconds), `latest`, `behind`, `fileCount`, `commits` (commit and subject), `files` (status and path), `ready`, optional `reason`, `error` and `previous`. Report a `job` with id, action, phase (running, done or failed) and detail. Each history entry also carries commit, finished time and by. Only publish information safe for an administrator to read.
+* The admin API lists registered sites with `GET /api/site-updates`. A signed-in admin posts `action` (check, apply or rollback), `current` and the selected `commit` (omit on check) to `/api/site-updates/9/demo`. The server creates `9-demo.request` without replacing an existing request. The JSON includes id, server, site, action, current, commit (null on check), at and by.
+* Treat the shared directory as untrusted. Read bounded regular files without following links. Validate the site, timestamp, unique request ID and action. Under a per-site lock compare the approved hashes against the actual installation and the freshly fetched branch or saved rollback target. Never execute commands from a request. Stage and verify the build in isolation, preserve local data and restore the prior version on failure. Publish job status before removing the request. Keep the authoritative journal and rollback files private to the operator.
 
 ## AI helper
 

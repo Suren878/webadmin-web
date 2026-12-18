@@ -29,8 +29,10 @@
 
 	/** @type {HTMLElement | undefined} */
 	let body = $state();
+	let barWidth = $state(0);
 	// the chosen tab in sight (a phone's bar scrolls)
 	$effect(() => {
+		void barWidth;
 		document.getElementById(`settings-tab-${tab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 	});
 	function choose(id) {
@@ -70,7 +72,7 @@
 			<button class="close" bind:this={closer} onclick={onclose} aria-label="Закрыть настройки" title="Закрыть (Esc)"><Icon d={I.x} size={18} stroke={2.2} /></button>
 		</header>
 		{#if tabs.length > 1}
-			<div class="tabs bar" role="tablist" tabindex="-1" aria-label="Разделы настроек" onkeydown={arrows}>
+			<div class="tabs bar" bind:clientWidth={barWidth} role="tablist" tabindex="-1" aria-label="Разделы настроек" onkeydown={arrows}>
 				{#each tabs as t (t.id)}
 					<button id="settings-tab-{t.id}" class:on={tab === t.id} role="tab" aria-selected={tab === t.id} aria-controls="settings-body" tabindex={tab === t.id ? 0 : -1} onclick={() => choose(t.id)}
 						><Icon d={t.icon} size={15} />{t.label}</button
@@ -87,7 +89,7 @@
 			aria-labelledby={tabs.length > 1 ? `settings-tab-${tab}` : undefined}
 			onclick={(e) => /** @type {HTMLElement} */ (e.target).closest('a[href^="/"]') && onclose()}
 		>
-			{#key tab}<Settings {tab} />{/key}
+			{#key tab}<Settings {tab} {choose} />{/key}
 		</div>
 	</div>
 </div>
@@ -147,7 +149,7 @@
 	.bar {
 		position: relative;
 		flex: none;
-		gap: 22px;
+		gap: 15px;
 		margin: 6px 24px 0;
 		border-bottom: 1px solid var(--hairline);
 	}

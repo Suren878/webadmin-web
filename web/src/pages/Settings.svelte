@@ -7,7 +7,8 @@
 		{ id: 'google', label: 'Google', icon: I.search, admin: true },
 		{ id: 'people', label: 'Участники', icon: I.users, admin: true },
 		{ id: 'ai', label: 'ИИ-помощник', icon: I.spark, admin: true },
-		{ id: 'updates', label: 'Обновления', icon: I.upload, admin: true },
+		{ id: 'site-git', label: 'Сайты из Git', icon: I.globe, admin: true },
+		{ id: 'updates', label: 'WebAdmin', icon: I.upload, admin: true },
 		{ id: 'keys', label: 'Мои ключи', icon: I.key, admin: false }
 	];
 </script>
@@ -23,8 +24,8 @@
 	import People from './People.svelte';
 	import AiSettings from './AiSettings.svelte';
 
-	/** @type {{ tab: string }} */
-	let { tab } = $props();
+	/** @type {{ tab: string, choose: (id: string) => void }} */
+	let { tab, choose } = $props();
 </script>
 
 {#if tab === 'servers'}
@@ -35,8 +36,16 @@
 	<People />
 {:else if tab === 'ai'}
 	<AiSettings />
+{:else if tab === 'site-git'}
+	{#await import('./settings/SiteUpdates.svelte')}
+		<div class="skeleton" style="height: 120px"></div>
+	{:then module}
+		<module.default />
+	{:catch}
+		<div class="note warn">Не удалось открыть список сайтов. Перезагрузите страницу.</div>
+	{/await}
 {:else if tab === 'updates'}
-	<Updates />
+	<Updates openSites={() => choose('site-git')} />
 {:else}
 	<Keys />
 {/if}

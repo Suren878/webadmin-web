@@ -8,6 +8,8 @@
 	import { ago, plural } from '../../lib/format.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 
+	/** @type {{ openSites: () => void }} */
+	let { openSites } = $props();
 	let form = $state({ url: '', branch: '' });
 	let editing = $state(false);
 	let busy = $state('');
@@ -128,6 +130,7 @@
 		{/if}
 	</div>
 	<div class="panel-body">
+		<button class="link small" onclick={openSites}>Перейти к обновлению сайтов из Git →</button>
 		{#if !u}
 			<div class="skeleton" style="height: 90px"></div>
 		{:else}
