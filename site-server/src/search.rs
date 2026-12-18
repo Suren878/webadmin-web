@@ -32,6 +32,9 @@ use crate::{
 
 /// Longest query read, in characters; words after the eighth are ignored.
 const MAX_QUERY: usize = 200;
+/// Pairs of characters looked for from one run of Chinese, Japanese or Thai: each is looked for in
+/// every page, so a 200-character run would cost 199 scans of the site.
+const MAX_GRAMS: usize = 24;
 const MAX_TOKENS: usize = 8;
 
 // ---------------------------------------------------------------- folding
@@ -181,7 +184,7 @@ fn tokens(folded: &str) -> Vec<Token> {
             let run = std::mem::take(piece);
             out.push(if dense {
                 let chars: Vec<char> = run.chars().collect();
-                let grams = if chars.len() <= 2 { vec![run.clone()] } else { chars.windows(2).map(|w| w.iter().collect()).collect() };
+                let grams = if chars.len() <= 2 { vec![run.clone()] } else { chars.windows(2).take(MAX_GRAMS).map(|w| w.iter().collect()).collect() };
                 Token::Dense { run, grams }
             } else {
                 Token::Word { stem: stem(&run), word: run }

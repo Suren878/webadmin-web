@@ -34,10 +34,14 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# The prompt comes on standard input; the answer is what the program prints.
+# The prompt comes on standard input; the answer is what the program prints. The prompt holds
+# what strangers wrote (the searches people make, the article): the program gets no tools, no
+# shell and none of the user's own settings or MCP servers, so nothing in it can make the model
+# read this computer's files (AI_TOKEN, the programs' keys) into its answer.
 COMMANDS = {
     "claude": 'claude -p --tools "" --output-format text',
-    "codex": "codex exec --skip-git-repo-check --sandbox read-only -",
+    "codex": "codex exec --ignore-user-config --ephemeral --skip-git-repo-check --disable apps --disable shell_tool "
+    "--sandbox read-only -c 'approval_policy=\"never\"' -c 'web_search=\"disabled\"' -",
     "gemini": "gemini",
 }
 MAX_TASKS = 12

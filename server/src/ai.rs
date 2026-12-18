@@ -111,8 +111,16 @@ fn json_in(output: &str) -> Option<Value> {
     serde_json::from_str(output.get(a..=b)?).ok()
 }
 
+/// Where a Markdown text links to: `[a](url)`, the definitions of `[a][1]` (`[1]: url`) and
+/// autolinks (`<https://…>`, `<a@b.c>`): the site server makes a link of each.
 fn links(md: &str) -> Vec<&str> {
-    md.split("](").skip(1).filter_map(|rest| rest.split([')', ' ']).next()).collect()
+    let inline = md.split("](").skip(1).filter_map(|rest| rest.split([')', ' ']).next());
+    let defined = md.lines().filter_map(|l| {
+        let (_, rest) = l.trim_start().strip_prefix('[')?.split_once("]:")?;
+        rest.split_whitespace().next().map(|u| u.trim_start_matches('<').trim_end_matches('>'))
+    });
+    let auto = md.split('<').skip(1).filter_map(|rest| rest.split('>').next()).filter(|u| !u.is_empty() && (u.contains(':') || u.contains('@')) && !u.contains(char::is_whitespace));
+    inline.chain(defined).chain(auto).collect()
 }
 
 fn marks<'a>(md: &'a str, open: &str, close: char) -> Vec<&'a str> {
@@ -158,7 +166,8 @@ pub fn validate(before: &Text, after: &Text, searches: &[String]) -> Result<(), 
         return Err(format!("пропал адрес заголовка {{#{lost}}}: на него могут вести ссылки"));
     }
     let old = links(&before.body);
-    let known = |l: &str| old.contains(&l) || (l.starts_with('/') && !l.starts_with("//")) || l.starts_with('#');
+    // `/\\host` is `//host` to a browser
+    let known = |l: &str| old.contains(&l) || (l.starts_with('/') && !l.starts_with("//") && !l.starts_with("/\\")) || l.starts_with('#');
     let texts = after.faq.iter().map(|x| x.a.as_str()).chain([after.body.as_str(), after.lead.as_str()]);
     for text in texts {
         if let Some(l) = links(text).into_iter().find(|l| !known(l) && !before.faq.iter().any(|x| links(&x.a).contains(l))) {
@@ -370,6 +379,15 @@ async fn text_and_date(st: &Shared, j: &Job) -> Result<(Text, Option<String>), S
     Ok((text, since))
 }
 
+/// Whether the job's article, or its whole server, was deleted (not merely out of reach).
+async fn gone(st: &Shared, j: &Job) -> bool {
+    let s = match servers::find(st, j.server).await {
+        Ok(s) => s,
+        Err(r) => return r.status() == StatusCode::NOT_FOUND,
+    };
+    matches!(servers::call(st, &s, Method::GET, &format!("articles/{}", j.article), AUTHOR, None).await, Ok((status, ..)) if status == StatusCode::NOT_FOUND)
+}
+
 /// The article's text on the site right now, and whether it is published.
 async fn text_now(st: &Shared, j: &Job) -> Result<(Text, bool), String> {
     text_and_date(st, j).await.map(|(t, since)| (t, since.is_some()))
@@ -461,7 +479,17 @@ async fn apply(st: &Shared, id: i64) -> Result<(), String> {
 /// Puts back the text from before the edit (when nobody has changed the article since).
 async fn take_back(st: &Shared, id: i64, why: &str) -> Result<(), String> {
     let j = job(st, id).await?;
-    let (now_text, _) = text_now(st, &j).await?;
+    let now_text = match text_now(st, &j).await {
+        Ok((t, _)) => t,
+        // the article or its server is no more: nothing to put back, and the job must not stay
+        // watched for ever (it would hold a place of the site's WATCH_MAX); its clicks fell with
+        // the article, so the helper learns nothing from it
+        Err(_) if gone(st, &j).await => {
+            db(st, move |c| c.execute("UPDATE ai_jobs SET verdict = 'unclear' WHERE id = ?1", [id]).map(|_| ())).await?;
+            return set(st, id, "reverted", format!("{why}; статьи больше нет на сайте")).await;
+        }
+        Err(e) => return Err(e),
+    };
     let note = if Some(&now_text) == j.after.as_ref() {
         save_text(st, &j, &j.before).await?;
         why.to_owned()
@@ -851,6 +879,10 @@ mod tests {
         assert!(with(&|a| a.body = a.body.replace(" {#how}", "")).unwrap_err().contains("{#how}"));
         assert!(with(&|a| a.body = a.body[..200].to_owned()).is_err());
         assert!(with(&|a| a.body += "\n\n[best](https://spam.example/)").unwrap_err().contains("spam.example"));
+        assert!(with(&|a| a.body += "\n\n[best][1]\n\n[1]: https://spam.example/ \"t\"").unwrap_err().contains("spam.example"));
+        assert!(with(&|a| a.body += "\n\nSee <https://spam.example/>.").unwrap_err().contains("spam.example"));
+        assert!(with(&|a| a.body += "\n\n[x](/\\spam.example)").is_err());
+        assert!(with(&|a| a.body += "\n\nSmaller files <5 MB and > 1 MB.").is_ok());
         assert!(with(&|a| a.body += "\n\nAlso [split](/split-pdf/) and [the spec](https://example.org/spec).").is_ok());
         assert!(with(&|a| a.faq.clear()).unwrap_err().contains("Is it free?"));
         assert!(with(&|a| a.faq.push(Qa { q: "Is it safe?".into(), a: "The file stays on your device.".into() })).is_ok());

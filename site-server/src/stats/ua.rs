@@ -114,10 +114,11 @@ pub fn is_bot(ua: &str, headers: &HeaderMap) -> bool {
         return true;
     }
     // Chrome and Edge since 2021 send client hints over HTTPS; a desktop "Chrome" that does not
-    // is a script wearing its name
+    // is a script wearing its name. Only Blink sends them: Chrome and Edge on iPhone and iPad
+    // (CriOS/, EdgiOS/) are WebKit and say no "Chrome/".
     let (name, major) = browser(ua);
     let https = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("https"));
-    https && matches!(name, "Chrome" | "Edge") && major >= 90 && !ua.contains("Android") && headers.get("sec-ch-ua").is_none()
+    https && matches!(name, "Chrome" | "Edge") && major >= 90 && ua.contains("Chrome/") && !ua.contains("Android") && headers.get("sec-ch-ua").is_none()
 }
 
 #[cfg(test)]
@@ -174,6 +175,12 @@ mod tests {
         assert!(is_bot(CHROME_MAC, &tls));
         assert!(!is_bot(CHROME_MAC, &HeaderMap::new()), "plain HTTP: no hints anyway");
         assert!(!is_bot(ANDROID, &tls) && !is_bot(SAFARI_MAC, &tls) && !is_bot(FIREFOX, &tls));
+        // Chrome and Edge on iOS are WebKit: they never send client hints
+        const CHROME_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/141.0.7390.41 Mobile/15E148 Safari/604.1";
+        const EDGE_IPAD: &str = "Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/141.0.3537.71 Mobile/15E148 Safari/605.1.15";
+        assert_eq!(browser(CHROME_IPHONE), ("Chrome", 141));
+        assert_eq!(browser(EDGE_IPAD), ("Edge", 141));
+        assert!(!is_bot(CHROME_IPHONE, &tls) && !is_bot(EDGE_IPAD, &tls));
         let mut prefetch = hinted.clone();
         prefetch.insert("sec-purpose", "prefetch;prerender".parse().unwrap());
         assert!(is_bot(CHROME_MAC, &prefetch));

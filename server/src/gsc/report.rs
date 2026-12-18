@@ -131,6 +131,23 @@ fn scan_pages(c: &Connection, site: &str, from: i64, to: i64, country: &str, dev
     Ok(())
 }
 
+/// The rows of `pages` of one page of a site between two days (of one country and device, when
+/// given): through `pages_by_page`, not the whole site.
+fn scan_page(c: &Connection, site: &str, page: &str, from: i64, to: i64, country: &str, device: &str, mut f: impl FnMut(i64, &str, &str, &str, i64, i64, f64)) -> rusqlite::Result<()> {
+    let mut q = c.prepare_cached(
+        "SELECT day, page, country, device, clicks, impressions, pos FROM pages INDEXED BY pages_by_page
+         WHERE site = ?1 AND page = ?2 AND day BETWEEN ?3 AND ?4 AND (?5 = '' OR country = ?5) AND (?6 = '' OR device = ?6)",
+    )?;
+    let mut rows = q.query(params![site, page, from, to, country, device])?;
+    while let Some(r) = rows.next()? {
+        let page = r.get_ref(1)?.as_str()?;
+        let country = r.get_ref(2)?.as_str()?;
+        let device = r.get_ref(3)?.as_str()?;
+        f(r.get(0)?, page, country, device, r.get(4)?, r.get(5)?, r.get(6)?);
+    }
+    Ok(())
+}
+
 /// Every row of `queries` of a site between two days (of one page, or one country, when given).
 fn scan_queries(c: &Connection, site: &str, from: i64, to: i64, country: &str, page: &str, mut f: impl FnMut(i64, &str, &str, &str, i64, i64, f64)) -> rusqlite::Result<()> {
     let sql = if page.is_empty() {
@@ -847,10 +864,7 @@ pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Me
     let mut by_day: HashMap<i64, Agg> = HashMap::new();
     let mut by_country: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut by_device: HashMap<String, (Agg, Agg)> = HashMap::new();
-    scan_pages(c, &row.site, range.pfrom, range.to, opt(&p.country), opt(&p.device), |day, page, country, device, cl, im, pos| {
-        if page != path {
-            return;
-        }
+    scan_page(c, &row.site, &path, range.pfrom, range.to, opt(&p.country), opt(&p.device), |day, _, country, device, cl, im, pos| {
         let cur = range.cur(day);
         if cur {
             tot.add(cl, im, pos);
@@ -1053,13 +1067,18 @@ pub fn index(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Valu
 fn change_metrics(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite::Result<Vec<Value>> {
     let last = last_day(c, row)?;
     let mut daily: HashMap<(String, i64), Agg> = HashMap::new();
-    if let (Some(last), Some(lo), Some(hi)) = (last, changes.iter().map(|x| x.day).min(), changes.iter().map(|x| x.day).max()) {
-        let paths: HashSet<&str> = changes.iter().map(|x| x.path.as_str()).collect();
-        scan_pages(c, &row.site, lo - 14, (hi + 14).min(last), "", "", |day, page, _, _, cl, im, pos| {
-            if paths.contains(page) {
+    if let Some(last) = last {
+        // each page around its own changes, through `pages_by_page`
+        let mut spans: HashMap<&str, (i64, i64)> = HashMap::new();
+        for x in changes {
+            let e = spans.entry(x.path.as_str()).or_insert((x.day, x.day));
+            *e = (e.0.min(x.day), e.1.max(x.day));
+        }
+        for (path, (lo, hi)) in spans {
+            scan_page(c, &row.site, path, lo - 14, (hi + 14).min(last), "", "", |day, page, _, _, cl, im, pos| {
                 daily.entry((page.to_owned(), day)).or_default().add(cl, im, pos);
-            }
-        })?;
+            })?;
+        }
     }
     let window = |path: &str, from: i64, to: i64| -> (Agg, i64) {
         let mut a = Agg::default();
@@ -1213,24 +1232,51 @@ pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[St
     // clicks can speak only where there are some: what the page was expected to get in the days
     // after, or what it did get
     let told = expected * na >= AI_MIN_CLICKS || pa.clicks as f64 >= AI_MIN_CLICKS;
+    // a few clicks a day wander by chance: a change counts only where chance hardly explains it
+    let (z, zc) = (rate_z(pb.clicks, nb, pa.clicks, na, trend), ctr_z(&pb, &pa));
     let verdict = if days < 7 {
         "early"
     } else if !told {
         if days >= 14 { "unclear" } else { "early" }
-    } else if enough && a <= expected * 0.5 && expected - a >= 0.5 {
+    } else if enough && a <= expected * 0.5 && expected - a >= 0.5 && z <= -SURE {
         // a page that lost half of its clicks is not waited on
         "worse"
     } else if days < 14 {
         "early"
-    } else if (a >= expected * 1.15 && a - expected >= 0.3) || (enough && ac >= bc * 1.2 && a >= expected) {
+    } else if (a >= expected * 1.15 && a - expected >= 0.3 && z >= SURE) || (enough && ac >= bc * 1.2 && a >= expected && zc >= SURE) {
         "better"
-    } else if (a <= expected * 0.85 && expected - a >= 0.3) || (enough && ac <= bc * 0.8 && a <= expected) {
+    } else if (a <= expected * 0.85 && expected - a >= 0.3 && z <= -SURE) || (enough && ac <= bc * 0.8 && a <= expected && zc <= -SURE) {
         "worse"
     } else {
         "same"
     };
     let side = |x: &Agg, n: f64| json!({ "clicks": r1(x.clicks as f64 / n), "impressions": r1(x.impressions as f64 / n), "ctr": r4(x.ctr()), "position": if x.impressions > 0 { Value::from(r1(x.position())) } else { Value::Null } });
-    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&pb, nb), "after": side(&pa, na), "trend": r4(trend), "expected": r1(expected) }))
+    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&pb, nb), "after": side(&pa, na), "trend": r4(trend), "expected": r1(expected), "z": r1(z) }))
+}
+
+/// How far from chance a verdict has to be: a z of 1.96 leaves a one-in-twenty chance that a
+/// change that did nothing is called better or worse.
+const SURE: f64 = 1.96;
+
+/// Clicks before (over `nb` days) and after (over `na` days): how many standard deviations the
+/// after-days' share of all of them is from the share the days and the site's trend give, were
+/// the change to have done nothing (the clicks of a page as a Poisson count).
+fn rate_z(before: i64, nb: f64, after: i64, na: f64, trend: f64) -> f64 {
+    let n = (before + after) as f64;
+    let p = na * trend / (na * trend + nb);
+    let sd = (n * p * (1.0 - p)).sqrt();
+    if n <= 0.0 || sd <= 0.0 { 0.0 } else { (after as f64 - n * p) / sd }
+}
+
+/// The CTR after against the CTR before, in standard deviations (two proportions).
+fn ctr_z(before: &Agg, after: &Agg) -> f64 {
+    let (n1, n2) = (before.impressions as f64, after.impressions as f64);
+    if n1 <= 0.0 || n2 <= 0.0 {
+        return 0.0;
+    }
+    let p = (before.clicks + after.clicks) as f64 / (n1 + n2);
+    let sd = (p * (1.0 - p) * (1.0 / n1 + 1.0 / n2)).sqrt();
+    if sd <= 0.0 { 0.0 } else { (after.ctr() - before.ctr()) / sd }
 }
 
 /// Whether the words of a search are in a title (as the reports judge it).
@@ -1241,6 +1287,25 @@ pub fn search_in_title(query: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chance_is_not_a_verdict() {
+        // one click a day, 28 before and 14 after with nothing changed: well within chance
+        assert!(rate_z(28, 28.0, 14, 14.0, 1.0).abs() < 0.01);
+        // the noise one in nine no-op edits shows (9 after instead of 14) is not significant
+        assert!(rate_z(28, 28.0, 9, 14.0, 1.0) > -SURE);
+        assert!(rate_z(28, 28.0, 19, 14.0, 1.0) < SURE);
+        // two clicks a day that became none for 17 days is
+        assert!(rate_z(56, 28.0, 0, 17.0, 1.0) < -SURE);
+        // a page that doubled its clicks on many of them is
+        assert!(rate_z(280, 28.0, 280, 14.0, 1.0) > SURE);
+        // the site's own growth explains a page's
+        assert!(rate_z(280, 28.0, 280, 14.0, 2.0).abs() < 0.01);
+        let agg = |clicks, impressions| Agg { clicks, impressions, ..Agg::default() };
+        assert!(ctr_z(&agg(20, 1000), &agg(12, 500)).abs() < SURE);
+        assert!(ctr_z(&agg(200, 10000), &agg(200, 5000)) > SURE);
+        assert_eq!(ctr_z(&agg(0, 0), &agg(3, 10)), 0.0);
+    }
 
     #[test]
     fn titles_and_searches() {

@@ -436,12 +436,53 @@ async fn capped(mut res: reqwest::Response, limit: usize) -> Result<String, Stri
 fn private_host(url: &str) -> bool {
     let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())) else { return true };
     match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
-        }
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80,
+        Ok(ip) => private_ip(ip),
         Err(_) => host == "localhost" || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|s| host.ends_with(s)) || !host.contains('.'),
     }
+}
+
+/// An address of this computer, its networks or the cloud's metadata service (an IPv4 address
+/// written as IPv6, `::ffff:127.0.0.1`, too).
+fn private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        std::net::IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(v4) => private_ip(v4.into()),
+            None => ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
+/// Names of other sites resolved without the private addresses: a link may name a host whose
+/// DNS points inside (`internal.example.com` → 10.0.0.5), and the walk would knock there.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.filter(|a| !private_ip(a.ip())).collect();
+            if addrs.is_empty() {
+                return Err(format!("{host}: only private addresses").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// The client for the links to other sites: their own addresses, public ones only.
+fn external_client() -> reqwest::Client {
+    crate::tls_ready();
+    reqwest::Client::builder()
+        .user_agent(concat!("webadmin-seo/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Suren878/webadmin-web)"))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(PublicOnly)
+        .build()
+        .expect("http client")
 }
 
 struct Issue {
@@ -633,10 +674,11 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
     let mut ext_results: HashMap<String, Fetched> = HashMap::new();
     let mut set: JoinSet<(String, Fetched)> = JoinSet::new();
     let mut it = w.externals.keys().take(MAX_EXTERNAL).cloned().collect::<Vec<_>>().into_iter();
+    let outside = external_client();
     loop {
         while set.len() < 4 {
             let Some(u) = it.next() else { break };
-            set.spawn(fetch(w.client.clone(), u, false));
+            set.spawn(fetch(outside.clone(), u, false));
         }
         let Some(done) = set.join_next().await else { break };
         if let Ok((u, f)) = done {
@@ -1188,12 +1230,20 @@ mod tests {
 
     #[test]
     fn private_addresses() {
-        for u in ["http://127.0.0.1:8080/", "http://10.0.0.5/", "http://169.254.169.254/latest/", "http://[::1]/", "http://localhost/", "http://router/", "http://nas.local/", "http://100.64.1.1/"] {
+        for u in ["http://127.0.0.1:8080/", "http://10.0.0.5/", "http://169.254.169.254/latest/", "http://[::1]/", "http://localhost/", "http://router/", "http://nas.local/", "http://100.64.1.1/", "http://[::ffff:127.0.0.1]/", "http://[::ffff:a9fe:a9fe]/"] {
             assert!(private_host(u), "{u}");
         }
-        for u in ["https://github.com/x", "http://8.8.8.8/", "https://pdfmx.com/"] {
+        for u in ["https://github.com/x", "http://8.8.8.8/", "https://pdfmx.com/", "http://[::ffff:8.8.8.8]/"] {
             assert!(!private_host(u), "{u}");
         }
+    }
+
+    #[tokio::test]
+    async fn names_that_point_inside_are_not_reached() {
+        use reqwest::dns::Resolve;
+        // `localhost` is a name like any other to the resolver, and it points inside
+        let err = PublicOnly.resolve("localhost".parse().unwrap()).await.err().expect("refused");
+        assert!(err.to_string().contains("private"), "{err}");
     }
 
     #[test]

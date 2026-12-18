@@ -330,6 +330,19 @@ async fn build_internals_are_never_served() {
 }
 
 #[tokio::test]
+async fn no_redirect_to_another_site() {
+    let f = fixture(true);
+    for path in ["//evil.example/index.html", "//evil.example/", "/\\evil.example/index.html"] {
+        let res = get(&f.st, "pdfmx.com", path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        assert!(res.headers().get(header::LOCATION).is_none(), "{path}");
+    }
+    // the site's own `/x/index.html` still goes to `/x/`
+    let res = get(&f.st, "pdfmx.com", "/index.html").await;
+    assert_eq!(res.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/"));
+}
+
+#[tokio::test]
 async fn missing_pages_answer_in_the_language_of_the_address() {
     let f = fixture(false);
     write(&f.pdf.0, "_shell/404/index.html", "pdf 404 en");

@@ -182,8 +182,17 @@ async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
     site.abort();
     let _ = site.await;
     let cancel = json!({"action":"cancel","article":9,"revision":1});
+    // with the strategy switched off the queue takes no new dates, but can still be read and cancelled
+    let mut off = active.clone();
+    off["strategyEnabled"] = json!(false);
+    fs::write(&plan, off.to_string()).unwrap();
+    assert_eq!(call(&st, "", None, S::OK).await["total"], 1);
+    let mut again = add.clone();
+    again["revision"] = json!(1);
+    call(&st, "", Some(&again), S::NOT_FOUND).await;
     call(&st, "", Some(&cancel), S::OK).await;
     call(&st, "", Some(&cancel), S::CONFLICT).await;
+    fs::write(&plan, active.to_string()).unwrap();
     call(&st, "", Some(&add), S::BAD_GATEWAY).await;
     assert_eq!(call(&st, "", None, S::OK).await["total"], 0);
     saved["site"] = json!("elsewhere");

@@ -3,6 +3,8 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
+# older versions read some dates and run some steps differently, without an error
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "schedule.sh: Python 3.11 or newer is needed" >&2; exit 1; }
 : "${EDITORIAL_ROOT:=/var/lib/webadmin-editorial}"
 exec 9>"$EDITORIAL_ROOT/cron.lock"
 configs="$EDITORIAL_ROOT/configs"
@@ -23,9 +25,12 @@ case "$1" in
     ;;
   checkpoints)
     flock 9
+    # one project's failure must not keep the next ones from their checks
+    failure=0
     for config in "$configs"/*.json; do
-      python3 -B checkpoints.py "$config" "${EDITORIAL_CONTAINER:?missing operator container}"
+      python3 -B checkpoints.py "$config" "${EDITORIAL_CONTAINER:?missing operator container}" || failure=1
     done
+    exit "$failure"
     ;;
   *) exit 2 ;;
 esac

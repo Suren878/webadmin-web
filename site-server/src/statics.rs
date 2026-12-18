@@ -26,7 +26,9 @@ pub async fn handler(State(st): State<Shared>, req: Request) -> Response {
     let idx = st.site_index(req.headers());
     let site = &st.sites[idx];
     let path = req.uri().path().to_owned();
-    if is_private(&path) {
+    // `//host/…` and `/\host/…` are not this site's addresses, and a redirect built from them
+    // (`/x/index.html` → `/x/`) would send the browser to another site
+    if is_private(&path) || path.starts_with("//") || path.starts_with("/\\") {
         return not_found_page(site, &path).await;
     }
     let readable = matches!(*req.method(), Method::GET | Method::HEAD);

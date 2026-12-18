@@ -16,6 +16,10 @@ pub mod sites;
 use std::{
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -40,6 +44,11 @@ const ALIVE: Duration = Duration::from_secs(30);
 const STALE: i64 = 10 * 60;
 /// Lines of the last job's output the page shows.
 const LOG_LINES: usize = 80;
+
+/// One request at a time: two admins (or a double click) must not both find the way free.
+static ASKING: Mutex<()> = Mutex::new(());
+/// Each write gets its own temporary file.
+static TMP: AtomicU64 = AtomicU64::new(0);
 
 pub struct Updates {
     dir: PathBuf,
@@ -83,11 +92,16 @@ impl Updates {
     /// reads half of it.
     fn write(&self, name: &str, v: &Value) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.file(&format!(".{name}.tmp"));
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(v.to_string().as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, self.file(name))
+        let tmp = self.file(&format!(".{name}.{}.{}.tmp", std::process::id(), TMP.fetch_add(1, Ordering::Relaxed)));
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+            f.write_all(v.to_string().as_bytes())?;
+            f.sync_all()
+        });
+        let done = written.and_then(|()| std::fs::rename(&tmp, self.file(name)));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        done
     }
 
     /// What the page shows: the repository, the running version, the updater, the last check and job.
@@ -97,7 +111,11 @@ impl Updates {
         let seen = seen.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs());
         let log = std::fs::read_to_string(self.file("log.txt")).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
-        let state = self.state();
+        let mut state = self.state();
+        // the folder's own remote may carry a token (`https://x-access-token:…@github.com/…`)
+        if let Some(origin) = state["origin"].as_str() {
+            state["origin"] = json!(without_login(origin));
+        }
         json!({
             "repo": self.repo(),
             "running": self.commit,
@@ -110,6 +128,7 @@ impl Updates {
 
     /// Leaves a request for the updater, unless it is busy with another one.
     fn ask(&self, action: &str, commit: Option<&str>, by: &str) -> Result<(), (StatusCode, String)> {
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         let Some(repo) = self.repo() else { return Err((StatusCode::BAD_REQUEST, "сначала дайте ссылку на репозиторий".into())) };
         let state = self.state();
         if Self::managed_repo(&state).is_some_and(|source| source != repo) {
@@ -137,6 +156,20 @@ impl Updates {
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// A repository's address without the login, password or token in it; an address that does not
+/// parse is not shown at all.
+fn without_login(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        Err(_) if !url.contains('@') => url.to_owned(),
+        Err(_) => String::new(),
+    }
 }
 
 /// `github.com/owner/repo`, `https://github.com/owner/repo.git` → an https address without a
@@ -297,5 +330,21 @@ mod tests {
         for bad in ["-x", "a..b", "a b", "/a", "a/", "a.lock", "a:b", "a;rm"] {
             assert!(checked_repo("github.com/a/b", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_page_never_sees_a_token_in_the_folders_remote() {
+        let dir = std::env::temp_dir().join(format!("webadmin-update-{}-{}", std::process::id(), now_secs()));
+        let u = Updates::new(dir.clone(), String::new());
+        u.write("state.json", &json!({ "origin": "https://x-access-token:ghp_secret@github.com/o/r.git", "origin_branch": "main" })).unwrap();
+        let shown = u.status();
+        assert_eq!(shown["state"]["origin"], "https://github.com/o/r.git");
+        assert!(!shown.to_string().contains("ghp_secret"));
+        assert_eq!(without_login("git@github.com:o/r.git"), "");
+        assert_eq!(without_login("https://github.com/o/r"), "https://github.com/o/r");
+        // no temporary files are left behind
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

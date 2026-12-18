@@ -114,7 +114,8 @@ fn storage_error(e: impl std::fmt::Display) -> Response {
 
 // Check the plan on each read and again under the write lock after fetching
 // the draft. No lock is held across an HTTP call.
-async fn queue(st: &Shared, server: i64, site: &str, change: Option<Change>) -> Result<Queue, Response> {
+// `dating`: a new date is about to be asked for (checked before the draft is fetched).
+async fn queue(st: &Shared, server: i64, site: &str, change: Option<Change>, dating: bool) -> Result<Queue, Response> {
     if server < 1 || site.is_empty() || site.len() > 128 || !site.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return Err(error(StatusCode::BAD_REQUEST, "Неверный адрес проекта"));
     }
@@ -133,12 +134,12 @@ async fn queue(st: &Shared, server: i64, site: &str, change: Option<Change>) -> 
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(inactive()),
             v => v.map_err(storage_error)?,
         };
-        if plan["server"] != server
-            || plan["site"] != site
-            || plan["available"] != true
-            || plan["strategyEnabled"] != true
-            || plan["automation"].as_object().is_none_or(|p| p.is_empty())
-        {
+        if plan["server"] != server || plan["site"] != site {
+            return Err(inactive());
+        }
+        // a switched-off plan takes no new dates, but what is queued can still be seen and cancelled
+        let active = plan["available"] == true && plan["strategyEnabled"] == true && plan["automation"].as_object().is_some_and(|p| !p.is_empty());
+        if !active && (dating || matches!(change, Some(Change::Schedule { .. }))) {
             return Err(inactive());
         }
         let dir = root.join("publications");
@@ -147,6 +148,7 @@ async fn queue(st: &Shared, server: i64, site: &str, change: Option<Change>) -> 
             return Err(storage_error("unexpected symlink"));
         }
         let mut q: Queue = match editorial::read(&path, LIMIT) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !active => return Err(inactive()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Queue {
                 server,
                 site: site.clone(),
@@ -256,12 +258,12 @@ pub struct View {
 }
 
 async fn get(st: Shared, server: i64, site: String, view: View) -> Result<Response, Response> {
-    let q = queue(&st, server, &site, None).await?;
+    let q = queue(&st, server, &site, None, false).await?;
     let s = servers::find(&st, server).await?;
     if let Some(id) = view.article {
         let mut data = article(&st, &s, &site, id).await?;
         // An editor may have cancelled while the site was answering.
-        if queue(&st, server, &site, None).await?.revision != q.revision {
+        if queue(&st, server, &site, None, false).await?.revision != q.revision {
             return Err(conflict());
         }
         let queued = q.lookup(id);
@@ -311,13 +313,13 @@ pub async fn show(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
 async fn update(st: Shared, server: i64, site: String, body: Bytes) -> Result<Response, Response> {
     let change: Change = parse(&body)?;
     if let Change::Schedule { article: id, version, .. } = &change {
-        queue(&st, server, &site, None).await?;
+        queue(&st, server, &site, None, true).await?;
         let s = servers::find(&st, server).await?;
         let data = article(&st, &s, &site, *id).await?;
         check_draft(&data, Some(version))?;
     }
     // A user must still be able to cancel when the site is unavailable.
-    let q = queue(&st, server, &site, Some(change)).await?;
+    let q = queue(&st, server, &site, Some(change), false).await?;
     Ok(json_ok(&json!({"revision": q.revision})))
 }
 

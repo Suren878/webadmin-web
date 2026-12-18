@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS pages (
     clicks INTEGER NOT NULL, impressions INTEGER NOT NULL, pos REAL NOT NULL,
     PRIMARY KEY (site, day, page, country, device)
 ) WITHOUT ROWID;
+-- One page's rows (its report, the weeks around its changes) without reading the whole site.
+CREATE INDEX IF NOT EXISTS pages_by_page ON pages (site, page, day);
 
 -- By the words searched for, and the page shown.
 CREATE TABLE IF NOT EXISTS queries (

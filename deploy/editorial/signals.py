@@ -171,7 +171,8 @@ def utc_day(stamp):
     if not stamp:
         return None
     try:
-        value = datetime.fromisoformat(stamp)
+        # the site server writes `…Z`, which Python reads only from 3.11
+        value = datetime.fromisoformat(stamp[:-1] + "+00:00" if isinstance(stamp, str) and stamp.endswith("Z") else stamp)
     except (ValueError, TypeError):
         return None
     if value.tzinfo:

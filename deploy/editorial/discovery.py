@@ -129,14 +129,59 @@ def topic(text):
     return tuple(word for word in words if word not in STOP)
 
 
-def similar(a, b):
+# Words that add no intent of their own: "compress pdf online" asks what "compress pdf" asks.
+GENERIC = set(
+    "online free file files size fast quick quickly best easy easily tool tools app convert converter "
+    "онлайн бесплатно бесплатный файл файлы размер быстро лучший легко программа сервис конвертер "
+    "конвертировать".split()
+)
+DIRECTION = re.compile(r"([^\W_]+)\s+(?:to|into|в|во|→|->)\s+([^\W_]+)")
+
+
+def direction(text):
+    """`PDF to Word converter` → ("pdf", "word"): the two sides of a conversion, in order."""
+    text = re.sub(r"[-_]+", " ", unicodedata.normalize("NFKC", text).casefold().replace("ё", "е"))
+    match = DIRECTION.search(text)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _stem(word):
+    return word if len(word) <= 4 else word[: max(4, len(word) - len(word) // 3)]
+
+
+def _same(a, b):
+    """One word in two forms: "photo" and "photos", "convert" and "converter" (numbers and short
+    words only as they are: "10" is not "1")."""
     if a == b:
         return True
-    # Short directional intents such as PNG to JPG and JPG to PNG must remain distinct.
-    if min(len(a), len(b)) < 3:
+    if min(len(a), len(b)) < 4 or not (a.isalpha() and b.isalpha()):
         return False
-    common = set(a).intersection(b)
-    return len(common) >= 3 and len(common) / len(set(a).union(b)) >= 0.8
+    return a.startswith(_stem(b)) or b.startswith(_stem(a))
+
+
+def similar(a, b, da=None, db=None):
+    """Whether two topics ask the same thing: equal; the shorter one inside the longer, in its
+    order, with only generic words added; or, from three words, nearly all words shared in any
+    form. `da`, `db`: their directions (`direction()`), which must agree when both have one."""
+    if da and db and not (_same(da[0], db[0]) and _same(da[1], db[1])):
+        return False
+    if a == b:
+        return True
+    short, long = sorted((a, b), key=len)
+    matched, rest, last, ordered = 0, list(enumerate(long)), -1, True
+    for word in short:
+        hit = next((k for k, (_, other) in enumerate(rest) if _same(word, other)), None)
+        if hit is None:
+            continue
+        index, _ = rest.pop(hit)
+        ordered = ordered and index > last
+        last, matched = index, matched + 1
+    if len(short) >= 2 and matched == len(short) and ordered and all(word in GENERIC for _, word in rest):
+        return True
+    # Short directional intents such as PNG to JPG and JPG to PNG must remain distinct.
+    if len(short) < 3:
+        return False
+    return matched >= 3 and matched / (len(a) + len(b) - matched) >= 0.8
 
 
 def clean(value, limit):
@@ -147,9 +192,10 @@ def clean(value, limit):
 
 def filter_ideas(items, data, locked):
     """Recheck cached proposals against today's inventory and higher-priority proposals."""
-    seen = {topic(t) for t in data["titles"].values() if t}
+    key = lambda text: (topic(text), direction(text))
+    seen = {key(t) for t in data["titles"].values() if t}
     for path in set(data.get("pages", {})) | set(data["titles"]) | set(locked):
-        seen.add(topic(unquote(path.rstrip("/").rsplit("/", 1)[-1])))
+        seen.add(key(unquote(path.rstrip("/").rsplit("/", 1)[-1])))
     result = []
     for item in items:
         if not isinstance(item, dict):
@@ -162,10 +208,10 @@ def filter_ideas(items, data, locked):
             continue
         if not all(evidence_host(url) for url in urls):
             continue
-        keys = (topic(title), topic(keyword))
-        if not all(keys):
+        keys = (key(title), key(keyword))
+        if not all(k[0] for k in keys):
             continue
-        if not any(similar(new, old) for new in keys for old in seen):
+        if not any(similar(new, old, new_dir, old_dir) for new, new_dir in keys for old, old_dir in seen):
             result.append(dict(item, title=title, keyword=keyword, detail=detail, evidence=list(dict.fromkeys(urls))))
         # A published keyword also blocks a repeat of that proposal's alternate headline.
         seen.update(keys)

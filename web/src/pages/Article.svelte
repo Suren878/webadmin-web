@@ -147,9 +147,12 @@
 	marked.use({
 		renderer: {
 			html: ({ text }) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;'),
-			// only web, mail and the site's own addresses; a `javascript:` link stays plain text
+			// only web, mail and the site's own addresses; a `javascript:` link stays plain text, also
+			// written as the browser will read it (`java&#9;script:`, `javascript&colon;`)
 			link(token) {
-				const href = String(token.href ?? '').trim();
+				const read = document.createElement('textarea');
+				read.innerHTML = String(token.href ?? '');
+				const href = read.value.replace(/[\t\n\r]/g, '').replace(/^[\x00-\x20]+/, '');
 				const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(href)?.[1]?.toLowerCase();
 				if (scheme && !['http', 'https', 'mailto'].includes(scheme)) return this.parser.parseInline(token.tokens);
 				return false;

@@ -16,7 +16,7 @@
 
 use std::collections::HashSet;
 
-use pulldown_cmark::{Alignment, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd, TextMergeStream, html};
+use pulldown_cmark::{Alignment, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
 use crate::template::escape;
 
@@ -200,7 +200,7 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
                 out.push(Event::Html(close.into()));
                 col += 1;
             }
-            Event::Start(Tag::Link { dest_url, title, .. }) => match link_href(&dest_url, ctx) {
+            Event::Start(Tag::Link { link_type, dest_url, title, .. }) => match link_href(&if link_type == LinkType::Email { format!("mailto:{dest_url}") } else { dest_url.to_string() }, ctx) {
                 Some((href, external)) => {
                     let mut a = format!("<a href=\"{}\"", escape(&href));
                     if !title.is_empty() {
@@ -337,6 +337,14 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF)
 }
 
+/// A combining mark (a vowel sign of Hindi or Bengali, an accent written apart): not a letter
+/// to `char::is_alphanumeric`, but part of the word. The Indic blocks hold their dandas too,
+/// which end a sentence.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0900..=0x0DFF | 0x0E31..=0x0E4E | 0x0EB1..=0x0ECD | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+        && !matches!(c, '\u{0964}' | '\u{0965}' | '\u{0970}' | '\u{0DF4}')
+}
+
 pub fn count_words(s: &str) -> f64 {
     let mut n = 0.0;
     let mut in_word = false;
@@ -349,6 +357,8 @@ pub fn count_words(s: &str) -> f64 {
                 n += 1.0;
                 in_word = true;
             }
+        } else if in_word && is_mark(c) {
+            // a vowel sign or accent of the letter before it: still the same word
         } else if !(in_word && (c == '\'' || c == '’' || c == '-')) {
             in_word = false;
         }
@@ -385,6 +395,12 @@ fn unique(base: String, ids: &mut HashSet<String>) -> String {
     id
 }
 
+/// A URL as a browser reads it: without the spaces and control characters around it and the
+/// tabs and line breaks inside (`java&#9;script:` is `javascript:` to a browser).
+fn clean_url(url: &str) -> String {
+    url.trim_matches(|c: char| c <= ' ' || c.is_whitespace()).chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect()
+}
+
 /// Scheme of a URL (`https`, `mailto`), if it has one.
 fn scheme(url: &str) -> Option<String> {
     let colon = url.find(':')?;
@@ -395,12 +411,14 @@ fn scheme(url: &str) -> Option<String> {
 
 /// Relative or http(s): safe in `src`/`href`.
 fn web_url(url: &CowStr) -> bool {
-    scheme(url.trim()).is_none_or(|s| s == "http" || s == "https")
+    let url = clean_url(url);
+    scheme(&url).is_none_or(|s| s == "http" || s == "https") && !url.starts_with("/\\")
 }
 
 /// `(href, external)`, or `None` to drop the link.
 fn link_href(dest: &str, ctx: &Ctx) -> Option<(String, bool)> {
-    let d = dest.trim();
+    let d = clean_url(dest);
+    let d = d.as_str();
     let (target, fragment) = match d.split_once('#') {
         Some((t, f)) => (t, Some(f)),
         None => (d, None),
@@ -422,6 +440,8 @@ fn link_href(dest: &str, ctx: &Ctx) -> Option<(String, bool)> {
         Some("http" | "https") => Some((d.to_owned(), !own)),
         Some("mailto" | "tel") => Some((d.to_owned(), false)),
         Some(_) => None,
+        // `/\host` is `//host` to a browser
+        None if d.starts_with("/\\") => Some((format!("//{}", &d[2..]), true)),
         None if d.starts_with("//") => Some((d.to_owned(), true)),
         None => Some((d.to_owned(), false)),
     }
@@ -513,6 +533,15 @@ mod tests {
         assert!(r.html.contains("<a href=\"mailto:x@y.z\">e</a>"), "{}", r.html);
         assert!(r.html.contains("<img src=\"/img/a.png\" alt=\"ok\""), "{}", r.html);
         assert!(!r.html.contains("alert(2)"), "{}", r.html);
+        // a browser drops tabs, line breaks and leading control characters from a URL
+        let r = md("[t](java&#9;script:alert(3)) [n](java&#10;script:alert(4)) [c](&#1;javascript:alert(5)) ![x](java&#9;script:alert(6))", false);
+        assert!(!r.html.contains("alert("), "{}", r.html);
+        // `/\host` is another site to a browser
+        let r = md("[s](/\\evil.example/)", false);
+        assert!(r.html.contains("<a href=\"//evil.example/\" rel=\"noopener\">s</a>"), "{}", r.html);
+        // an e-mail autolink keeps its mailto:
+        let r = md("Write to <help@pdfmx.com>.", false);
+        assert!(r.html.contains("<a href=\"mailto:help@pdfmx.com\">help@pdfmx.com</a>"), "{}", r.html);
     }
 
     #[test]
@@ -546,6 +575,9 @@ mod tests {
         assert_eq!(count_words("Привет мир"), 2.0);
         assert_eq!(count_words("日本語のテキスト"), 4.0);
         assert_eq!(count_words("PDF を圧縮"), 2.5);
+        // vowel signs belong to their word; a danda ends it
+        assert_eq!(count_words("पीडीएफ को कंप्रेस करें"), 4.0);
+        assert_eq!(count_words("हिंदी।अगला"), 2.0);
         assert_eq!(minutes(10.0), 1);
         assert_eq!(minutes(1100.0), 5);
         assert_eq!(words("# Title\n\nSome **bold** text with `code`."), 6.0);

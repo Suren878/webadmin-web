@@ -28,15 +28,24 @@ async function fromSite(url, depth = 0) {
 	return locs(xml);
 }
 
+// IndexNow takes at most 10,000 addresses in one request
+const BATCH = 10_000;
+let failed = false;
 for (const site of sites) {
 	const origin = new URL(site.config.origin);
 	const key = site.config.indexNowKey;
-	const urlList = local ? locs(fs.readFileSync(path.join(site.dir, 'build', 'sitemap-pages.xml'), 'utf8')) : await fromSite(`${origin.origin}/sitemap.xml`);
-	if (!urlList.length) throw new Error(`${site.id}: the sitemap has no URLs`);
-	const res = await fetch('https://api.indexnow.org/indexnow', {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json; charset=utf-8' },
-		body: JSON.stringify({ host: origin.host, key, keyLocation: `${origin.origin}/${key}.txt`, urlList })
-	});
-	console.log(`${site.id}: IndexNow ${res.status} ${res.statusText} — ${urlList.length} URLs`);
+	const all = local ? locs(fs.readFileSync(path.join(site.dir, 'build', 'sitemap-pages.xml'), 'utf8')) : await fromSite(`${origin.origin}/sitemap.xml`);
+	if (!all.length) throw new Error(`${site.id}: the sitemap has no URLs`);
+	for (let i = 0; i < all.length; i += BATCH) {
+		const urlList = all.slice(i, i + BATCH);
+		const res = await fetch('https://api.indexnow.org/indexnow', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json; charset=utf-8' },
+			body: JSON.stringify({ host: origin.host, key, keyLocation: `${origin.origin}/${key}.txt`, urlList })
+		});
+		console.log(`${site.id}: IndexNow ${res.status} ${res.statusText} — ${urlList.length} URLs`);
+		// 200 and 202 are taken; 403 (the key file is not there yet), 422 or 429 are not
+		if (!res.ok) failed = true;
+	}
 }
+if (failed) process.exit(1);

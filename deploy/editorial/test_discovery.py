@@ -126,6 +126,24 @@ class DiscoveryTests(unittest.TestCase):
         self.data["titles"]["/guides/new/"] = "Rotate a single page"
         self.assertFalse(d.filter_ideas(rows, self.data, locked))
 
+    def test_same_topic_in_other_words_but_not_the_other_direction(self):
+        same = lambda a, b: d.similar(d.topic(a), d.topic(b), d.direction(a), d.direction(b))
+        # the other direction of a conversion is another article
+        self.assertFalse(same("PDF to Word converter", "Word to PDF converter"))
+        self.assertFalse(same("convert jpg to png online", "convert png to jpg online"))
+        self.assertFalse(same("png to jpg", "jpg to png"))
+        self.assertFalse(same("png-to-jpg", "jpg to png"))
+        # a published short topic covers its generic variants
+        self.assertTrue(same("Compress PDF", "compress pdf online"))
+        self.assertTrue(same("compress-pdf", "Compress PDF file size"))
+        self.assertFalse(same("Compress PDF", "compress pdf without losing quality"))
+        self.assertFalse(same("Compress PDF", "merge pdf online"))
+        # forms of a word
+        self.assertTrue(same("remove background from photos", "remove background from photo"))
+        self.assertTrue(same("PDF to Word converter", "pdf-to-word"))
+        self.assertTrue(same("ROTATE A SINGLE PAGE!", "rotate a single page"))
+        self.assertFalse(same("Reader 10", "Reader 1"))
+
     def test_cli_is_read_only_without_real_calls(self):
         def fake(cmd, **kwargs):
             self.assertEqual(cmd[:2], ["codex", "exec"])

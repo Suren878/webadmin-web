@@ -47,7 +47,8 @@ export function keywordList(s) {
 const UNSPACED = /[฀-๿぀-ヿ㐀-䶿一-鿿豈-﫿]/;
 const CJK = /[぀-ヿ㐀-䶿一-鿿豈-﫿\u{20000}-\u{2ffff}]/u;
 
-const tokens = (s) => (String(s ?? '').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+// a word's combining marks are part of it (Hindi "कंप्रेस" is one word, not three)
+const tokens = (s) => (String(s ?? '').toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu) ?? []);
 
 /** Words of a text (a CJK character counts as half a word, as the site server counts). */
 export function countWords(s) {

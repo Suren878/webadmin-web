@@ -66,11 +66,12 @@ own() {
 	[ "$who" = 0:0 ] || chown -R "$who" "$REPO"
 }
 
-# what the folder has now, and where it came from (a suggestion for the page)
+# what the folder has now, and where it came from (a suggestion for the page; a login or token in
+# the remote's address stays out of it)
 remember_head() {
 	put '.head = $h | .origin = $o | .origin_branch = $b' \
 		--argjson h "$(commit_json HEAD)" \
-		--arg o "$(g remote get-url origin 2>/dev/null)" \
+		--arg o "$(g remote get-url origin 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#')" \
 		--arg b "$(g symbolic-ref --short -q HEAD)"
 }
 

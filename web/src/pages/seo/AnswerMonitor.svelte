@@ -143,7 +143,7 @@
 			{/each}
 			<div class="muted">Считаем ответы с доменом или его поддоменом, по одному разу за ответ. Названия без домена пропускаем. Результат зависит от выборки вопросов и даты. <a class="link" href={to('/editorial/'+site.key+'/competitors')}>Настроить конкурентов →</a></div>
 		{/if}
-		{#each visible as a}
+		{#each visible as a, i (a.id ? `id:${a.id}` : `auto:${a.date}:${a.provider}:${a.question}:${i}`)}
 			<details class="entry">
 				<summary>
 					<span class="muted">{a.date} · {a.provider} · {a.id?'Вручную':'Автоматически'}</span>

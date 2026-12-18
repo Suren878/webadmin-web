@@ -1,4 +1,5 @@
 <script>
+	import { untrack } from 'svelte';
 	import { isAdmin } from '../../lib/state.svelte.js';
 	import { langName, num, plural } from '../../lib/format.js';
 	import { position } from '../../lib/seo.js';
@@ -40,9 +41,12 @@
 	const visible = $derived(when === 'outside' ? outside : when ? matching.filter((t) => t.date === when) : matching);
 	const idx = $derived(Math.max(0, visible.findIndex((t) => t.id === selected)));
 	const task = $derived(visible[idx]);
-	let mode = $derived((void task, ''));
-	let reason = $derived(task?.reason ?? '');
-	let date = $derived(days.includes(task?.date) ? task.date : days[0]);
+	// what the admin typed stays while the same brief is shown: a reloaded plan (after «Обновить»
+	// or a conflict) brings a new object of the same brief, not another brief
+	const taskId = $derived(task?.id);
+	let mode = $derived((void taskId, ''));
+	let reason = $derived.by(() => (void taskId, untrack(() => task?.reason ?? '')));
+	let date = $derived.by(() => (void taskId, untrack(() => (days.includes(task?.date) ? task.date : days[0]))));
 
 	function selectDay(value = '') {
 		when = value;
@@ -53,6 +57,7 @@
 		const id = task.id;
 		selected = id;
 		if (await save({ id, status: next, date: due, reason: next === 'declined' ? reason.trim() : '' }, message)) {
+			mode = '';
 			if (filter && filter !== next) filter = '';
 			if (when) when = days.includes(due) ? due : 'outside';
 		}

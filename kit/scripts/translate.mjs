@@ -94,6 +94,9 @@ const placeholders = (s) => (s.match(/\{[a-zA-Z]+\}/g) ?? []).sort().join(',');
 // the site of each link, and internal links without their language prefix
 const CODES = new Set(LANGUAGES.map((l) => l.code));
 const linkTarget = (url) => {
+	// `article:slug`, `tool:id`, `mailto:`: the same page in every language (its anchor may follow
+	// the translated heading)
+	if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^https?:/i.test(url)) return url.split('#')[0];
 	try {
 		return new URL(url).hostname;
 	} catch {
@@ -102,7 +105,8 @@ const linkTarget = (url) => {
 		return parts.join('/');
 	}
 };
-const linkUrls = (s) => [...s.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => linkTarget(m[1])).sort().join(' ');
+// `[a](url)` and `[a](url "title")` (images too)
+const linkUrls = (s) => [...s.matchAll(/\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g)].map((m) => linkTarget(m[1])).sort().join(' ');
 const headings = (s) => (s.match(/^#{1,6}\s/gm) ?? []).length;
 // `{#id}` after a heading and `{{tool}}` are markup, not text: they must come through unchanged
 const anchors = (s) => (s.match(/\{#[\w-]+\}|\{\{\w+\}\}/g) ?? []).sort().join(' ');
