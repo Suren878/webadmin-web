@@ -287,6 +287,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/ai/jobs/{server}/{site}", get(ai::jobs))
         .route("/api/ai/plan/{server}/{site}", admin(post(ai::plan_now)))
         .route("/api/ai/job/{id}/{act}", admin(post(ai::act)))
+        .route("/api/site-updates", admin(get(update::sites::list)))
+        .route("/api/site-updates/{server}/{site}", admin(post(update::sites::act)))
         .route("/api/update", admin(get(update::status)))
         .route("/api/update/repo", admin(post(update::set_repo).delete(update::forget_repo)))
         .route("/api/update/{act}", admin(post(update::act)))

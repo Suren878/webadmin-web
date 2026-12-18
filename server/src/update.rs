@@ -11,6 +11,8 @@
 //! The updater takes a request, fetches the repository into the admin's folder, rebuilds and
 //! restarts the admin, and puts the old version back when the new one does not start.
 
+pub mod sites;
+
 use std::{
     io::Write,
     path::{Path, PathBuf},

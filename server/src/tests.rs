@@ -1012,3 +1012,53 @@ async fn editorial_controls_are_admin_only_versioned_and_site_scoped() {
     drop(st);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn site_releases_require_an_admin_and_an_exact_registered_target() {
+    use std::fs;
+    let dir = test_dir("site-releases");
+    let st = Arc::new(AppState { updates: crate::update::Updates::new(dir.clone(), String::new()), ..Arc::into_inner(state()).unwrap() });
+    st.db.with(|c| c.execute("INSERT INTO servers (id,name,url,key,created) VALUES (9,'Demo','https://demo.example',?1,'2026-01-01')", [KEY])).unwrap();
+    let list = "/api/site-updates";
+    let path = "/api/site-updates/9/demo";
+    assert_eq!(call(&st, Method::GET, list, None, false).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(call(&st, Method::GET, list, None, true).await).await["items"], json!([]));
+    let sites = dir.join("sites");
+    fs::create_dir_all(&sites).unwrap();
+    let (a,b,c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let status = json!({"site":"demo","server":9,"serverUrl":"https://demo.example","repo":"https://github.com/example/demo","branch":"main",
+        "current":a,"latest":b,"previous":c,"ready":true,"behind":2,"internal":"not public"});
+    fs::write(sites.join("9-demo.status"), status.to_string()).unwrap();
+    let apply = json!({"action":"apply","current":a,"commit":b});
+    let send = |body:Value| call(&st, Method::POST, path, Some(body), true);
+    for (admin,origin) in [(false,"http://localhost:8090"),(true,"https://other.example")] {
+        let req = Request::builder().method(Method::POST).uri(path).header(header::HOST, "localhost:8090")
+            .header(header::ORIGIN,origin).header(header::COOKIE,format!("admin={}",st.auth.test_session_as(2,admin)))
+            .body(Body::from(apply.to_string())).unwrap();
+        assert_eq!(router(st.clone()).oneshot(req).await.unwrap().status(),StatusCode::FORBIDDEN);
+    }
+    assert_eq!(send(apply.clone()).await.status(),StatusCode::CONFLICT);
+    fs::write(sites.join("9-demo.alive"), "").unwrap();
+    let row = &json_of(call(&st, Method::GET, list, None, true).await).await["items"][0];
+    assert!(row["internal"].is_null() && row["alive"] == true && row["pending"] == false);
+    assert_eq!(call(&st, Method::POST, "/api/site-updates/9/other",Some(apply.clone()),true).await.status(),StatusCode::NOT_FOUND);
+    assert_eq!(send(json!({"action":"check","current":a,"repo":"override"})).await.status(),StatusCode::BAD_REQUEST);
+    for bad in [json!({"action":"apply","current":c,"commit":b}), json!({"action":"apply","current":a,"commit":c}),
+                json!({"action":"rollback","current":a,"commit":b})] {
+        assert_eq!(send(bad).await.status(),StatusCode::CONFLICT);
+    }
+    let file = sites.join("9-demo.request");
+    for action in [apply.clone(),json!({"action":"rollback","current":a,"commit":c}),json!({"action":"check","current":a})] {
+        let id = json_of(send(action.clone()).await).await["id"].clone();
+        assert_eq!(id.as_str().unwrap().len(),32);
+        assert_eq!(send(apply.clone()).await.status(),StatusCode::CONFLICT);
+        let got:Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(got["id"],id);
+        assert_eq!(got["commit"],action["commit"]);
+        assert_eq!(got["action"],action["action"]);
+        fs::remove_file(&file).unwrap();
+    }
+    st.db.with(|c| c.execute("UPDATE servers SET url='https://other.example' WHERE id=9",[])).unwrap();
+    assert_eq!(send(apply).await.status(),StatusCode::NOT_FOUND);
+    fs::remove_dir_all(dir).unwrap();
+}
