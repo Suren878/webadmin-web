@@ -62,12 +62,15 @@ class DispatcherTests(unittest.TestCase):
     def run_plan(self, cfg, role=None):
         self.calls.append((cfg["site"], role))
         runs = d.report(cfg)
+        marker = Path(cfg["state"]) / "history" / f"{d.day(self.now)}-writer.json"
         if role:
             self.assertEqual(runs["history"][0]["status"], "running")
-        if role in ("keyword", "competitor", "mentions"):
+            if role == "writer":
+                planner.save(marker, {"id": "f" * 20, "status": "started"})
+            # Like a real run, the role asks its model.
             reviewers.BEFORE_CALL.get()(role)
         if role == "writer":
-            planner.save(Path(cfg["state"]) / "history" / f"{d.day(self.now)}-writer.json", {"status": "ok"})
+            planner.save(marker, {"id": "f" * 20, "status": "ok"})
         plan = dict(site=cfg["site"], server=cfg["server"], runs=runs, inputsHash=platform_data.inputs_hash(cfg))
         planner.save(Path(cfg["state"]) / "latest.json", plan)
         planner.save(strategy.in_admin(cfg, ".json"), plan)
@@ -262,8 +265,102 @@ class DispatcherTests(unittest.TestCase):
         self.assertFalse(self.roles())
         runs = d.report(self.config)
         self.assertEqual(runs["history"][0]["status"], "error")
+        self.assertIn("до обращения к модели", runs["history"][0]["reason"])
         self.assertEqual(runs["lastRequests"], {"index": 1})
-        self.assertEqual(runs["spent"], 0.1)
+        self.assertEqual(runs["spent"], 0)
+
+    def test_interruption_during_the_model_call_is_charged(self):
+        self.request("editor", 1)
+
+        def interrupted(cfg, role=None):
+            if role:
+                reviewers.BEFORE_CALL.get()(role)
+                raise KeyboardInterrupt
+            return self.run_plan(cfg)
+
+        self.runner.side_effect = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            d.tick(self.root)
+        self.assertTrue(planner.read(self.folder / "dispatcher.json")["history"][0]["started"])
+        self.runner.side_effect = self.run_plan
+        self.tick()
+        runs = d.report(self.config)
+        self.assertEqual((runs["history"][0]["status"], runs["history"][0]["reason"]), ("error", "Предыдущий запуск прерван."))
+        self.assertEqual((runs["lastRequests"], runs["spent"]), ({"editor": 1}, 0.1))
+
+    def test_failures_before_the_model_cost_nothing_and_keep_the_draft(self):
+        brief = "a" * 20
+        planner.save(self.folder / "ideas.json", [{"id": brief}])
+        decisions = {brief: {"status": "approved", "ticket": 1, "date": "2026-12-17"}}
+        marker = self.folder / "history" / f"{d.day(self.now)}-writer.json"
+        attempts = []
+
+        def broken(cfg, role=None):
+            if role:
+                attempts.append(role)
+                if len(attempts) == 1:
+                    raise ValueError("signals")  # an exception out of the run
+                if len(attempts) == 2:
+                    return 1  # a failure the run caught itself
+                planner.save(marker, {"id": "f" * 20, "status": "started"})
+                reviewers.BEFORE_CALL.get()(role)
+                marker.unlink()  # only the journal is left to count the day's draft
+                return 1  # a failure after the model was asked
+            return self.run_plan(cfg, role)
+
+        self.runner.side_effect = broken
+        for ident in (1, 2, 3):
+            self.request("writer", ident, decisions=decisions)
+            self.tick(expected=1)
+        self.assertEqual(attempts, ["writer", "writer", "writer"])
+        history = d.report(self.config)["history"]
+        self.assertEqual([(e["status"], e["cost"], e["started"]) for e in history],
+                         [("error", 0.1, True), ("error", 0, False), ("error", 0, False)])
+        self.assertEqual({e["reason"] for e in history[1:]}, {d.PRECALL})
+        runs = d.report(self.config)
+        self.assertEqual((runs["today"], runs["draftsToday"], runs["spent"]), (3, 1, 0.1))
+        # The attempt that reached the model is the day's draft.
+        self.request("writer", 4, decisions=decisions)
+        self.tick()
+        self.assertEqual(len(attempts), 3)
+        self.assertIn("черновиков", d.report(self.config)["history"][0]["reason"])
+
+    def test_unsafe_questions_are_an_error_without_a_launch(self):
+        self.settings["questions"] = ["Which tool reads 1.2.3.4?"]
+        self.settings["roles"] = {"mentions": timer("10:00")}
+        self.tick()
+        self.assertFalse(self.roles())
+        event = d.report(self.config)["history"][0]
+        self.assertEqual((event["role"], event["status"], event["cost"], event["reason"]),
+                         ("mentions", "error", 0, d.UNSAFE_QUESTIONS))
+        self.settings["questions"] = ["Which tool reads scans?"]
+        self.request("mentions", 1)
+        self.tick()
+        self.assertEqual(self.roles(), [("alpha", "mentions")])
+
+    def test_new_and_changed_schedules_catch_up_once(self):
+        self.now = stamp("2026-12-17 09:57")
+        self.tick(advance=0)
+        # Saved at 09:58 for 10:00; the 10:00 tick finds the lock busy and does not run.
+        self.settings["roles"] = {"index": timer("10:00")}
+        self.now = stamp("2026-12-17 10:05") + 2
+        self.tick()
+        self.tick()
+        self.assertEqual(self.roles(), [("alpha", "index")])
+        # A changed timer never takes a slot the last scan already saw.
+        self.settings["roles"] = {"index": timer("10:00", [3, 4])}
+        self.settings["roles"]["editor"] = timer("10:12")
+        events = len(d.report(self.config)["history"])
+        self.now = stamp("2026-12-17 10:20") + 2
+        self.tick()
+        self.tick()
+        self.assertEqual(self.roles(), [("alpha", "index"), ("alpha", "editor")])
+        self.assertEqual(len(d.report(self.config)["history"]), events + 1)
+        # Never more than half an hour back.
+        self.settings["roles"]["research"] = timer("10:30")
+        self.now = stamp("2026-12-17 11:05")
+        self.tick()
+        self.assertNotIn(("alpha", "research"), self.roles())
 
     def test_failure_does_not_expose_exception_or_repeat(self):
         self.request("editor", 1)

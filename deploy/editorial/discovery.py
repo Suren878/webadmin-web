@@ -88,18 +88,30 @@ def evidence_host(url):
     return public_host(parts.netloc)
 
 
+def public_profile(source):
+    """The profile's fields a model may see, without values that look like addresses, keys or paths."""
+    profile = {}
+    for key in ("facts", "audience", "goal", "avoid", "voice"):
+        value = source.get(key)
+        if isinstance(value, str) and not SENSITIVE.search(value):
+            profile[key] = value[:600]
+        elif isinstance(value, list):
+            profile[key] = [s[:400] for s in value[:40] if isinstance(s, str) and not SENSITIVE.search(s)]
+    return profile
+
+
+def public_questions(questions):
+    """Whether the answer checks' questions may go to a model with web search as they are."""
+    return (isinstance(questions, list) and 1 <= len(questions) <= 10
+            and all(isinstance(q, str) and 1 <= len(q) <= 240 and not SENSITIVE.search(q) for q in questions))
+
+
 def public_context(cfg, role, data, locked, today):
     """Allowlist the context. No CMS IDs, paths, samples, traffic, GSC queries or strategy."""
     host = public_host(urlsplit(cfg["origin"]).netloc)
     if not host or not re.fullmatch(r"[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{2,8})*", cfg["language"]):
         raise ValueError("Invalid public origin or language")
-    profile = {}
-    for key in ("facts", "audience", "goal", "avoid", "voice"):
-        value = cfg.get("profile", {}).get(key)
-        if isinstance(value, str) and not SENSITIVE.search(value):
-            profile[key] = value[:600]
-        elif isinstance(value, list):
-            profile[key] = [s[:400] for s in value[:40] if isinstance(s, str) and not SENSITIVE.search(s)]
+    profile = public_profile(cfg.get("profile", {}))
     titles = [(p, v[:180]) for p, v in sorted(data["titles"].items()) if v and not SENSITIVE.search(v)]
     focus = [v for p, v in titles if p not in locked]
     if focus:

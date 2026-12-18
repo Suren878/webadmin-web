@@ -13,7 +13,7 @@ from pathlib import Path
 import discovery
 import reviewers
 import signals
-from planner import action, read, save
+from planner import action, read, save, save_admin
 
 ROLES = {**discovery.ROLES, **signals.ROLES}
 ERRORS = (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.SubprocessError)
@@ -300,8 +300,7 @@ def build(cfg, role, data, locked, today, plan, tasks, publish):
         if draft.get("error"):
             task["draftError"] = "Текст не прошёл проверку или агент недоступен. Повторим в следующий запуск."
         elif publish:
-            target = in_admin(cfg, "-" + task["id"] + ".draft.json")
-            save(target, draft, cfg.get("owner"))
+            save_admin(cfg, "-" + task["id"] + ".draft.json", draft, create=True)
             task["draftReady"] = True
     tasks.extend(articles)
     return failure
@@ -390,12 +389,18 @@ def prepare(cfg, tasks, today, data, publish):
             continue
         meta = {"id": ident, "site": cfg["site"], "server": cfg["server"], "ticket": task["draftTicket"]}
         save(marker, dict(meta, status="started"))
+        calls = reviewers.calls
         try:
             draft = compose(cfg, task, data)
         except ERRORS as exc:
             print("writer failed:", type(exc).__name__, flush=True)
+            # This brief goes to the end of the line either way.
             save(path, dict(meta, error=True, attempted=str(today)))
-            save(marker, dict(meta, status="error"))
+            if reviewers.calls == calls:
+                # No model was asked: the day's attempt is not spent.
+                marker.unlink()
+            else:
+                save(marker, dict(meta, status="error"))
             return False
         state = decisions(cfg)
         current = state.get("decisions", {}).get(ident, {})

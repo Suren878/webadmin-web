@@ -54,3 +54,12 @@ CREATE TABLE IF NOT EXISTS index_status (
     stale_translations TEXT NOT NULL DEFAULT '[]',
     inspection_error TEXT
 );
+
+-- URL Inspections asked of Google per property and Google's day (its quotas start again at
+-- midnight Pacific time, `sync::quota_day`), and whether Google answered 429 that day.
+-- Shared with `webadmin refresh-inventory`, another process.
+CREATE TABLE IF NOT EXISTS inspection_quota (
+    property TEXT NOT NULL, day INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (property, day)
+) WITHOUT ROWID;

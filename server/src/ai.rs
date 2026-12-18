@@ -15,9 +15,10 @@
 //!    text, a lost tool block or heading address, a new outside link, a removed question);
 //!    another model (a different engine where the runner has one) checks it against the
 //!    original for invented facts and broken promises. Only then does it go to the site.
-//! 4. **Measured against the site.** Four weeks before against the days after, next to how the
-//!    rest of the site moved, the other pages being tried left out (`ai_effect`). Where the
-//!    clicks are too few to tell, the verdict is `unclear`: it teaches the helper nothing.
+//! 4. **Measured against the site.** The days after against the four weeks before and the four
+//!    before those (a page chosen for a dip may come back by itself: both must agree), next to
+//!    how the rest of the site moved, the other pages being tried left out (`ai_effect`). Where
+//!    the clicks are too few to tell, the verdict is `unclear`: it teaches the helper nothing.
 //! 5. **Taken back by itself.** An edit that did worse is replaced by the text before it (after
 //!    a week when the page lost half of its clicks, after two weeks otherwise). After four weeks
 //!    an edit that did not do worse stays.
@@ -393,8 +394,24 @@ async fn text_now(st: &Shared, j: &Job) -> Result<(Text, bool), String> {
     text_and_date(st, j).await.map(|(t, since)| (t, since.is_some()))
 }
 
+/// Puts an edit on the site, or takes back one still watched. The translations made from the
+/// text before stay current (`keepTranslations`): an edit may be taken back in two weeks, and
+/// the site's other languages are translated again only once it is kept (`translate_kept`).
+/// Taking back a kept edit is an ordinary save: its translations may be of the edit by then.
 async fn save_text(st: &Shared, j: &Job, text: &Text) -> Result<(), String> {
-    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(json!({ "text": text }))).await.map(|_| ())
+    let watched = j.state != "kept";
+    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(json!({ "text": text, "keepTranslations": watched }))).await.map(|_| ())
+}
+
+/// A kept edit is the article's text now: saved once more as an ordinary edit, the
+/// translations are marked as behind it and `site-translate` brings them up. Not when someone
+/// has changed the article since (their save did that already).
+async fn translate_kept(st: &Shared, j: &Job) -> Result<(), String> {
+    let (now_text, _) = text_now(st, j).await?;
+    if Some(&now_text) != j.after.as_ref() {
+        return Ok(());
+    }
+    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(json!({ "text": now_text }))).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------- planning
@@ -522,6 +539,9 @@ pub async fn judge(st: &Shared) {
                 "unclear" => "переходов слишком мало, чтобы судить: правка остаётся, но в опыт помощника не идёт",
                 _ => "за четыре недели заметной разницы нет: правка остаётся",
             };
+            if let Err(e) = translate_kept(st, j).await {
+                eprintln!("ai: the translations of the kept edit {} were not marked: {e}", j.id);
+            }
             let _ = set(st, j.id, "kept", note.into()).await;
         }
     }

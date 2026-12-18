@@ -2,7 +2,9 @@
 // a build: its languages, article types and their addresses, tool pages (for `tool:` links in
 // articles), the static pages (for the admin), the actions it counts (`stats` of its
 // site.config.js: `{ goal, funnel: [...], events: { id: name | { en, ru } } }`), and the pictures
-// the articles' pages name: the one shared links show and the site's logo. Not served publicly.
+// the articles' pages name: the one shared links show and the site's logo, and the folders of
+// the build whose files never change under one address (`immutable: ['/ocr/']`: a new version
+// gets a new path), which the server lets browsers keep for a year. Not served publicly.
 import { SITE } from '../site.js';
 import { DEFAULT_LOCALE } from '../locales.js';
 import { LIVE_LOCALES } from '../server/i18n.js';
@@ -29,7 +31,8 @@ export function siteManifest({ tools = () => ({}) } = {}) {
 			// what the site counts as its actions: the goal, the funnel's steps, the events' names
 			...(SITE.stats ? { stats: SITE.stats } : {}),
 			...(SITE.ogImage ? { ogImage: SITE.ogImage } : {}),
-			...(SITE.logo ? { logo: SITE.logo } : {})
+			...(SITE.logo ? { logo: SITE.logo } : {}),
+			...(SITE.immutable?.length ? { immutable: SITE.immutable } : {})
 		};
 		return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 	};

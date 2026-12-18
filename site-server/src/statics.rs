@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use crate::{
     Shared,
     articles::{self, Answer, Page},
+    manifest::{Manifest, Route},
     sites::Site,
 };
 
@@ -54,13 +55,23 @@ pub async fn handler(State(st): State<Shared>, req: Request) -> Response {
 
 async fn serve(st: &Shared, idx: usize, req: Request, path: &str, readable: bool) -> Response {
     let site = &st.sites[idx];
+    let mut manifest = None;
     if readable {
         let query = req.uri().query().unwrap_or("").to_owned();
         let (st2, p2) = (st.clone(), path.to_owned());
-        if let Ok(Answer::Page(page)) =
-            tokio::task::spawn_blocking(move || articles::answer(&st2, idx, &p2, &query)).await
-        {
-            return page_response(&page);
+        // the manifest (a file) and the articles (SQLite) are read off the async threads
+        let found = tokio::task::spawn_blocking(move || {
+            let m = st2.sites[idx].manifest.get().ok()?;
+            let answer = articles::answer(&st2, idx, &m, &p2, &query);
+            Some((m, answer))
+        })
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some((_, Answer::Page(page))) => return page_response(&page),
+            Some((m, Answer::Pass)) => manifest = Some(m),
+            None => {}
         }
     }
     let res = match site.serve_dir.clone().oneshot(req).await {
@@ -70,7 +81,7 @@ async fn serve(st: &Shared, idx: usize, req: Request, path: &str, readable: bool
     if readable && res.status() == StatusCode::NOT_FOUND {
         return gone_or_404(st, idx, path).await;
     }
-    finish(site, path, res).await
+    finish(site, manifest.as_deref(), path, res).await
 }
 
 pub fn page_response(page: &Page) -> Response {
@@ -91,7 +102,15 @@ async fn gone_or_404(st: &Shared, idx: usize, path: &str) -> Response {
     let (st2, p2) = (st.clone(), path.to_owned());
     let found = tokio::task::spawn_blocking(move || {
         let m = st2.sites[idx].manifest.get().ok()?;
-        st2.db.with(|c| crate::db::gone(c, &m.id, &p2)).ok().flatten()
+        // `/guides/old` of a removed `/guides/old/`: the address was kept with its slash
+        let slashed = matches!(m.route(&p2), Some(Route::Article { canonical: false, .. })).then(|| format!("{p2}/"));
+        st2.db
+            .with(|c| match (crate::db::gone(c, &m.id, &p2)?, slashed) {
+                (None, Some(s)) => crate::db::gone(c, &m.id, &s),
+                (found, _) => Ok(found),
+            })
+            .ok()
+            .flatten()
     })
     .await
     .ok()
@@ -127,7 +146,7 @@ pub fn is_private(path: &str) -> bool {
     })
 }
 
-async fn finish(site: &Site, path: &str, mut res: Response) -> Response {
+async fn finish(site: &Site, m: Option<&Manifest>, path: &str, mut res: Response) -> Response {
     let status = res.status();
     if status == StatusCode::NOT_FOUND {
         return not_found_page(site, path).await;
@@ -153,14 +172,14 @@ async fn finish(site: &Site, path: &str, mut res: Response) -> Response {
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(with_charset));
         }
     }
-    let is_html = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/html"));
-    // /ocr/<version>/ (Online PDF Tools) holds the text recognition files: a new version gets a new path
-    let cache = if path.starts_with("/_app/immutable/") || path.starts_with("/ocr/") {
+    let page = path.ends_with('/')
+        || path.ends_with(".html")
+        || headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+    // the build's hashed files, and the folders the site says never change under one address
+    // (`immutable` in its `_site.json`); a page never, whatever the site lists
+    let cache = if path.starts_with("/_app/immutable/") || (!page && m.is_some_and(|m| m.is_immutable(path))) {
         IMMUTABLE
-    } else if is_html || path.ends_with('/') || path.ends_with(".html") {
+    } else if page {
         NO_CACHE
     } else {
         SHORT

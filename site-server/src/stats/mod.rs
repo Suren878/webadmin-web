@@ -18,6 +18,7 @@
 
 pub mod bots;
 pub mod geo;
+mod ip;
 mod query;
 mod retention;
 pub mod sources;
@@ -48,7 +49,11 @@ use ring::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
-use crate::{AppState, Shared, manifest::Manifest, sites::Site};
+use crate::{
+    AppState, Shared,
+    articles::Answer,
+    manifest::{Manifest, Route},
+};
 
 pub use query::{Query, report};
 
@@ -57,6 +62,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 pub const SESSION_IDLE: i64 = 30 * 60;
 /// Beacons per minute from one network (/24 or /64) to one site before the rest are dropped.
 const RATE: u32 = 120;
+/// Visits going on at once, on all the sites together (usually under a kilobyte each). Past it a
+/// new visitor is not counted until older visits end: what makes that many at once is a flood of
+/// made-up visitors (a new number or User-Agent in each beacon), not people.
+const MAX_SESSIONS: usize = 100_000;
 const MAX_QUEUE: usize = 50_000;
 const MAX_BODY: usize = 4096;
 
@@ -159,6 +168,10 @@ pub struct Stats {
     pub dropped: AtomicU64,
     /// Visits are kept this many days (0: for ever).
     keep_days: i64,
+    /// Which headers tell the client's address (`CLIENT_IP`, see `ip.rs`).
+    client_ip: ip::Mode,
+    /// [`MAX_SESSIONS`], smaller in tests.
+    max_sessions: usize,
 }
 
 pub fn now() -> i64 {
@@ -182,6 +195,7 @@ fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
 impl Stats {
     /// `geo`: where the countries come from (see `geo.rs`).
     pub fn open(path: &Path, geo: geo::Source, keep_days: i64) -> Result<Self, String> {
+        let client_ip = ip::Mode::parse(std::env::var("CLIENT_IP").ok().as_deref())?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
@@ -286,13 +300,13 @@ impl Stats {
             next_hit: AtomicI64::new(next_hit),
             dropped: AtomicU64::new(0),
             keep_days,
+            client_ip,
+            max_sessions: MAX_SESSIONS,
         })
     }
 
     fn send(&self, op: Op) {
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(op) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        queue(&self.tx, &self.dropped, op);
     }
 
     /// Waits until everything sent so far is saved (at shutdown, and in tests).
@@ -378,9 +392,11 @@ impl Stats {
         before + 1
     }
 
-    fn country(&self, ip: Option<IpAddr>, headers: &HeaderMap) -> String {
+    /// `cloudflare`: Cloudflare is in front, so its `CF-IPCountry` is its own and not the client's.
+    fn country(&self, ip: Option<IpAddr>, headers: &HeaderMap, cloudflare: bool) -> String {
         let from_header = headers
             .get("cf-ipcountry")
+            .filter(|_| cloudflare)
             .and_then(|v| v.to_str().ok())
             .filter(|v| v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic()) && *v != "XX" && *v != "T1")
             .map(str::to_ascii_uppercase);
@@ -388,6 +404,17 @@ impl Stats {
             return c;
         }
         ip.map(|ip| self.geo.country(ip)).unwrap_or_default()
+    }
+}
+
+/// A beacon's row is dropped when the writer is that far behind; what keeps the counter right
+/// waits for room instead: a lost salt would make another one for the same day after a restart
+/// (every visitor of the day counted twice), a lost prune would keep old rows.
+fn queue(tx: &SyncSender<Op>, dropped: &AtomicU64, op: Op) {
+    if matches!(op, Op::Salt(..) | Op::Prune { .. }) {
+        let _ = tx.send(op);
+    } else if let Err(TrySendError::Full(_)) = tx.try_send(op) {
+        dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -560,17 +587,6 @@ fn measured(v: Option<f64>, scale: f64, max: f64) -> Option<i64> {
     v.filter(|v| v.is_finite() && *v >= 0.0 && *v <= max).map(|v| (v * scale).round() as i64)
 }
 
-/// The client's address: from the proxy in front (Caddy, Cloudflare), else the connection.
-fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
-    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or("").trim().to_owned());
-    for name in ["cf-connecting-ip", "x-real-ip", "x-forwarded-for"] {
-        if let Some(ip) = h(name).and_then(|v| v.trim_matches(['[', ']']).parse::<IpAddr>().ok()) {
-            return Some(ip);
-        }
-    }
-    peer.map(|p| p.ip())
-}
-
 /// IPv4 without its last byte, IPv6 to /64: a network, not a device.
 fn network(ip: Option<IpAddr>) -> (Vec<u8>, Option<IpAddr>) {
     match ip {
@@ -644,8 +660,13 @@ fn utm(q: &str) -> [String; 3] {
     out
 }
 
-/// The page exists on the site: a file of the build, or an article or list route.
-fn page_exists(site: &Site, m: Option<&Manifest>, path: &str) -> bool {
+/// The page exists on the site: asked for, it answers 200. A file of the build; or an article or
+/// list page as the server answers it (`articles::answer`), so a removed or renamed article, a
+/// draft, a language the article has no text in and `/guides/page/999/` are not pages. A page a
+/// reader has just loaded is in the pages already made, and the database is read only for the
+/// rest. Blocking: it may wait for the articles' database.
+fn page_exists(st: &AppState, idx: usize, m: Option<&Manifest>, path: &str) -> bool {
+    let site = &st.sites[idx];
     let rel = path.trim_start_matches('/');
     if rel.split('/').any(|seg| seg == ".." || seg.starts_with('_')) {
         return false;
@@ -656,7 +677,12 @@ fn page_exists(site: &Site, m: Option<&Manifest>, path: &str) -> bool {
     } else {
         file.is_file() || site.dir.join(format!("{rel}.html")).is_file()
     };
-    found || m.is_some_and(|m| matches!(m.route(path), Some(crate::manifest::Route::Article { canonical: true, .. } | crate::manifest::Route::List { .. })))
+    if found {
+        return true;
+    }
+    let Some(m) = m else { return false };
+    matches!(m.route(path), Some(Route::Article { canonical: true, .. } | Route::List { .. }))
+        && matches!(crate::articles::answer(st, idx, m, path, ""), Answer::Page(p) if p.status == 200)
 }
 
 /// A page was served: when a known robot asked for it, counts that (see `bots.rs`).
@@ -693,12 +719,21 @@ pub async fn client(State(st): State<Shared>) -> Response {
 }
 
 pub async fn collect(State(st): State<Shared>, req: Request) -> Response {
-    let Some(stats) = &st.stats else { return no_content() };
+    if st.stats.is_none() {
+        return no_content();
+    }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let (parts, body) = req.into_parts();
     let Ok(body) = to_bytes(body, MAX_BODY).await else { return StatusCode::PAYLOAD_TOO_LARGE.into_response() };
     let Ok(b) = serde_json::from_slice::<Beacon>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
-    take(&st, stats, &parts.headers, peer, b, now());
+    let at = now();
+    // off the async threads: whether the page exists may wait for the articles' database
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(stats) = &st.stats {
+            take(&st, stats, &parts.headers, peer, b, at);
+        }
+    })
+    .await;
     no_content()
 }
 
@@ -708,14 +743,27 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
         return;
     }
     let Some(path) = clean_path(&b.u) else { return };
-    let site = st.site_for(headers);
+    let idx = st.site_index(headers);
+    let site = &st.sites[idx];
     let manifest = site.manifest.get().ok();
     let m = manifest.as_deref();
     let key = m.map_or_else(|| if site.host.is_empty() { "site".to_owned() } else { site.host.clone() }, |m| m.id.clone());
-    let (net, short_ip) = network(client_ip(headers, peer));
-    let ip_for_geo = short_ip;
-    // files are looked at before taking the lock
-    let exists = page_exists(site, m, &path);
+    let client = ip::client(stats.client_ip, headers, peer);
+    let (net, ip_for_geo) = network(client.ip);
+    // first the limit, so a flood never reaches the files and the articles' database
+    {
+        let mut live = stats.live.lock().unwrap_or_else(|e| e.into_inner());
+        let count = live.rate.entry((net.clone(), key.clone())).or_insert((now / 60, 0));
+        if count.0 != now / 60 {
+            *count = (now / 60, 0);
+        }
+        count.1 += 1;
+        if count.1 > RATE {
+            return;
+        }
+    }
+    // files and articles are looked at without the lock
+    let exists = page_exists(st, idx, m, &path);
     let (lang, page) = match m {
         Some(m) if exists => {
             let (l, rest) = m.split_lang(&path);
@@ -747,14 +795,9 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
         live.sessions.retain(|_, s| now - s.ended < SESSION_IDLE);
         live.rate.retain(|_, (minute, _)| *minute == now / 60);
         live.swept = now;
-    }
-    let count = live.rate.entry((net.clone(), key.clone())).or_insert((now / 60, 0));
-    if count.0 != now / 60 {
-        *count = (now / 60, 0);
-    }
-    count.1 += 1;
-    if count.1 > RATE {
-        return;
+        if live.sessions.len() >= stats.max_sessions {
+            eprintln!("stats: {} visits going on, the most kept: new visitors are not counted", live.sessions.len());
+        }
     }
 
     let user = b.v.as_deref().and_then(|v| user_id(&key, v));
@@ -784,6 +827,10 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
                 (1, name.to_owned(), clean_text(b.d.as_deref().unwrap_or(""), 100))
             };
             if !current {
+                // see MAX_SESSIONS; a visit that went idle is replaced, not added
+                if live.sessions.len() >= stats.max_sessions && !live.sessions.contains_key(&skey) {
+                    return;
+                }
                 let own: Vec<&str> = own.iter().map(String::as_str).collect();
                 let (browser, _) = ua::browser(ua);
                 let mut s = Session {
@@ -801,7 +848,7 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
                     exit_lang: lang.clone(),
                     referrer: b.r.as_deref().map(|r| sources::referrer_host(r, &own)).unwrap_or_default(),
                     utm: b.q.as_deref().map(utm).unwrap_or_default(),
-                    country: stats.country(ip_for_geo, headers),
+                    country: stats.country(ip_for_geo, headers, client.cloudflare),
                     device: ua::device(ua, b.w.unwrap_or(0), b.m == Some(1)).to_owned(),
                     browser: browser.to_owned(),
                     os: ua::os(ua).to_owned(),
@@ -895,12 +942,160 @@ mod tests {
         assert_eq!(network(Some(v6)).1, Some("2001:db8:1:2::".parse().unwrap()));
         let mapped: IpAddr = "::ffff:203.0.113.77".parse().unwrap();
         assert_eq!(network(Some(mapped)).0, vec![203, 0, 113, 0]);
-        let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "198.51.100.7, 10.0.0.1".parse().unwrap());
-        assert_eq!(client_ip(&h, None), Some("198.51.100.7".parse().unwrap()));
         let a = visitor_id(&[1; 16], "office", &[1, 2, 3, 0], "UA");
         assert!(a >= 0);
         assert_ne!(a, visitor_id(&[2; 16], "office", &[1, 2, 3, 0], "UA"), "another day");
         assert_ne!(a, visitor_id(&[1; 16], "pdf", &[1, 2, 3, 0], "UA"), "another site");
+    }
+
+    #[test]
+    fn control_messages_wait_for_room() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let engage = || Op::Engage { hit: 1, secs: 1, scroll: 1 };
+        queue(&tx, &dropped, engage());
+        queue(&tx, &dropped, engage());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1, "a beacon's row is dropped when the queue is full");
+        let (tx2, d2) = (tx.clone(), dropped.clone());
+        let salt = std::thread::spawn(move || {
+            queue(&tx2, &d2, Op::Salt(7, [7; 16]));
+            queue(&tx2, &d2, Op::Prune { day: 6, before: None });
+        });
+        assert!(matches!(rx.recv().unwrap(), Op::Engage { .. }));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Salt(7, _)));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Prune { day: 6, .. }));
+        salt.join().unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    // ------------------------------------------------------------ through `take`
+
+    use crate::tests::TempDir;
+
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+    const MANIFEST: &str = r#"{ "id": "pdf", "name": "PDF", "origin": "https://pdfmx.com", "defaultLang": "en",
+      "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},{"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"}],
+      "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":1} } }"#;
+
+    /// One site with articles; the state is dropped before the folders.
+    fn site(max_sessions: usize) -> (AppState, TempDir, TempDir) {
+        let (dir, data) = (TempDir::new(), TempDir::new());
+        let write = |rel: &str, body: &str| {
+            let p = dir.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("index.html", "home");
+        write("_site.json", MANIFEST);
+        for prefix in ["", "ru/"] {
+            write(&format!("{prefix}_shell/article/index.html"), "<html><head><!--@@head@@--></head><body><h1>@@h1@@</h1><!--@@body@@--></body></html>");
+            write(&format!("{prefix}_shell/list/index.html"), "<html><head><!--@@head@@--></head><body>@@title@@ @@page@@/@@pages@@</body></html>");
+        }
+        let mut stats = Stats::open(&data.0.join("visits.sqlite"), geo::Source::Off, 730).unwrap();
+        stats.max_sessions = max_sessions;
+        let st = AppState {
+            sites: vec![crate::sites::Site::new("pdfmx.com", &dir.0)],
+            api: None,
+            db: crate::db::Db::open(&data.0.join("sites.sqlite")).unwrap(),
+            stats: Some(stats),
+            pages: crate::articles::PageCache::new(1 << 20),
+        };
+        (st, dir, data)
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::USER_AGENT, HeaderValue::from_static(IPHONE));
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    /// What was saved, once everything sent is.
+    fn saved<R>(st: &AppState, f: impl FnOnce(&Connection) -> rusqlite::Result<R>) -> R {
+        let stats = st.stats.as_ref().unwrap();
+        stats.flush();
+        stats.with_read(f).unwrap()
+    }
+
+    #[test]
+    fn forged_headers_neither_pass_the_limit_nor_set_the_country() {
+        let (st, _dir, _data) = site(MAX_SESSIONS);
+        let at = now();
+        // one network sending a new Cloudflare address (and country) in every beacon
+        for i in 0..130 {
+            let cf = format!("203.0.{i}.1");
+            let h = headers(&[("x-forwarded-for", "198.51.100.7"), ("cf-connecting-ip", cf.as_str()), ("x-real-ip", cf.as_str()), ("cf-ipcountry", "VA")]);
+            take_for_test(&st, &h, None, r#"{"t":"p","u":"/"}"#, at);
+        }
+        // and Cloudflare itself, through Caddy
+        let h = headers(&[("x-forwarded-for", "172.70.1.2"), ("cf-connecting-ip", "203.0.113.9"), ("cf-ipcountry", "DE")]);
+        take_for_test(&st, &h, Some("172.18.0.3:50000".parse().unwrap()), r#"{"t":"p","u":"/"}"#, at);
+        let got: Vec<(String, i64)> = saved(&st, |c| {
+            c.prepare("SELECT country, pageviews FROM sessions ORDER BY pageviews DESC")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        });
+        assert_eq!(got, [("".to_owned(), RATE as i64), ("DE".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn new_visitors_past_the_cap_are_not_counted() {
+        let (st, _dir, _data) = site(2);
+        let at = now();
+        for (ip, t) in [("198.51.100.1", at), ("203.0.113.1", at + 1), ("192.0.2.1", at + 2), ("198.51.100.1", at + 3)] {
+            take_for_test(&st, &headers(&[("x-forwarded-for", ip)]), None, r#"{"t":"p","u":"/"}"#, t);
+        }
+        let got: (i64, i64, i64) = saved(&st, |c| {
+            c.query_row("SELECT COUNT(*), SUM(pageviews), (SELECT COUNT(*) FROM hits) FROM sessions", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        });
+        assert_eq!(got, (2, 3, 3), "the third visitor is not counted; the first one goes on");
+    }
+
+    #[test]
+    fn pages_that_are_not_there_are_not_page_views() {
+        let (st, _dir, _data) = site(MAX_SESSIONS);
+        for (slug, publish) in [("real", true), ("other", true), ("draft-one", false)] {
+            st.db
+                .with(|c| {
+                    let t = crate::db::TextInput {
+                        title: slug.into(),
+                        description: "About it".into(),
+                        h1: "H1".into(),
+                        lead: String::new(),
+                        body: "Text.".into(),
+                        faq: "[]".into(),
+                        keywords: None,
+                    };
+                    let id = crate::db::create(c, &crate::db::NewArticle { site: "pdf", kind: "guides", slug, tool: None, lang: "en", text: &t }, "test")?;
+                    if publish {
+                        let a = crate::db::article_by_id(c, id)?.unwrap();
+                        crate::db::set_status(c, &a, "published", &[])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let at = now();
+        let h = headers(&[("x-forwarded-for", "198.51.100.7")]);
+        let paths = [
+            "/", "/guides/real/", "/guides/", "/guides/page/2/", "/ru/guides/page/2/",
+            // a removed or never written article, a draft, a language without the text, past the last page
+            "/guides/nope/", "/guides/draft-one/", "/ru/guides/real/", "/guides/page/3/",
+        ];
+        for p in paths {
+            take_for_test(&st, &h, None, &format!(r#"{{"t":"p","u":"{p}"}}"#), at);
+        }
+        let got: Vec<(String, String, i64)> = saved(&st, |c| {
+            c.prepare("SELECT page, lang, kind FROM hits ORDER BY id")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+        });
+        let want: Vec<(String, String, i64)> = [
+            ("/", "en", 0), ("/guides/real/", "en", 0), ("/guides/", "en", 0), ("/guides/page/2/", "en", 0), ("/guides/page/2/", "ru", 0),
+            ("/guides/nope/", "", 2), ("/guides/draft-one/", "", 2), ("/ru/guides/real/", "", 2), ("/guides/page/3/", "", 2),
+        ]
+        .into_iter()
+        .map(|(p, l, k)| (p.to_owned(), l.to_owned(), k))
+        .collect();
+        assert_eq!(got, want);
     }
 }

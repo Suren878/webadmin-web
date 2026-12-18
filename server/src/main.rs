@@ -188,7 +188,8 @@ async fn run(cfg: Config) -> Result<(), String> {
     });
     if env::args().nth(1).as_deref() == Some("refresh-inventory") {
         let site = env::args().nth(2).ok_or("usage: webadmin refresh-inventory SERVER/SITE [PATH ...]")?;
-        let paths: Vec<String> = env::args().skip(3).collect();
+        // a path given twice is asked about once, and counted once
+        let paths: Vec<String> = env::args().skip(3).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         if paths.len() > 100 {
             return Err("at most 100 explicit URL inspections per call".into());
         }

@@ -37,6 +37,10 @@ pub struct Manifest {
     /// The site's square logo, for the publisher in structured data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
+    /// Path prefixes of the build whose files never change under the same address (a new
+    /// version gets a new path: `/ocr/`), served to be cached for a year.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub immutable: Vec<String>,
 }
 
 /// The actions of a site: the events its pages send, which of them make the funnel, and which
@@ -164,7 +168,19 @@ impl Manifest {
             return Err("id is empty".into());
         }
         m.stats = m.stats.map(SiteStats::clean);
+        m.immutable.retain(|p| {
+            let ok = immutable_prefix(p);
+            if !ok {
+                eprintln!("warning: {}: immutable {p:?} is not a path prefix like /ocr/: ignored", m.id);
+            }
+            ok
+        });
         Ok(m)
+    }
+
+    /// Whether the file at `path` is one the site says never changes (`immutable`).
+    pub fn is_immutable(&self, path: &str) -> bool {
+        self.immutable.iter().any(|p| path.starts_with(p.as_str()))
     }
 
     /// The funnel's steps after "came".
@@ -303,6 +319,12 @@ impl Manifest {
         }
         None
     }
+}
+
+/// A prefix of the site's own paths: `/` alone would freeze every file, `//` names another host,
+/// and `..` or `\` would not match the paths the server serves.
+fn immutable_prefix(p: &str) -> bool {
+    p.len() > 1 && p.starts_with('/') && !p.starts_with("//") && !p.contains("..") && !p.contains('\\')
 }
 
 // ---------------------------------------------------------------- file caches
@@ -447,6 +469,20 @@ mod tests {
         assert_eq!(m.default().hreflang(), "en");
         assert_eq!(shell_path(Path::new("/b"), &m, "ru", "list"), PathBuf::from("/b/ru/_shell/list/index.html"));
         assert_eq!(shell_path(Path::new("/b"), &m, "en", "article"), PathBuf::from("/b/_shell/article/index.html"));
+    }
+
+    #[test]
+    fn immutable_paths() {
+        let m = Manifest::parse(
+            br#"{"id":"x","name":"X","origin":"o","defaultLang":"en","languages":[{"code":"en"}],
+                 "immutable":["/ocr/","/","//cdn/","/a/../b/","/a\\b/","fonts/","/wasm-1.2/"]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.immutable, ["/ocr/", "/wasm-1.2/"]);
+        assert!(m.is_immutable("/ocr/5.1/eng.traineddata"));
+        assert!(!m.is_immutable("/ocrx.js") && !m.is_immutable("/fonts/a.woff2"));
+        // a site that names none has none
+        assert!(sample().immutable.is_empty() && !sample().is_immutable("/ocr/5.1/eng.traineddata"));
     }
 
     #[test]

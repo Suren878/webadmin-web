@@ -206,6 +206,16 @@
 	async function create() {
 		busy = 'save';
 		try {
+			// another tab or admin may have made this brief's draft meanwhile: it must still be
+			// waiting for one, or a second article would be made for it
+			if (idea) {
+				try {
+					idea = await readIdea(site, ideaId, ctl.signal);
+				} catch (e) {
+					if (!ctl.signal.aborted) toast(`Черновик не создан: ${e.message} Откройте план заново.`, 'error');
+					return;
+				}
+			}
 			const slug = meta.slug.trim() || slugify(form.title);
 			const v = await serverApi(site.serverId, 'articles', { method: 'POST', body: { site: site.id, type: meta.type, slug, tool: meta.tool || null, text: form } });
 			let warning = '';

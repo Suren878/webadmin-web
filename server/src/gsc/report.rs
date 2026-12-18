@@ -62,15 +62,28 @@ pub struct Range {
     pub pfrom: i64,
     pub pto: i64,
     pub days: i64,
+    /// Whether the loaded days cover all of the period before. During the first load (it grows
+    /// down from yesterday), or for a period longer than half of what is kept, part of it is not
+    /// there, and against it every page would seem to grow and every search to be new.
+    pub prev: bool,
 }
 
 impl Range {
-    fn new(last: i64, days: i64) -> Self {
+    fn new(row: &SiteRow, last: i64, days: i64) -> Self {
         let days = days.clamp(1, 486);
-        Range { from: last - days + 1, to: last, pfrom: last - 2 * days + 1, pto: last - days, days }
+        let pfrom = last - 2 * days + 1;
+        Range { from: last - days + 1, to: last, pfrom, pto: last - days, days, prev: row.first.is_some_and(|f| f <= pfrom) }
     }
     fn json(&self) -> Value {
-        json!({ "from": date_of(self.from), "to": date_of(self.to), "days": self.days, "prevFrom": date_of(self.pfrom), "prevTo": date_of(self.pto) })
+        json!({ "from": date_of(self.from), "to": date_of(self.to), "days": self.days, "prevFrom": date_of(self.pfrom), "prevTo": date_of(self.pto), "prevComplete": self.prev })
+    }
+    /// The first day to read: the period before only when all of it is there.
+    fn start(&self) -> i64 {
+        if self.prev { self.pfrom } else { self.from }
+    }
+    /// The numbers of the period before, or null when part of it is missing.
+    fn before(&self, a: &Agg) -> Value {
+        if self.prev { a.json() } else { Value::Null }
     }
     fn cur(&self, day: i64) -> bool {
         day >= self.from
@@ -177,10 +190,10 @@ fn series(range: &Range, by_day: &HashMap<i64, Agg>) -> Vec<Value> {
         .collect()
 }
 
-/// Metrics now with the same of the period before.
-fn pair(cur: &Agg, prev: &Agg) -> Value {
+/// Metrics now with the same of the period before (null when the data lacks part of it).
+fn pair(cur: &Agg, prev: &Agg, range: &Range) -> Value {
     let mut v = cur.json();
-    v["prev"] = prev.json();
+    v["prev"] = range.before(prev);
     v
 }
 
@@ -192,7 +205,7 @@ fn empty(row: &SiteRow) -> Value {
 
 pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(empty(row)) };
-    let range = Range::new(last, p.days.unwrap_or(28));
+    let range = Range::new(row, last, p.days.unwrap_or(28));
     let filter = Filter::new(row, p);
     let parts = p.parts.clone().unwrap_or_else(|| "summary,pages,queries,countries,devices,langs".into());
     let want = |x: &str| parts.split(',').any(|s| s == x);
@@ -204,7 +217,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
     let mut by_device: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut by_lang: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut lang_of: HashMap<String, String> = HashMap::new();
-    scan_pages(c, &row.site, range.pfrom, range.to, opt(&p.country), opt(&p.device), |day, page, country, device, cl, im, pos| {
+    scan_pages(c, &row.site, range.start(), range.to, opt(&p.country), opt(&p.device), |day, page, country, device, cl, im, pos| {
         if !filter.keep(page) {
             return;
         }
@@ -233,7 +246,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
     let mut out = json!({ "connected": true, "range": range.json(), "property": row.property });
     if want("summary") {
         out["totals"] = tot.json();
-        out["previous"] = ptot.json();
+        out["previous"] = range.before(&ptot);
         out["series"] = json!(series(&range, &by_day));
     }
     if want("pages") {
@@ -253,7 +266,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
             .into_iter()
             .map(|(route, (a, b, mut langs))| {
                 langs.sort_by(|x, y| y.2.clicks.cmp(&x.2.clicks).then(y.2.impressions.cmp(&x.2.impressions)));
-                let mut v = pair(&a, &b);
+                let mut v = pair(&a, &b, &range);
                 v["route"] = json!(route);
                 v["title"] = json!(row.titles.get(&route));
                 v["article"] = json!(row.articles.get(&route));
@@ -261,7 +274,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
                     .iter()
                     .filter(|l| l.2.impressions > 0)
                     .map(|(lang, path, a, b)| {
-                        let mut v = pair(a, b);
+                        let mut v = pair(a, b, &range);
                         v["lang"] = json!(lang);
                         v["path"] = json!(path);
                         v
@@ -278,7 +291,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
         json!(list
             .into_iter()
             .map(|(k, (a, b))| {
-                let mut v = pair(&a, &b);
+                let mut v = pair(&a, &b, &range);
                 v[key] = json!(k);
                 v
             })
@@ -296,7 +309,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
     if want("queries") {
         let needle = p.q.as_deref().map(str::to_lowercase).filter(|q| !q.trim().is_empty());
         let mut by_query: HashMap<String, (Agg, Agg, HashMap<String, i64>)> = HashMap::new();
-        scan_queries(c, &row.site, range.pfrom, range.to, opt(&p.country), filter.path.unwrap_or(""), |day, query, page, _, cl, im, pos| {
+        scan_queries(c, &row.site, range.start(), range.to, opt(&p.country), filter.path.unwrap_or(""), |day, query, page, _, cl, im, pos| {
             if !filter.keep(page) || needle.as_deref().is_some_and(|n| !query.contains(n)) {
                 return;
             }
@@ -316,7 +329,7 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
         out["queries"] = list
             .into_iter()
             .map(|(q, (a, b, pages))| {
-                let mut v = pair(&a, &b);
+                let mut v = pair(&a, &b, &range);
                 v["query"] = json!(q);
                 v["pages"] = json!(pages.len());
                 let mut ps: Vec<(String, i64)> = pages.into_iter().collect();
@@ -455,53 +468,78 @@ fn brand_of(origin: &str) -> String {
 type ByQuery = HashMap<String, HashMap<String, Agg>>;
 
 /// The site's own funnel by page and language, from its server's visit counter (the last 28
-/// days): visits, a file chosen, the tool run, the result saved. With it, what search sends to a
-/// page meets what then happens on it.
+/// days): visits, then how many of them got as far as each of the site's steps (a file chosen,
+/// the tool run, the result saved, or whatever steps the site names, up to eight). With it, what
+/// search sends to a page meets what then happens on it.
 #[derive(Default)]
 pub struct Funnel {
-    /// `(route, lang)` → `[visits, file, run, saved]`
-    pub by: HashMap<(String, String), [i64; 4]>,
-    pub total: [i64; 4],
+    /// `(route, lang)` → `[visits, step 1, step 2, …]`, one more than `steps`
+    pub by: HashMap<(String, String), Vec<i64>>,
+    pub total: Vec<i64>,
     /// which steps the site reports at all (a site without files to choose has no `file`)
-    pub seen: [bool; 3],
+    pub seen: Vec<bool>,
     /// the steps' names as the site's report gives them (its own, when it has its own)
     pub steps: Vec<String>,
-}
-
-impl Funnel {
-    /// From the site server's report (`parts=funnel`).
-    pub fn of(v: &Value) -> Self {
-        let n = |x: &Value| -> [i64; 4] {
-            let mut out = [0; 4];
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = x[i].as_i64().unwrap_or(0);
-            }
-            out
-        };
-        let f = &v["funnel"];
-        let mut by = HashMap::new();
-        for r in f["pageLang"].as_array().into_iter().flatten() {
-            by.insert((r["key"].as_str().unwrap_or("").to_owned(), r["lang"].as_str().unwrap_or("").to_owned()), n(&r["n"]));
-        }
-        let seen = [0, 1, 2].map(|i| f["seen"][i].as_bool().unwrap_or(false));
-        let steps = f["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-        Self { by, total: n(&f["total"]), seen, steps }
-    }
+    /// the step that is the site's goal, 1-based (0: no funnel)
+    pub goal: usize,
 }
 
 /// The funnel's steps after a visit began, for a site whose report does not name its own.
 const STEP: [&str; 3] = ["file", "tool_run", "download"];
 
 impl Funnel {
+    /// From the site server's report (`parts=funnel`): its steps, and its goal (`goal`).
+    pub fn of(v: &Value) -> Self {
+        let f = &v["funnel"];
+        let mut steps: Vec<String> = f["steps"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        if steps.is_empty() {
+            steps = STEP.iter().map(|s| (*s).to_owned()).collect();
+        }
+        let len = steps.len();
+        let n = |x: &Value| -> Vec<i64> { (0..=len).map(|i| x[i].as_i64().unwrap_or(0)).collect() };
+        let mut by = HashMap::new();
+        for r in f["pageLang"].as_array().into_iter().flatten() {
+            by.insert((r["key"].as_str().unwrap_or("").to_owned(), r["lang"].as_str().unwrap_or("").to_owned()), n(&r["n"]));
+        }
+        let seen = (0..len).map(|i| f["seen"][i].as_bool().unwrap_or(false)).collect();
+        // the goal the report was made for, where it is one of the steps; else the last step, the
+        // goal of a site that names none (an event outside the funnel is not counted by entry page)
+        let goal = v["goal"].as_str().and_then(|g| steps.iter().position(|s| s == g)).map_or(len, |i| i + 1);
+        Self { by, total: n(&f["total"]), seen, steps, goal }
+    }
+
     /// The name of step `k` (1-based).
     fn step(&self, k: usize) -> &str {
-        self.steps.get(k - 1).map_or(STEP[k - 1], String::as_str)
+        k.checked_sub(1).and_then(|i| self.steps.get(i)).map_or("", String::as_str)
+    }
+
+    /// The share of the visits in `n` that got as far as step `k`.
+    fn rate(n: &[i64], k: usize) -> f64 {
+        match (n.first(), n.get(k)) {
+            (Some(&v), Some(&r)) if v > 0 => r as f64 / v as f64,
+            _ => 0.0,
+        }
+    }
+
+    /// The share of the visits in `n` that got to the site's goal.
+    fn conversion(&self, n: &[i64]) -> f64 {
+        if self.goal == 0 { 0.0 } else { Self::rate(n, self.goal) }
+    }
+
+    /// The first step before the goal that the site reports (a file chosen, else the tool run):
+    /// how many get that far says whether the text leads people to the tool. 0: none.
+    fn first(&self) -> usize {
+        (1..self.goal).find(|&k| self.seen.get(k - 1).copied().unwrap_or(false)).unwrap_or(0)
+    }
+
+    fn visits(&self) -> i64 {
+        self.total.first().copied().unwrap_or(0)
     }
 }
 
 pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Meta>, funnel: &Funnel) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(empty(row)) };
-    let range = Range::new(last, p.days.unwrap_or(28));
+    let range = Range::new(row, last, p.days.unwrap_or(28));
     let scale = 30.0 / range.days as f64;
 
     let (mut qp, mut qp_prev): (ByQuery, ByQuery) = (HashMap::new(), HashMap::new());
@@ -509,7 +547,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
     // different language versions are right)
     let mut qcp: ByQuery = HashMap::new();
     let mut key = String::new();
-    scan_queries(c, &row.site, range.pfrom, range.to, "", "", |day, query, page, country, cl, im, pos| {
+    scan_queries(c, &row.site, range.start(), range.to, "", "", |day, query, page, country, cl, im, pos| {
         let cur = range.cur(day);
         let m = if cur { &mut qp } else { &mut qp_prev };
         slot(slot(m, query), page).add(cl, im, pos);
@@ -523,7 +561,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
     })?;
     let (mut pg, mut pg_prev): (HashMap<String, Agg>, HashMap<String, Agg>) = (HashMap::new(), HashMap::new());
     let mut pg_country: HashMap<String, HashMap<String, Agg>> = HashMap::new();
-    scan_pages(c, &row.site, range.pfrom, range.to, "", "", |day, page, country, _, cl, im, pos| {
+    scan_pages(c, &row.site, range.start(), range.to, "", "", |day, page, country, _, cl, im, pos| {
         if range.cur(day) {
             slot(&mut pg, page).add(cl, im, pos);
             slot(slot(&mut pg_country, country), page).add(cl, im, pos);
@@ -617,19 +655,19 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         })
         .collect();
 
-    // what search sends and what then happens on the page (the site's own funnel)
-    let conv = |n: &[i64; 4]| if n[0] > 0 { n[3] as f64 / n[0] as f64 } else { 0.0 };
+    // what search sends and what then happens on the page (the site's own funnel, to its goal)
+    let conv = |n: &[i64]| funnel.conversion(n);
     let site_conv = conv(&funnel.total);
-    // the first step the site reports: a file chosen, else the tool run
-    let first = (1..=2).find(|&k| funnel.seen[k - 1]).unwrap_or(0);
-    let site_first = if first > 0 && funnel.total[0] > 0 { funnel.total[first] as f64 / funnel.total[0] as f64 } else { 0.0 };
+    let first = funnel.first();
+    let site_first = if first > 0 { Funnel::rate(&funnel.total, first) } else { 0.0 };
     let (mut snippet, mut content): (Vec<(f64, Value)>, Vec<(f64, Value)>) = (Vec::new(), Vec::new());
     for (path, a) in &pg {
         let (lang, route) = row.split(path);
         let Some(n) = funnel.by.get(&(route, lang)) else { continue };
+        let visits = n.first().copied().unwrap_or(0);
         // the page does its job, but search skips it: the snippet is what to change
         let pos = a.position();
-        if site_conv > 0.0 && n[0] >= 10 && conv(n) >= site_conv && (a.impressions as f64) >= min * 3.0 && pos > 0.0 && pos <= 10.5 {
+        if site_conv > 0.0 && visits >= 10 && conv(n) >= site_conv && (a.impressions as f64) >= min * 3.0 && pos > 0.0 && pos <= 10.5 {
             let expected = curve.at(pos);
             let clicks = a.impressions as f64 * (expected - a.ctr()) * scale;
             if a.ctr() < expected * 0.8 && clicks >= 2.0 {
@@ -639,22 +677,22 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
                     with(
                         place(path),
                         json!({ "position": r1(pos), "impressions": a.impressions, "clicks": a.clicks, "ctr": r4(a.ctr()), "expected": r4(expected),
-                                "visits": n[0], "conversion": r4(conv(n)), "siteConversion": r4(site_conv), "gain": clicks.round(), "saves": (clicks * conv(n)).round(),
+                                "visits": visits, "conversion": r4(conv(n)), "siteConversion": r4(site_conv), "gain": clicks.round(), "goals": (clicks * conv(n)).round(),
                                 "pageTitle": m.map(|m| &m.title), "description": m.map(|m| &m.description) }),
                     ),
                 ));
             }
         }
         // search sends people, but few of them get to the tool: the text and the tool block
-        if first > 0 && site_first > 0.0 && a.clicks >= 10 && n[0] >= 15 {
-            let rate = n[first] as f64 / n[0] as f64;
+        if first > 0 && site_first > 0.0 && a.clicks >= 10 && visits >= 15 {
+            let rate = Funnel::rate(n, first);
             if rate < site_first * 0.6 {
-                let lost = n[0] as f64 * (site_first - rate);
+                let lost = visits as f64 * (site_first - rate);
                 content.push((
                     lost,
                     with(
                         place(path),
-                        json!({ "clicks": a.clicks, "visits": n[0], "step": funnel.step(first), "reached": n[first], "rate": r4(rate), "siteRate": r4(site_first),
+                        json!({ "clicks": a.clicks, "visits": visits, "step": funnel.step(first), "reached": n.get(first).copied().unwrap_or(0), "rate": r4(rate), "siteRate": r4(site_first),
                                 "conversion": r4(conv(n)), "lost": lost.round() }),
                     ),
                 ));
@@ -666,7 +704,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         l.truncate(20);
     }
 
-    // lost clicks, and why
+    // lost clicks, and why (none when the period before is not all there: it was not read)
     let mut drops: Vec<(i64, Value)> = Vec::new();
     for (path, b) in &pg_prev {
         let a = pg.get(path).copied().unwrap_or_default();
@@ -817,7 +855,8 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         let question = is_question(q);
         let deep = a.position() > 15.0 && (a.impressions as f64) >= min;
         let home = row.split(&best).1 == "/" && q.split_whitespace().count() >= 3 && (a.impressions as f64) >= min;
-        let new = prev == 0 && (a.impressions as f64) >= min;
+        // a search is new only against a period before that is all there
+        let new = range.prev && prev == 0 && (a.impressions as f64) >= min;
         if !(question || deep || home || new) {
             continue;
         }
@@ -841,7 +880,7 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         "lowCtr": low_json,
         "snippet": snippet.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "content": content.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "funnel": (funnel.total[0] > 0).then(|| json!({ "visits": funnel.total[0], "conversion": r4(site_conv), "step": (first > 0).then(|| funnel.step(first)), "rate": r4(site_first) })),
+        "funnel": (funnel.visits() > 0).then(|| json!({ "visits": funnel.visits(), "goal": funnel.step(funnel.goal), "conversion": r4(site_conv), "step": (first > 0).then(|| funnel.step(first)), "rate": r4(site_first) })),
         "drops": drops.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "wrongLang": wrong.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "missingLang": missing.into_iter().map(|(lang, (n, mut cs))| {
@@ -859,12 +898,12 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
 pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Meta>, changes_all: &[Change]) -> rusqlite::Result<Value> {
     let path = p.path.clone().unwrap_or_default();
     let Some(last) = last_day(c, row)? else { return Ok(empty(row)) };
-    let range = Range::new(last, p.days.unwrap_or(90));
+    let range = Range::new(row, last, p.days.unwrap_or(90));
     let (mut tot, mut ptot) = (Agg::default(), Agg::default());
     let mut by_day: HashMap<i64, Agg> = HashMap::new();
     let mut by_country: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut by_device: HashMap<String, (Agg, Agg)> = HashMap::new();
-    scan_page(c, &row.site, &path, range.pfrom, range.to, opt(&p.country), opt(&p.device), |day, _, country, device, cl, im, pos| {
+    scan_page(c, &row.site, &path, range.start(), range.to, opt(&p.country), opt(&p.device), |day, _, country, device, cl, im, pos| {
         let cur = range.cur(day);
         if cur {
             tot.add(cl, im, pos);
@@ -877,7 +916,7 @@ pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Me
         side(slot(&mut by_device, device));
     })?;
     let mut by_query: HashMap<String, (Agg, Agg)> = HashMap::new();
-    scan_queries(c, &row.site, range.pfrom, range.to, opt(&p.country), &path, |day, query, _, _, cl, im, pos| {
+    scan_queries(c, &row.site, range.start(), range.to, opt(&p.country), &path, |day, query, _, _, cl, im, pos| {
         let e = slot(&mut by_query, query);
         if range.cur(day) { e.0.add(cl, im, pos) } else { e.1.add(cl, im, pos) }
     })?;
@@ -887,7 +926,7 @@ pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Me
         l.truncate(n);
         l.into_iter()
             .map(|(k, (a, b))| {
-                let mut v = pair(&a, &b);
+                let mut v = pair(&a, &b, &range);
                 v[key] = json!(k);
                 v
             })
@@ -910,7 +949,7 @@ pub fn page(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<String, Me
     Ok(json!({
         "connected": true, "range": range.json(), "path": path, "url": row.url(&path), "lang": lang, "route": route,
         "title": row.titles.get(&route), "article": row.articles.get(&route),
-        "totals": tot.json(), "previous": ptot.json(), "series": series(&range, &by_day),
+        "totals": tot.json(), "previous": range.before(&ptot), "series": series(&range, &by_day),
         "queries": list(by_query, "query", 300), "countries": list(by_country, "country", 40), "devices": list(by_device, "device", 5),
         "inspection": inspected,
         "meta": m.map(|m| json!({ "title": m.title, "description": m.description, "h1": m.h1 })),
@@ -1196,62 +1235,106 @@ pub fn ai_candidates(c: &Connection, row: &SiteRow) -> rusqlite::Result<Vec<Cand
     Ok(list)
 }
 
-/// What followed a change of a page made on `day`: the four weeks before it against the days
-/// after it (the first three left out: Google has to read the page again), next to how the rest
-/// of the site did over the same days — a site that grew or fell as a whole is not the change's
-/// doing. `skip`: the other pages being tried at the moment, which are not "the rest of the
-/// site". `verdict`: `early` (too soon to tell), `better`, `same`, `worse`, and `unclear` when
+/// What followed a change of a page made on `day`: the four weeks before it (and the four before
+/// those) against the days after it (the first three left out: Google has to read the page
+/// again), next to how the rest of the site did over the same days — a site that grew or fell as
+/// a whole is not the change's doing. `skip`: the other pages being tried at the moment, which
+/// are not "the rest of the site". `verdict`: `early` (too soon to tell), `better`, `same`, `worse`, and `unclear` when
 /// the page has too few clicks, before and expected after, for them to say anything.
 pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[String]) -> rusqlite::Result<Value> {
     let Some(last) = last_day(c, row)? else { return Ok(json!({ "verdict": "early", "days": 0 })) };
-    let (b0, b1, a0, a1) = (day - 28, day - 1, day + 3, (day + 30).min(last));
-    let (mut pb, mut pa, mut cb, mut ca) = (Agg::default(), Agg::default(), Agg::default(), Agg::default());
-    scan_pages(c, &row.site, b0, a1.max(b1), "", "", |d, page, _, _, cl, im, pos| {
-        let before = (b0..=b1).contains(&d);
-        if !before && !(a0..=a1).contains(&d) {
-            return;
-        }
+    // The page was chosen (`ai_candidates`) because its clicks looked low in the four weeks before
+    // the plan, which are nearly the four weeks before the change. Part of a low that was chance
+    // or a passing dip comes back by itself, and against those weeks alone that would pass for the
+    // edit's doing. Weeks the choice did not look at (the four before them) have no such bias, but
+    // alone they would blame the edit for a fall that began before it. So the days after are held
+    // against both: a verdict of `better` or `worse` has to hold against each. The earlier weeks
+    // count when the data has all of them and the page was shown in them about as much (not, say,
+    // before it was published); otherwise the four weeks before decide, as they did before.
+    let first = row.first.unwrap_or(i64::MIN);
+    let near = (day - 28, day - 1);
+    let older = (day - 56, day - 29);
+    let after = (day + 3, (day + 30).min(last));
+    // (the page, the rest of the site) in the four weeks before, and in the four before those
+    let (mut sides, mut pa, mut ca) = ([(Agg::default(), Agg::default()); 2], Agg::default(), Agg::default());
+    scan_pages(c, &row.site, older.0, after.1.max(near.1), "", "", |d, page, _, _, cl, im, pos| {
         if page != path && skip.iter().any(|s| s == page) {
             return;
         }
-        match (page == path, before) {
-            (true, true) => pb.add(cl, im, pos),
-            (true, false) => pa.add(cl, im, pos),
-            (false, true) => cb.add(cl, im, pos),
-            (false, false) => ca.add(cl, im, pos),
-        }
+        let at = if (near.0..=near.1).contains(&d) {
+            &mut sides[0]
+        } else if (older.0..=older.1).contains(&d) {
+            &mut sides[1]
+        } else if (after.0..=after.1).contains(&d) {
+            if page == path { pa.add(cl, im, pos) } else { ca.add(cl, im, pos) }
+            return;
+        } else {
+            return;
+        };
+        if page == path { at.0.add(cl, im, pos) } else { at.1.add(cl, im, pos) }
     })?;
-    let days = (a1 - a0 + 1).max(0);
-    let (nb, na) = (28.0, days.max(1) as f64);
-    let (b, a) = (pb.clicks as f64 / nb, pa.clicks as f64 / na);
+    let days = (after.1 - after.0 + 1).max(0);
+    // the days of a window before that the data has
+    let have = |(from, to): (i64, i64)| (to - from.max(first) + 1).max(0) as f64;
+    let a = Window { page: pa, rest: ca, days: days.max(1) as f64 };
+    let b = Window { page: sides[0].0, rest: sides[0].1, days: have(near) };
+    let e = Window { page: sides[1].0, rest: sides[1].1, days: have(older) };
+    let (verdict, trend, expected, z) = judge(&b, &a, days);
+    let usable = e.days >= 28.0 && e.page.impressions as f64 / e.days >= 0.5 * b.page.impressions as f64 / b.days.max(1.0);
+    let verdict = match verdict {
+        v @ ("better" | "worse") if usable && judge(&e, &a, days).0 != v => {
+            if days < 14 { "early" } else { "same" }
+        }
+        v => v,
+    };
+    let side = |w: &Window| {
+        let n = w.days.max(1.0);
+        json!({ "clicks": r1(w.page.clicks as f64 / n), "impressions": r1(w.page.impressions as f64 / n), "ctr": r4(w.page.ctr()), "position": if w.page.impressions > 0 { Value::from(r1(w.page.position())) } else { Value::Null } })
+    };
+    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&b), "after": side(&a), "earlier": usable.then(|| side(&e)), "trend": r4(trend), "expected": r1(expected), "z": r1(z) }))
+}
+
+/// A page's numbers and the rest of the site's over some days.
+struct Window {
+    page: Agg,
+    rest: Agg,
+    days: f64,
+}
+
+/// The verdict on the days after a change against one window before it (`days`: how many days
+/// after there are), with the rest of the site's trend, the clicks a day the page was expected
+/// to get and how far from chance what it got is.
+fn judge(b: &Window, a: &Window, days: i64) -> (&'static str, f64, f64, f64) {
+    let (nb, na) = (b.days.max(1.0), a.days);
+    let (pb, pa) = (&b.page, &a.page);
+    let (bd, ad) = (pb.clicks as f64 / nb, pa.clicks as f64 / na);
     // how the rest of the site moved, when it has clicks enough to say
-    let trend = if cb.clicks >= 28 { ((ca.clicks as f64 / na) / (cb.clicks as f64 / nb)).clamp(0.5, 2.0) } else { 1.0 };
-    let expected = b * trend;
+    let trend = if b.rest.clicks >= 28 { ((a.rest.clicks as f64 / na) / (b.rest.clicks as f64 / nb)).clamp(0.5, 2.0) } else { 1.0 };
+    let expected = bd * trend;
     let enough = pb.impressions >= 100 && pa.impressions as f64 >= 100.0 * na / 28.0;
     let (bc, ac) = (pb.ctr(), pa.ctr());
     // clicks can speak only where there are some: what the page was expected to get in the days
-    // after, or what it did get
-    let told = expected * na >= AI_MIN_CLICKS || pa.clicks as f64 >= AI_MIN_CLICKS;
+    // after, or what it did get; and only against a week or more of days before
+    let told = b.days >= 7.0 && (expected * na >= AI_MIN_CLICKS || pa.clicks as f64 >= AI_MIN_CLICKS);
     // a few clicks a day wander by chance: a change counts only where chance hardly explains it
-    let (z, zc) = (rate_z(pb.clicks, nb, pa.clicks, na, trend), ctr_z(&pb, &pa));
+    let (z, zc) = (rate_z(pb.clicks, nb, pa.clicks, na, trend), ctr_z(pb, pa));
     let verdict = if days < 7 {
         "early"
     } else if !told {
         if days >= 14 { "unclear" } else { "early" }
-    } else if enough && a <= expected * 0.5 && expected - a >= 0.5 && z <= -SURE {
+    } else if enough && ad <= expected * 0.5 && expected - ad >= 0.5 && z <= -SURE {
         // a page that lost half of its clicks is not waited on
         "worse"
     } else if days < 14 {
         "early"
-    } else if (a >= expected * 1.15 && a - expected >= 0.3 && z >= SURE) || (enough && ac >= bc * 1.2 && a >= expected && zc >= SURE) {
+    } else if (ad >= expected * 1.15 && ad - expected >= 0.3 && z >= SURE) || (enough && ac >= bc * 1.2 && ad >= expected && zc >= SURE) {
         "better"
-    } else if (a <= expected * 0.85 && expected - a >= 0.3 && z <= -SURE) || (enough && ac <= bc * 0.8 && a <= expected && zc <= -SURE) {
+    } else if (ad <= expected * 0.85 && expected - ad >= 0.3 && z <= -SURE) || (enough && ac <= bc * 0.8 && ad <= expected && zc <= -SURE) {
         "worse"
     } else {
         "same"
     };
-    let side = |x: &Agg, n: f64| json!({ "clicks": r1(x.clicks as f64 / n), "impressions": r1(x.impressions as f64 / n), "ctr": r4(x.ctr()), "position": if x.impressions > 0 { Value::from(r1(x.position())) } else { Value::Null } });
-    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&pb, nb), "after": side(&pa, na), "trend": r4(trend), "expected": r1(expected), "z": r1(z) }))
+    (verdict, trend, expected, z)
 }
 
 /// How far from chance a verdict has to be: a z of 1.96 leaves a one-in-twenty chance that a
@@ -1287,6 +1370,134 @@ pub fn search_in_title(query: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn site(first: i64, last: i64) -> SiteRow {
+        SiteRow { site: "t".into(), origin: "https://t.test".into(), langs: vec!["en".into()], default_lang: "en".into(), first: Some(first), last: Some(last), ..Default::default() }
+    }
+
+    fn put(c: &Connection, day: i64, page: &str, clicks: i64, impressions: i64, pos: f64) {
+        c.execute("INSERT INTO pages VALUES ('t', ?1, ?2, 'usa', 'DESKTOP', ?3, ?4, ?5)", params![day, page, clicks, impressions, pos * impressions as f64]).unwrap();
+    }
+
+    const LAST: i64 = 20_000;
+
+    #[test]
+    fn a_funnel_of_any_length_is_measured_to_its_goal() {
+        let store = super::super::Store::memory();
+        store
+            .with(|c| {
+                for d in LAST - 59..=LAST {
+                    // both at the third place; the first clicked far less than that place gives
+                    put(c, d, "/a/", 2, 100, 3.0);
+                    put(c, d, "/b/", 11, 100, 3.0);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (row, p) = (site(LAST - 59, LAST), Params { days: Some(28), ..Default::default() });
+        let opp = |f: Value| store.with(|c| opportunities(c, &row, &p, &HashMap::new(), &Funnel::of(&f))).unwrap();
+        let paths = |o: &Value, k: &str| o[k].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        // two steps, the goal the second: a third step was looked for, and the list was empty
+        let o = opp(json!({ "goal": "save", "funnel": { "steps": ["pick", "save"], "seen": [true, true], "total": [1000, 400, 200],
+            "pageLang": [{ "key": "/a/", "lang": "en", "n": [100, 60, 40] }, { "key": "/b/", "lang": "en", "n": [100, 10, 5] }] } }));
+        assert_eq!((o["funnel"]["goal"].as_str(), o["funnel"]["conversion"].as_f64(), o["funnel"]["step"].as_str()), (Some("save"), Some(0.2), Some("pick")));
+        assert_eq!(paths(&o, "snippet"), ["/a/"]);
+        assert_eq!(o["snippet"][0]["conversion"], 0.4);
+        assert_eq!(paths(&o, "content"), ["/b/"]);
+        assert_eq!((o["content"][0]["step"].as_str(), o["content"][0]["reached"].as_i64()), (Some("pick"), Some(10)));
+
+        // five steps: the goal is whichever the site names, not the third
+        let five = |goal: &str| {
+            opp(json!({ "goal": goal, "funnel": { "steps": ["open", "pick", "run", "save", "share"], "seen": [true, true, true, true, true],
+                "total": [1000, 900, 800, 300, 250, 10], "pageLang": [{ "key": "/a/", "lang": "en", "n": [100, 90, 70, 50, 45, 1] }] } }))
+        };
+        // to `pick` the page does worse than the site (0.7 against 0.8): its snippet is not the point
+        let o = five("pick");
+        assert_eq!((o["funnel"]["goal"].as_str(), o["funnel"]["conversion"].as_f64(), o["funnel"]["step"].as_str()), (Some("pick"), Some(0.8), Some("open")));
+        assert!(paths(&o, "snippet").is_empty());
+        let o = five("share");
+        assert_eq!(paths(&o, "snippet"), ["/a/"]);
+        assert_eq!(o["snippet"][0]["conversion"], 0.01);
+        // a goal outside the funnel: its last step
+        assert_eq!(five("subscribe")["funnel"]["goal"], "share");
+
+        // an older server: no steps named, no goal, four numbers
+        let f = Funnel::of(&json!({ "funnel": { "seen": [false, true, true], "total": [10, 0, 5, 3] } }));
+        assert_eq!((f.goal, f.first(), f.step(f.first()), f.conversion(&f.total)), (3, 2, "tool_run", 0.3));
+        assert_eq!(Funnel::default().conversion(&[]), 0.0);
+    }
+
+    #[test]
+    fn a_period_before_the_data_is_not_compared() {
+        let store = super::super::Store::memory();
+        store
+            .with(|c| {
+                for d in LAST - 59..=LAST {
+                    // a page that lost its clicks four weeks ago, and a search that came ten days ago
+                    put(c, d, "/a/", if d > LAST - 28 { 0 } else { 10 }, 100, 3.0);
+                    put(c, d, "/b/", 5, 100, 5.0);
+                    if d > LAST - 10 {
+                        c.execute("INSERT INTO queries VALUES ('t', ?1, 'fresh search words', '/b/', 'usa', 0, 5, 25.0)", [d])?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let p = Params { days: Some(28), ..Default::default() };
+        let run = |row: &SiteRow, p: &Params| store.with(|c| Ok((report(c, row, p)?, opportunities(c, row, p, &HashMap::new(), &Funnel::default())?))).unwrap();
+        let idea = |o: &Value| o["ideas"].as_array().unwrap().iter().find(|x| x["query"] == "fresh search words").cloned();
+
+        // all of the four weeks before are there
+        let (r, o) = run(&site(LAST - 59, LAST), &p);
+        assert_eq!((&r["range"]["prevComplete"], &r["previous"]["clicks"]), (&json!(true), &json!(28 * 15)));
+        assert!(o["drops"].as_array().unwrap().iter().any(|x| x["path"] == "/a/"));
+        assert_eq!(idea(&o).expect("a new search")["new"], true);
+
+        // the first load has come forty days back: the four weeks before are partly missing
+        let (r, o) = run(&site(LAST - 40, LAST), &p);
+        assert_eq!((&r["range"]["prevComplete"], &r["previous"]), (&json!(false), &Value::Null));
+        assert!(r["pages"].as_array().unwrap().iter().all(|x| x["prev"].is_null() && x["langs"][0]["prev"].is_null()));
+        assert!(r["queries"].as_array().unwrap().iter().all(|x| x["prev"].is_null()));
+        assert!(o["drops"].as_array().unwrap().is_empty());
+        assert!(idea(&o).is_none(), "missing days make no search new");
+        // a period longer than half of what is kept never has all of the one before
+        let (r, _) = run(&site(LAST - 485, LAST), &Params { days: Some(300), ..Default::default() });
+        assert_eq!((&r["range"]["prevComplete"], &r["previous"]), (&json!(false), &Value::Null));
+    }
+
+    #[test]
+    fn a_page_that_comes_back_by_itself_is_not_better() {
+        let day = LAST - 30;
+        // clicks a day of the page: in the four weeks before the four before the change, in the
+        // four before it, and after it; and its impressions in the first of them
+        let effect = |early: i64, near: i64, after: i64, shown: i64| -> Value {
+            let store = super::super::Store::memory();
+            store
+                .with(|c| {
+                    for d in day - 56..=LAST {
+                        let (clicks, impressions) = if d < day - 28 { (early, shown) } else if d < day + 3 { (near, 100) } else { (after, 100) };
+                        put(c, d, "/a/", clicks, impressions, 3.0);
+                        put(c, d, "/", 20, 200, 2.0);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            store.with(|c| ai_effect(c, &site(day - 56, LAST), "/a/", day, &[])).unwrap()
+        };
+        // chosen in a dip, and back where it was: against the weeks of the choice alone that is
+        // better beyond chance, against the weeks before them nothing
+        let e = effect(2, 1, 2, 100);
+        assert_eq!((&e["verdict"], &e["final"]), (&json!("same"), &json!(true)));
+        assert!(e["z"].as_f64().unwrap() >= SURE && !e["earlier"].is_null(), "{e}");
+        assert_eq!(effect(1, 1, 3, 100)["verdict"], "better");
+        // a fall that began before the change is not its doing
+        assert_eq!(effect(4, 2, 2, 100)["verdict"], "same");
+        assert_eq!(effect(2, 2, 0, 100)["verdict"], "worse");
+        // weeks the page was not shown in (not yet published) say nothing: the four before decide
+        let e = effect(0, 1, 2, 0);
+        assert_eq!((&e["verdict"], &e["earlier"]), (&json!("better"), &Value::Null));
+    }
 
     #[test]
     fn chance_is_not_a_verdict() {

@@ -222,39 +222,136 @@ fn schema_of(v: &Value, p: &mut PageInfo, depth: usize) {
 /// (GPTBot, ClaudeBot, Google-Extended) are another matter and a site's own choice.
 const AI_ROBOTS: &[&str] = &["OAI-SearchBot", "ChatGPT-User", "Claude-SearchBot", "Claude-User", "PerplexityBot", "Perplexity-User"];
 
-/// Which of `AI_ROBOTS` robots.txt closes the whole site to: by a group of its own, or by `*`
-/// when it has none.
-fn ai_closed(txt: &str) -> Vec<&'static str> {
-    // groups: the names of a run of User-agent lines, then their rules
-    let mut groups: Vec<(Vec<String>, bool)> = Vec::new();
-    let mut naming = false;
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once(':') else { continue };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-        match k.as_str() {
-            "user-agent" => {
-                if !naming {
-                    groups.push((Vec::new(), false));
+/// Which of `AI_ROBOTS` robots.txt closes the site to: the rules they obey (a group of their
+/// own, else `*`) do not let them read its home page.
+fn ai_closed(robots: &Robots) -> Vec<&'static str> {
+    AI_ROBOTS.iter().copied().filter(|r| !robots.allowed(r, "/")).collect()
+}
+
+/// The robot whose rules the walk keeps to: it checks the site as Google's crawler sees it (a
+/// site without a group for it gives it the rules of `*`).
+const CRAWLER: &str = "Googlebot";
+
+/// robots.txt as RFC 9309 reads it: groups of rules, each for the run of `User-agent` lines
+/// before them, and the sitemaps it names.
+#[derive(Default)]
+struct Robots {
+    /// the robots a group names (lower case, `*` for all) and its rules: `(allow, pattern)`, the
+    /// pattern with its percent-encoding made the same as a path's
+    groups: Vec<(Vec<String>, Vec<(bool, String)>)>,
+    sitemaps: Vec<String>,
+}
+
+impl Robots {
+    fn parse(txt: &str) -> Self {
+        let mut r = Robots::default();
+        // whether the last group has rules: a `User-agent` line after them begins another group
+        let mut ruled = true;
+        for line in txt.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once(':') else { continue };
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            match k.as_str() {
+                "user-agent" => {
+                    if ruled {
+                        r.groups.push((Vec::new(), Vec::new()));
+                        ruled = false;
+                    }
+                    // the product token: `Googlebot/2.1 (+…)` names `googlebot`
+                    let name: String = if v.starts_with('*') { "*".into() } else { v.chars().take_while(|c| c.is_ascii_alphabetic() || *c == '-' || *c == '_').collect() };
+                    if !name.is_empty()
+                        && let Some(g) = r.groups.last_mut()
+                    {
+                        g.0.push(name.to_ascii_lowercase());
+                    }
                 }
-                naming = true;
-                if let Some(g) = groups.last_mut() {
-                    g.0.push(v.to_ascii_lowercase());
+                "allow" | "disallow" => {
+                    // a rule before any `User-agent` belongs to no group; an empty one allows all
+                    ruled = true;
+                    if !v.is_empty()
+                        && let Some(g) = r.groups.last_mut()
+                    {
+                        g.1.push((k == "allow", normalize(v)));
+                    }
                 }
+                "sitemap" if !v.is_empty() => r.sitemaps.push(v.to_owned()),
+                _ => {}
             }
-            "disallow" | "allow" => {
-                naming = false;
-                if k == "disallow" && v == "/"
-                    && let Some(g) = groups.last_mut()
-                {
-                    g.1 = true;
-                }
+        }
+        r
+    }
+
+    /// Whether `agent` may read `path` (with its query, if any). Its rules are those of every
+    /// group that names it, else those of `*`; the longest pattern that matches decides, `Allow`
+    /// when an `Allow` and a `Disallow` are as long; with none that matches, it may.
+    fn allowed(&self, agent: &str, path: &str) -> bool {
+        let agent = agent.to_ascii_lowercase();
+        // a group of its own, even one without rules, is the agent's; `*` is for the others
+        let who = if self.groups.iter().any(|g| g.0.contains(&agent)) { agent.as_str() } else { "*" };
+        let rules = self.groups.iter().filter(|g| g.0.iter().any(|n| n == who)).flat_map(|g| &g.1);
+        let path = normalize(if path.is_empty() { "/" } else { path });
+        let mut best: Option<(usize, bool)> = None;
+        for (allow, pattern) in rules {
+            if matches(pattern.as_bytes(), path.as_bytes()) && best.is_none_or(|(len, a)| pattern.len() > len || (pattern.len() == len && *allow && !a)) {
+                best = Some((pattern.len(), *allow));
             }
-            _ => {}
+        }
+        best.is_none_or(|(_, allow)| allow)
+    }
+}
+
+/// A path or a pattern with its percent-encoding made one way (RFC 9309, 2.2.2): letters,
+/// digits and `-._~` written out, every other escape in upper case, other bytes outside ASCII
+/// escaped. `*` and `$` stay what they are; written `%2A` and `%24` they stay letters.
+fn normalize(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let hex = |c: u8| (c as char).to_digit(16);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(|&x| hex(x)), b.get(i + 2).and_then(|&x| hex(x)))
+        {
+            let v = (h * 16 + l) as u8;
+            if v.is_ascii_alphanumeric() || b"-._~".contains(&v) {
+                out.push(v as char);
+            } else {
+                out.push_str(&format!("%{v:02X}"));
+            }
+            i += 3;
+            continue;
+        }
+        if c.is_ascii_graphic() {
+            out.push(c as char);
+        } else {
+            out.push_str(&format!("%{c:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether a pattern matches the start of a path: `*` stands for any run of characters, and a `$`
+/// at the end for the end of the path.
+fn matches(pattern: &[u8], path: &[u8]) -> bool {
+    let (pattern, whole) = match pattern.strip_suffix(b"$") {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    // where in the path the pattern read so far may end, in order
+    let mut ends = vec![0];
+    for &c in pattern {
+        if c == b'*' {
+            ends = (ends[0]..=path.len()).collect();
+        } else {
+            ends = ends.into_iter().filter(|&i| path.get(i) == Some(&c)).map(|i| i + 1).collect();
+            if ends.is_empty() {
+                return false;
+            }
         }
     }
-    let closed = |name: &str| groups.iter().filter(|g| g.0.iter().any(|n| n == name)).map(|g| g.1).reduce(|a, b| a || b);
-    AI_ROBOTS.iter().copied().filter(|r| closed(&r.to_ascii_lowercase()).or_else(|| closed("*")).unwrap_or(false)).collect()
+    !whole || ends.last() == Some(&path.len())
 }
 
 /// The year and month of a date as written (`2025-03-…`), in months since year 0.
@@ -350,7 +447,7 @@ struct Walk {
     /// who links to an address (the first few pages)
     linked_from: HashMap<String, Vec<String>>,
     in_sitemap: HashSet<String>,
-    disallow: Vec<String>,
+    robots: Robots,
     externals: HashMap<String, Vec<String>>,
 }
 
@@ -377,24 +474,8 @@ impl Walk {
 
     fn allowed(&self, own: &str) -> bool {
         let path = own.get(self.site.origin.len()..).unwrap_or("/");
-        !self.disallow.iter().any(|d| path.starts_with(d.as_str()))
+        self.robots.allowed(CRAWLER, path)
     }
-}
-
-fn parse_robots(txt: &str) -> (Vec<String>, Vec<String>) {
-    let (mut disallow, mut sitemaps, mut ours) = (Vec::new(), Vec::new(), false);
-    for line in txt.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once(':') else { continue };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-        match k.as_str() {
-            "user-agent" => ours = v == "*",
-            "disallow" if ours && !v.is_empty() => disallow.push(v.to_owned()),
-            "sitemap" => sitemaps.push(v.to_owned()),
-            _ => {}
-        }
-    }
-    (disallow, sitemaps)
 }
 
 fn locs(xml: &str) -> Vec<String> {
@@ -554,7 +635,7 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
         results: HashMap::new(),
         linked_from: HashMap::new(),
         in_sitemap: HashSet::new(),
-        disallow: Vec::new(),
+        robots: Robots::default(),
         externals: HashMap::new(),
     };
     let mut issues: Vec<Issue> = Vec::new();
@@ -566,13 +647,12 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
     let mut sitemaps = Vec::new();
     match &robots {
         Some((200, txt)) => {
-            let (d, s) = parse_robots(txt);
-            w.disallow = d;
-            sitemaps = s.iter().filter_map(|u| w.own(u)).collect();
-            if s.is_empty() {
+            w.robots = Robots::parse(txt);
+            sitemaps = w.robots.sitemaps.iter().filter_map(|u| w.own(u)).collect();
+            if w.robots.sitemaps.is_empty() {
                 issue(&mut issues, "robots_no_sitemap", &format!("{}/robots.txt", w.site.origin), "");
             }
-            let closed = ai_closed(txt);
+            let closed = ai_closed(&w.robots);
             if !closed.is_empty() {
                 issue(&mut issues, "ai_closed", &format!("{}/robots.txt", w.site.origin), closed.join(", "));
             }
@@ -1206,9 +1286,9 @@ mod tests {
 
     #[test]
     fn robots_and_sitemaps() {
-        let (d, s) = parse_robots("User-agent: *\nDisallow: /admin\nDisallow:\n\nUser-agent: Bad\nDisallow: /\nSitemap: https://x.com/sitemap.xml # main\n");
-        assert_eq!(d, vec!["/admin".to_owned()]);
-        assert_eq!(s, vec!["https://x.com/sitemap.xml".to_owned()]);
+        let r = Robots::parse("User-agent: *\nDisallow: /admin\nDisallow:\n\nUser-agent: Bad\nDisallow: /\nSitemap: https://x.com/sitemap.xml # main\n");
+        assert!(!r.allowed(CRAWLER, "/admin/x") && r.allowed(CRAWLER, "/a/") && !r.allowed("bad", "/a/"));
+        assert_eq!(r.sitemaps, vec!["https://x.com/sitemap.xml".to_owned()]);
         assert_eq!(
             locs("<urlset><url><loc> https://x.com/a?b=1&amp;c=2 </loc></url><url><loc>https://x.com/b/</loc></url></urlset>"),
             vec!["https://x.com/a?b=1&c=2", "https://x.com/b/"]
@@ -1291,9 +1371,53 @@ mod tests {
         assert_eq!(months_of("вчера"), None);
 
         // a group of its own wins over `*`; several names share a group's rules
-        assert!(ai_closed("User-agent: *\nDisallow: /admin\n").is_empty());
-        assert_eq!(ai_closed("User-agent: *\nDisallow: /\n").len(), AI_ROBOTS.len());
-        assert_eq!(ai_closed("User-agent: GPTBot\nUser-agent: OAI-SearchBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"), ["OAI-SearchBot"]);
-        assert_eq!(ai_closed("User-agent: *\nDisallow: /\n\nUser-agent: PerplexityBot\nDisallow: /private\n").contains(&"PerplexityBot"), false);
+        let closed = |txt: &str| ai_closed(&Robots::parse(txt));
+        assert!(closed("User-agent: *\nDisallow: /admin\n").is_empty());
+        assert_eq!(closed("User-agent: *\nDisallow: /\n").len(), AI_ROBOTS.len());
+        assert_eq!(closed("User-agent: GPTBot\nUser-agent: OAI-SearchBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"), ["OAI-SearchBot"]);
+        assert_eq!(closed("User-agent: *\nDisallow: /\n\nUser-agent: PerplexityBot\nDisallow: /private\n").contains(&"PerplexityBot"), false);
+        // `/*` closes all of it, as `/` does; an `Allow: /` as long as the `Disallow` opens it
+        assert_eq!(closed("User-agent: *\nDisallow: /*\n").len(), AI_ROBOTS.len());
+        assert!(closed("User-agent: *\nDisallow: /\nAllow: /\n").is_empty());
+        // `*` among other names in a run of `User-agent` lines keeps its rules
+        assert_eq!(closed("User-agent: Bingbot\nUser-agent: *\nDisallow: /\n").len(), AI_ROBOTS.len());
+    }
+
+    #[test]
+    fn robots_by_rfc_9309() {
+        let r = Robots::parse(
+            "User-agent: Googlebot\nUser-agent: *\nDisallow: /private\nAllow: /private/open\nDisallow: /*.pdf$\nDisallow: /search*q=\n\n\
+             User-agent: Yandex\nClean-param: ref\nDisallow: /\n\nUser-agent: Googlebot-Image\nDisallow:\n",
+        );
+        // a run of `User-agent` lines shares its rules; the old reading lost them for Googlebot
+        for agent in ["Googlebot", "googlebot", "SomeBot"] {
+            assert!(!r.allowed(agent, "/private/x"), "{agent}");
+            assert!(r.allowed(agent, "/"), "{agent}");
+        }
+        // the longest rule wins: `Allow` over a shorter `Disallow`
+        assert!(r.allowed(CRAWLER, "/private/open/doc"));
+        assert!(!r.allowed(CRAWLER, "/private/other"));
+        // `*` and `$`
+        assert!(!r.allowed(CRAWLER, "/files/a.pdf") && r.allowed(CRAWLER, "/files/a.pdf.html"));
+        assert!(!r.allowed(CRAWLER, "/search?x=1&q=pdf") && r.allowed(CRAWLER, "/search?x=1"));
+        // a group of its own, even without rules, instead of `*`; other lines do not end a run
+        assert!(r.allowed("Googlebot-Image", "/private/x"));
+        assert!(!r.allowed("Yandex", "/"));
+        // as long, `Allow` wins
+        let tie = Robots::parse("User-agent: *\nDisallow: /page\nAllow: /page\n");
+        assert!(tie.allowed(CRAWLER, "/page"));
+        // the groups that name a robot are read as one
+        let split = Robots::parse("User-agent: a\nDisallow: /x\n\nUser-agent: b\nDisallow: /\n\nUser-agent: a\nAllow: /x/y\n");
+        assert!(!split.allowed("a", "/x/z") && split.allowed("a", "/x/y") && split.allowed("a", "/"));
+        // percent-encoding: escapes of letters are letters, the rest compared in upper case,
+        // other characters escaped; a written `%2A` is a star, not any run of characters
+        let enc = Robots::parse("User-agent: *\nDisallow: /%7Ejoe/\nDisallow: /ツ\nDisallow: /a%2fb\nDisallow: /lit%2Aeral\n");
+        assert!(!enc.allowed(CRAWLER, "/~joe/x") && !enc.allowed(CRAWLER, "/%7ejoe/x"));
+        assert!(!enc.allowed(CRAWLER, "/%E3%83%84/x") && !enc.allowed(CRAWLER, "/%e3%83%84"));
+        assert!(!enc.allowed(CRAWLER, "/a%2Fb") && enc.allowed(CRAWLER, "/a/b"));
+        assert!(!enc.allowed(CRAWLER, "/lit%2aeral") && enc.allowed(CRAWLER, "/litXeral"));
+        // nothing at all: everything may be read
+        assert!(Robots::parse("").allowed(CRAWLER, "/anything"));
+        assert!(matches(b"/a*b*c$", b"/aXbYc") && !matches(b"/a*b*c$", b"/aXbYcZ") && matches(b"*", b"/"));
     }
 }

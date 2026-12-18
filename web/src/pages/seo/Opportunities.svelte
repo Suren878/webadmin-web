@@ -23,7 +23,7 @@
 		[
 			{ id: 'striking', title: 'Почти в топе', n: data.striking?.length },
 			{ id: 'lowCtr', title: 'Видят, но не кликают', n: data.lowCtr?.length },
-			{ id: 'snippet', title: 'Сохраняют, но мало кликают', n: data.snippet?.length },
+			{ id: 'snippet', title: 'Доходят до цели, но мало кликают', n: data.snippet?.length },
 			{ id: 'content', title: 'До инструмента не доходят', n: data.content?.length },
 			{ id: 'drops', title: 'Потеряли клики', n: data.drops?.length },
 			{ id: 'langs', title: 'Языковые версии', n: (data.wrongLang?.length ?? 0) + (data.missingLang?.length ?? 0) + (data.scripts?.length ?? 0) },
@@ -38,6 +38,8 @@
 	const editor = (x) => (x.article ? `/articles/${site.key}/${x.article}` : '');
 	/** a funnel step in words, as the site names it */
 	const stepName = (id) => actionName(site, id).toLowerCase();
+	/** the site's goal the snippet list measures, in words */
+	const goalName = $derived(data.funnel?.goal ? stepName(data.funnel.goal) : 'цель');
 	/** the page's own funnel on the visits page */
 	const funnelOf = (x) => to(`/traffic/${site.key}?period=30d&page=${encodeURIComponent(x.route)}&lang=${encodeURIComponent(x.lang)}`);
 
@@ -75,6 +77,9 @@
 	<p class="faint small">
 		Посчитано по позициям и кликабельности (CTR) самого сайта за {data.range.days}
 		{plural(data.range.days, 'день', 'дня', 'дней')}. Учитываются запросы от {num(data.min)} показов.
+		{#if data.range.prevComplete === false}
+			Данные за {data.range.days} {plural(data.range.days, 'день', 'дня', 'дней')} до этого загружены не полностью, поэтому потерянные клики и новые запросы не показаны.
+		{/if}
 	</p>
 	{#if SECTIONS.length}
 		<div class="jump">
@@ -166,20 +171,20 @@
 
 {#if data.snippet?.length}
 	<section class="panel" id="opp-snippet">
-		<div class="panel-head"><h2>Сохраняют, но мало кликают</h2><span class="faint small">страница работает, сниппет — нет</span></div>
+		<div class="panel-head"><h2>Доходят до цели, но мало кликают</h2><span class="faint small">страница работает, сниппет — нет</span></div>
 		<p class="hint">
-			Кто приходит на эти страницы, сохраняет результат не реже, чем в среднем по сайту ({pct(data.funnel?.conversion ?? 0, 1)} визитов), а в выдаче их открывают реже обычного для такой
-			позиции. Лишний клик здесь почти наверняка станет сохранением: перепишите title и description под главные запросы — это первые кандидаты на правку сниппета.
+			Кто приходит на эти страницы, доходит до цели «{goalName}» не реже, чем в среднем по сайту ({pct(data.funnel?.conversion ?? 0, 1)} визитов), а в выдаче их открывают реже обычного
+			для такой позиции. Лишний клик здесь почти наверняка дойдёт до цели: перепишите title и description под главные запросы — это первые кандидаты на правку сниппета.
 		</p>
 		<div class="rows">
-			<div class="row head"><span>Страница</span><span>Позиция</span><span>CTR</span><span>Сохраняют</span><span>Если CTR обычный</span></div>
+			<div class="row head"><span>Страница</span><span>Позиция</span><span>CTR</span><span title="Цель: {goalName}">До цели</span><span>Если CTR обычный</span></div>
 			{#each list('snippet') as x (x.path)}
 				<div class="row">
 					<span class="main">{@render where(x)}</span>
 					<span class="num" data-l="Позиция"><span class="pos">{position(x.position)}</span></span>
 					<span class="num" data-l="CTR"><span class="bad">{share(x.ctr)}</span> <span class="faint">из {share(x.expected)}</span></span>
-					<span class="num" data-l="Сохраняют" title="Из {num(x.visits)} визитов за 28 дней">{pct(x.conversion, 1)}</span>
-					<span class="num up" data-l="Прирост" title="≈ {num(x.saves)} сохранений в месяц">+{num(x.gain)}/мес</span>
+					<span class="num" data-l="До цели" title="«{goalName}»: из {num(x.visits)} визитов за 28 дней">{pct(x.conversion, 1)}</span>
+					<span class="num up" data-l="Прирост" title="≈ {num(x.goals)} в месяц дойдут до цели «{goalName}»">+{num(x.gain)}/мес</span>
 				</div>
 				<div class="acts inline">
 					{#if editor(x)}<a class="btn small ghost" href={to(editor(x))}><Icon d={I.edit} size={14} />Изменить статью</a>{/if}

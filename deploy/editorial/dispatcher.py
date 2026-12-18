@@ -1,8 +1,10 @@
 """One host cron tick. The scheduler journal lives only in the operator's private state.
 
 schedule.sh holds the same exclusive lock for ticks, snapshots and checkpoints.
-Record a reservation *before* starting a role. An interruption may have incurred
-the full cost, so never retry that reservation or refund it on the next tick.
+Record a reservation *before* starting a role, and mark it `started` in the journal
+before its first model call. Only a started attempt costs money or the day's draft:
+a failure or interruption before it is an error without a charge. A started attempt
+may have incurred the full cost, so never retry a reservation or refund a started one.
 """
 
 import fcntl
@@ -16,6 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import discovery
 import planner
 import platform_data
 import reviewers
@@ -25,6 +28,12 @@ ROLES = ("index", "editor", "research", "keyword", "competitor", "architect", "o
 ZONE = ZoneInfo("Europe/Berlin")
 RECENT = 40
 PAUSABLE = ("keyword", "competitor", "writer", "mentions")
+# A setting only a person can fix: shown as an error, not a skip, and never launched.
+UNSAFE_QUESTIONS = (
+    "Вопросы для ИИ не отправлены модели: нужно до 10 вопросов до 240 символов, без адресов, "
+    "ключей, токенов, путей и номеров вида 1.2.3.4. Исправьте их."
+)
+PRECALL = "Сбой до обращения к модели, попытка не оплачена. Подробности в журнале планировщика."
 
 
 class Changed(Exception):
@@ -65,7 +74,7 @@ def report(cfg):
     runs, month, spent = usage(log, day(time.time()))
     return {
         "today": len(runs),
-        "draftsToday": sum(e["role"] == "writer" for e in runs),
+        "draftsToday": sum(e["role"] == "writer" and e.get("started", True) for e in runs),
         "month": month,
         "spent": float(spent),
         "updatedAt": log["updatedAt"],
@@ -108,16 +117,17 @@ def slot(timer, now, since):
 
 
 def collect(log, settings, requests, now):
-    """Keep waiting slots across lock contention. New schedules start in this five-minute window."""
+    """Keep waiting slots across lock contention. Every schedule, new and changed ones too, takes
+    the slots since the last scan (a writer can keep the lock for two 420-second model calls), at
+    most 30 minutes back; a slot the last scan saw is never taken again. The first scan of a
+    journal looks back five minutes."""
     timers, queue = {}, {}
+    since = max(log["updatedAt"], now - 1800) if log["updatedAt"] else now - 300
     for key in ROLES:
         timer = settings["roles"].get(key, {})
         if settings["enabled"] and timer.get("enabled") is True:
             timers[key] = {"time": timer["time"], "days": timer["days"]}
-            since = now - 300
             if log["timers"].get(key) == timers[key]:
-                # A writer can keep the lock for two 420-second model calls.
-                since = max(log["updatedAt"], now - 1800)
                 waiting = log["queue"].get(key)
                 if waiting and not waiting["requestId"] and now - 86400 < waiting["at"] <= now:
                     queue[key] = waiting
@@ -163,6 +173,8 @@ def blocked(cfg, state, log, key, today):
         return "В профиле включена пауза."
     if key == "mentions" and not settings.get("questions"):
         return "Добавьте вопросы для проверки ответов ИИ."
+    if key == "mentions" and not discovery.public_questions(settings["questions"]):
+        return UNSAFE_QUESTIONS
     runs, _, spent = usage(log, today)
     folder = Path(cfg["state"])
     if any(e["role"] == key and e["status"] == "ok" for e in runs):
@@ -180,7 +192,8 @@ def blocked(cfg, state, log, key, today):
     if budget and spent + cost > budget:
         return "Запуск превысит месячный бюджет."
     if key == "writer":
-        if not settings["draftLimit"] or any(e["role"] == key for e in runs) or (
+        # A failure before the model was asked does not spend the day's draft.
+        if not settings["draftLimit"] or any(e["role"] == key and e.get("started", True) for e in runs) or (
             folder / "history" / f"{today}-writer.json"
         ).exists():
             return "Достигнут дневной лимит черновиков."
@@ -189,7 +202,7 @@ def blocked(cfg, state, log, key, today):
     return ""
 
 
-def record(log, key, at, reason, cost):
+def record(log, key, at, reason, cost, status=None):
     request = log["queue"].pop(key)["requestId"]
     if request:
         log["lastRequests"][key] = request
@@ -199,9 +212,11 @@ def record(log, key, at, reason, cost):
         "finishedAt": at if reason else 0,
         "source": "manual" if request else "schedule",
         "requestId": request,
-        "status": "skipped" if reason else "running",
+        "status": status or ("skipped" if reason else "running"),
         "reason": reason,
         "cost": 0 if reason else cost,
+        # Set and saved just before the first model call. Older events lack it: they count as started.
+        "started": False,
     }
     log["history"].insert(0, event)
     return event
@@ -223,11 +238,13 @@ def scan(cfg):
     for event in log["history"]:
         if event["status"] == "running":
             event.update(status="error", reason="Предыдущий запуск прерван.", finishedAt=now)
+            if not event.get("started", True):
+                event.update(reason="Предыдущий запуск прерван до обращения к модели.", cost=0)
     collect(log, settings, state.get("requests", {}), now)
     for key in list(log["queue"]):
         reason = blocked(effective, state, log, key, today)
         if reason:
-            record(log, key, now, reason, 0)
+            record(log, key, now, reason, 0, "error" if reason == UNSAFE_QUESTIONS else None)
     commit(cfg, log)
     return log, state, settings
 
@@ -274,7 +291,10 @@ def launch(cfg, log, state, settings):
                     marker.unlink()
         if revoked:
             raise Changed
-        started = True
+        if not started:
+            # Saved before the model runs: if this process dies during the call, the attempt still counts.
+            started = event["started"] = True
+            commit(cfg, log)
 
     token = reviewers.BEFORE_CALL.set(before_call)
     try:
@@ -287,7 +307,7 @@ def launch(cfg, log, state, settings):
         ):
             event.update(status="skipped", cost=0, reason="Запуск пропущен до обращения к модели.")
         elif failed:
-            event.update(status="error", reason="Агент не завершил задание. Проверьте журнал.")
+            event.update(status="error", reason="Агент не завершил задание. Проверьте журнал." if started else PRECALL)
         elif key in ("index", "overlap", "strategist") and planner.read(folder / "latest.json", {}).get("period") == {}:
             event.update(status="skipped", cost=0, reason="Ожидаем первую выгрузку Search Console.")
         elif key == "writer" and not marker.exists():
@@ -298,14 +318,14 @@ def launch(cfg, log, state, settings):
             event["status"] = "ok"
     except Changed:
         event.update(status="error" if started else "skipped", reason="Настройки или согласование изменились.")
-        if not started:
-            event["cost"] = 0
     except Exception as exc:
         # Never put model output, command lines or operator paths in the report.
         print(cfg["site"], key, "failed:", type(exc).__name__, flush=True)
-        event.update(status="error", reason="Ошибка запуска. Проверьте журнал.")
+        event.update(status="error", reason="Ошибка запуска. Проверьте журнал." if started else PRECALL)
     finally:
         reviewers.BEFORE_CALL.reset(token)
+    if not started:
+        event["cost"] = 0  # Whatever the outcome, no model was asked.
     event["finishedAt"] = int(time.time())
     commit(cfg, log)
     return int(event["status"] == "error")
@@ -330,13 +350,9 @@ def publish_status(cfg):
             if not plan["runs"]["history"]:
                 raise ValueError("Plan exceeds WebAdmin limit")
             plan["runs"]["history"].pop()
-        destination = strategy.in_admin(cfg, ".json")
-        if destination.parent.is_symlink():
-            raise ValueError("Invalid editorial directory")
-        if not destination.parent.exists():
-            return  # The first full snapshot creates this directory with the proper owner.
-        planner.save(destination, plan, cfg.get("owner"))
-        planner.save(path, plan)
+        # The first full snapshot creates the admin's folder with the proper owner.
+        if planner.save_admin(cfg, ".json", plan):
+            planner.save(path, plan)
 
 
 def refresh(cfg):

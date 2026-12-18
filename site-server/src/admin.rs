@@ -628,6 +628,9 @@ struct SaveIn {
     /// A translation: mark it as made from the current source version.
     #[serde(default)]
     current: bool,
+    /// The source: the translations that were current stay so (an edit that may be taken back).
+    #[serde(default, rename = "keepTranslations")]
+    keep_translations: bool,
 }
 
 /// `POST /admin/api/articles/{id}/texts/{lang}` — saves one language (the source gets version + 1).
@@ -659,7 +662,7 @@ pub async fn save_text(
                     if lang != m.default_lang && db::text(c, a.id, &m.default_lang)?.is_none() {
                         return Ok(Err(error(StatusCode::CONFLICT, "сначала сохраните текст на основном языке")));
                     }
-                    db::save_text(c, a.id, &lang, &m.default_lang, &text, input.current, &who)?;
+                    db::save_text(c, a.id, &lang, &m.default_lang, &text, input.current, input.keep_translations, &who)?;
                     if a.is_published()
                         && let Some(p) = m.article_path(&a.kind, &a.slug, &lang)
                     {

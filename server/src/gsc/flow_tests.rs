@@ -2,7 +2,13 @@
 //! sitemaps, inspections) and a site server, both on random local ports. The key in
 //! `test-key.pem` was made for these tests only.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Json, Router,
@@ -109,6 +115,8 @@ async fn google(public_key: Vec<u8>) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let facts = Arc::new(facts());
     let f2 = facts.clone();
+    // Search Analytics fails now and then: the load asks again
+    let asked = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
             "/token",
@@ -140,10 +148,15 @@ async fn google(public_key: Vec<u8>) -> SocketAddr {
         .route(
             "/webmasters/v3/sites/{prop}/searchAnalytics/query",
             post(move |h: HeaderMap, Path(prop): Path<String>, Json(body): Json<Value>| {
-                let facts = f2.clone();
+                let (facts, asked) = (f2.clone(), asked.clone());
                 async move {
                     if !bearer(&h) || prop != "sc-domain:demo.test" {
                         return (StatusCode::FORBIDDEN, Json(json!({ "error": { "code": 403, "message": "User does not have sufficient permission for site" } }))).into_response();
+                    }
+                    match asked.fetch_add(1, Ordering::Relaxed) {
+                        0 | 7 => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": { "code": 503, "message": "The service is currently unavailable." } }))).into_response(),
+                        1 => return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "0")], Json(json!({ "error": { "code": 429, "message": "Quota exceeded" } }))).into_response(),
+                        _ => {}
                     }
                     Json(json!({ "rows": aggregate(&facts, &body), "responseAggregationType": "byPage" })).into_response()
                 }
@@ -167,8 +180,15 @@ async fn google(public_key: Vec<u8>) -> SocketAddr {
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
                 let url = body["inspectionUrl"].as_str().unwrap_or("");
+                if body["siteUrl"] != "sc-domain:demo.test" {
+                    return (StatusCode::FORBIDDEN, Json(json!({ "error": { "code": 403, "message": "User does not have sufficient permission for site" } }))).into_response();
+                }
                 if url.ends_with("/quota/") {
                     return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
+                if url.ends_with("/outside/") {
+                    let message = "You do not own this site, or the inspected URL is not part of this property.";
+                    return (StatusCode::FORBIDDEN, Json(json!({ "error": { "code": 403, "message": message } }))).into_response();
                 }
                 if url.ends_with("/de/split/") {
                     return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "code": 400, "message": "URL not in property" } }))).into_response();
@@ -268,7 +288,7 @@ async fn from_google_to_what_to_do() {
     sync::round(&st, true).await;
     let row = st.gsc.store.with(|c| read_site(c, "1/demo")).unwrap().expect("the site was connected to its property");
     assert_eq!(row.property, "sc-domain:demo.test");
-    assert_eq!(row.error, None, "{:?}", row.error);
+    assert_eq!(row.error, None, "Google's 503 and 429 are asked again: {:?}", row.error);
     assert_eq!(row.last, Some(today() - 1));
     assert_eq!(row.first, Some(today() - 486));
     assert_eq!(row.default_lang, "en");
@@ -351,8 +371,11 @@ async fn from_google_to_what_to_do() {
     assert_eq!(i["totals"]["errors"], 1);
     assert_eq!(i["totals"]["notIndexed"], row.pages.len() - 4);
     assert!(i["items"].as_array().unwrap().iter().any(|r| r["status"] == "error" && r["path"] == "/de/split/"));
+    let used = || st.gsc.store.with(|c| c.query_row("SELECT SUM(used) FROM inspection_quota WHERE property = 'sc-domain:demo.test'", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(used(), row.pages.len() as i64, "each inspection is counted against Google's day");
     assert!(super::inspect_paths(&st, "1/demo", &["/unknown/".into()]).await.is_err());
     assert_eq!(super::inspect_paths(&st, "1/demo", &["/".into(), "/".into(), "/de/split/".into()]).await.unwrap(), 1);
+    assert_eq!(used(), row.pages.len() as i64 + 2, "a path given twice is asked once");
     assert!(i["reasons"].as_array().unwrap().iter().any(|r| r["coverage"] == "Crawled - currently not indexed"));
     assert_eq!(i["canonicals"][0]["path"], "/de/compress/");
 
@@ -375,6 +398,26 @@ async fn from_google_to_what_to_do() {
     assert_eq!(quota["totals"]["indexed"], 1);
     assert_eq!(quota["totals"]["stale"], 1);
     assert!(quota["inspectionError"].is_string());
+
+    // after a 429 the rounds leave the property alone until Google's next day
+    st.gsc.store.with(|c| {
+        c.execute("UPDATE sites SET pages = ?1 WHERE site = '1/demo'", [json!(["/merge/", "/outside/"]).to_string()])?;
+        c.execute("UPDATE inspected SET checked = 1 WHERE site = '1/demo' AND page = '/merge/'", [])
+    }).unwrap();
+    let inspected = |page: &str| {
+        st.gsc.store.with(|c| c.query_row("SELECT checked, verdict FROM inspected WHERE site = '1/demo' AND page = ?1", [page], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))).ok()
+    };
+    sync::inspect(&st, "1/demo", 300).await;
+    assert_eq!(inspected("/merge/"), Some((1, "PASS".to_owned())), "not asked again today");
+    // a list by hand may still try; an address Google refuses with 403 is that page's error only
+    assert_eq!(super::inspect_paths(&st, "1/demo", &["/merge/".into(), "/outside/".into()]).await.unwrap(), 1);
+    assert!(inspected("/merge/").is_some_and(|(checked, verdict)| checked > 1 && verdict == "PASS"));
+    assert_eq!(inspected("/outside/").map(|x| x.1).as_deref(), Some("ERROR"));
+    // a 403 for a property the account no longer has stops the batch and keeps the answers
+    st.gsc.store.with(|c| c.execute("UPDATE sites SET property = 'sc-domain:gone.test' WHERE site = '1/demo'", [])).unwrap();
+    assert!(super::inspect_paths(&st, "1/demo", &["/merge/".into()]).await.is_err());
+    assert_eq!(inspected("/merge/").map(|x| x.1).as_deref(), Some("PASS"));
+    st.gsc.store.with(|c| c.execute("UPDATE sites SET property = 'sc-domain:demo.test' WHERE site = '1/demo'", [])).unwrap();
 
     // a second round loads only the last days again
     sync::load(&st, "1/demo").await;

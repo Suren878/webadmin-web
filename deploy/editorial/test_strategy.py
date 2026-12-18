@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -119,6 +120,24 @@ class StrategyTests(unittest.TestCase):
         with patch("strategy.compose", side_effect=cancel):
             self.assertTrue(s.prepare(self.cfg, tasks, self.today, self.data, True))
         self.assertFalse((self.root / "drafts").exists())
+
+    def test_failure_before_the_model_does_not_spend_the_day(self):
+        _, tasks = self.queue(self.queue()[0], self.edits)
+        marker = self.root / "history" / f"{self.today}-writer.json"
+        draft = self.root / "drafts" / (self.id + ".json")
+        failed = subprocess.CompletedProcess([], 1, stderr="")
+        with patch("reviewers.subprocess.run", return_value=failed) as run:
+            # An invalid language stops compose() before it asks a model.
+            self.assertFalse(s.prepare(dict(self.cfg, language="?"), tasks, self.today, self.data, True))
+            run.assert_not_called()
+            self.assertFalse(marker.exists())
+            self.assertTrue(planner.read(draft)["error"])
+            # The model was asked and failed: that is the day's attempt.
+            self.assertFalse(s.prepare(self.cfg, tasks, self.today, self.data, True))
+            run.assert_called_once()
+            self.assertEqual(planner.read(marker)["status"], "error")
+            self.assertTrue(s.prepare(self.cfg, tasks, self.today, self.data, True))
+            run.assert_called_once()
 
     def test_review_blocks_and_invalid_slugs(self):
         _, tasks = self.queue(self.queue()[0], self.edits)

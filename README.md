@@ -157,7 +157,7 @@ The helper edits the sites' articles by itself, and every edit is an experiment 
 4. The four weeks before the edit are compared with the days after it, corrected for how the rest of the site moved over the same days. If the page did worse, the text is put back automatically (after a week when the page lost half of its clicks, after two weeks otherwise). If it did not do worse in four weeks, the edit stays. Where the clicks are too few to tell, the verdict says so and teaches the helper nothing.
 5. What earlier edits on the site did goes into the next tasks.
 
-The admin itself runs no model. `deploy/ai-runner.py` does (Python 3, nothing to install), on a computer where Claude Code, Codex or Gemini CLI is installed and signed in: it takes a task from the admin (the text of a prompt), gives it to a model in an empty folder with no tools, and returns the answer.
+The admin itself runs no model. `deploy/ai-runner.py` does (Python 3, nothing to install), on a computer where Claude Code or Codex is installed and signed in: it takes a task from the admin (the text of a prompt), gives it to a model in an empty folder with no tools, no MCP servers and none of the user's settings, and returns the answer. Gemini CLI has no documented way to be closed like that, so it runs only with a command line of your own in `AI_CMD_GEMINI`.
 
 ```bash
 # in the admin's settings: «ИИ-помощник» (AI helper) → switch on → «Создать ключ» (Create a key); put the two lines into the file
@@ -228,7 +228,7 @@ The shared parts read these keys from the site's `messages/<lang>.json`: `nav` (
 
 Every site also has `[[lang=locale]]/_shell/404/` (`<ErrorPage />` from `@sites/kit/ui/`, data `{ route: '/', noindex: true }`): the server answers a missing address with it, in the language of the address, with the site's header and footer.
 
-The routes every site has are two lines each, from `@sites/kit/routes/`: `robots.txt`, `sitemap-pages.xml`, `lang.js`, `_site.json`, `llms.txt` (what the site is, for AI assistants), `manifest.webmanifest` and `[key=indexnow].txt`. They take from `site.config.js`, besides the name, address, languages and page types: `ogImage` (the picture shared links show, 1200×630: `/og.jpg`, or `/og/{lang}.png` for one per language), `themeColor`, `indexNowKey` (32 hex characters), `about` (`summary` and `facts` for `llms.txt`; else the home page's description), `repo`. The site's `static/` has `favicon.svg`, `icon-192.png`, `icon-512.png` and `apple-touch-icon.png`.
+The routes every site has are two lines each, from `@sites/kit/routes/`: `robots.txt`, `sitemap-pages.xml`, `lang.js`, `_site.json`, `llms.txt` (what the site is, for AI assistants), `manifest.webmanifest` and `[key=indexnow].txt`. They take from `site.config.js`, besides the name, address, languages and page types: `ogImage` (the picture shared links show, 1200×630: `/og.jpg`, or `/og/{lang}.png` for one per language), `themeColor`, `indexNowKey` (32 hex characters), `about` (`summary` and `facts` for `llms.txt`; else the home page's description), `repo`, `immutable` (folders of the build whose files never change under one address, because a new version gets a new path: `['/ocr/']`; the site server lets browsers keep them for a year). The site's `static/` has `favicon.svg`, `icon-192.png`, `icon-512.png` and `apple-touch-icon.png`.
 
 The translation run on a server (an AI agent under a subscription, from a systemd timer) and a CI workflow for GitHub are the same for every site: `deploy/sites/translate.sh` and `deploy/sites/github-ci.yml`.
 

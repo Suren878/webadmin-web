@@ -558,6 +558,9 @@ pub fn create(c: &mut Connection, a: &NewArticle, author: &str) -> rusqlite::Res
 
 /// Saves one language. The source (`is_source`) gets `version + 1`; a translation keeps its
 /// `source_version` unless `current` marks it as made from the source as it is now.
+/// `keep_translations` (the source only): the translations that were current stay current, for
+/// an edit that may still be taken back (the admin's AI experiments); they are not made again.
+#[allow(clippy::too_many_arguments)]
 pub fn save_text(
     c: &mut Connection,
     id: i64,
@@ -565,6 +568,7 @@ pub fn save_text(
     source_lang: &str,
     t: &TextInput,
     current: bool,
+    keep_translations: bool,
     author: &str,
 ) -> rusqlite::Result<Text> {
     let tx = c.transaction()?;
@@ -587,6 +591,15 @@ pub fn save_text(
          version = excluded.version, source_version = excluded.source_version, updated = excluded.updated",
         params![id, lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, keywords, version, source_version, now_rfc3339()],
     )?;
+    if keep_translations
+        && lang == source_lang
+        && let Some(o) = &old
+    {
+        tx.execute(
+            "UPDATE texts SET source_version = ?3 WHERE article_id = ?1 AND lang <> ?2 AND source_version >= ?4",
+            params![id, lang, version, o.version],
+        )?;
+    }
     revision(
         &tx,
         id,

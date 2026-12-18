@@ -5,7 +5,10 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fmt::Write as _,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use axum::body::Bytes;
@@ -47,12 +50,30 @@ const TEXT: &str = "text/plain; charset=utf-8";
 const XML: &str = "application/xml; charset=utf-8";
 const JSON: &str = "application/json; charset=utf-8";
 
-/// Rendered responses, first-in first-out within a byte budget.
+/// Rendered answers, cleared together on any write. Each read takes [`PageCache::generation`]
+/// before it touches the DB and hands it to `put`: a write and its `clear` that land between the
+/// read and the `put` would otherwise leave the answer from before the write cached for ever.
 pub struct PageCache {
-    cap: usize,
-    inner: Mutex<CacheInner>,
+    pages: Fifo,
+    api: Fifo,
     /// The search's prepared texts per site and language, dropped with the pages.
     corpora: Mutex<HashMap<String, Arc<Vec<crate::search::Doc>>>>,
+    generation: AtomicU64,
+}
+
+/// Which budget an answer is kept in.
+#[derive(Clone, Copy)]
+pub enum Shelf {
+    /// Article and list pages and sitemaps: one per address.
+    Pages,
+    /// `/_api/*` answers: one per query string, so a burst of them must not push the pages out.
+    Api,
+}
+
+/// Answers first-in first-out within a byte budget.
+struct Fifo {
+    cap: usize,
+    inner: Mutex<CacheInner>,
 }
 
 #[derive(Default)]
@@ -62,21 +83,26 @@ struct CacheInner {
     bytes: usize,
 }
 
-impl PageCache {
-    pub fn new(cap_bytes: usize) -> Self {
-        Self { cap: cap_bytes, inner: Mutex::default(), corpora: Mutex::default() }
+impl Fifo {
+    fn new(cap: usize) -> Self {
+        Self { cap, inner: Mutex::default() }
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<Arc<Page>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn put(&self, key: String, page: Arc<Page>) {
+    /// `fresh` is asked under the lock, so a `clear` either comes after the insert (and drops it)
+    /// or is seen by `fresh`.
+    fn put(&self, key: String, page: Arc<Page>, fresh: impl FnOnce() -> bool) {
         let size = page.body.len() + key.len() + 64;
         if size > self.cap / 4 {
             return;
         }
-        let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.lock();
+        if !fresh() {
+            return;
+        }
         if let Some(old) = c.map.insert(key.clone(), page) {
             c.bytes -= old.body.len() + key.len() + 64;
         } else {
@@ -90,29 +116,66 @@ impl PageCache {
             }
         }
     }
+}
+
+impl PageCache {
+    /// `cap_bytes` in all: an eighth for the API's answers, the rest for the pages.
+    pub fn new(cap_bytes: usize) -> Self {
+        let api = cap_bytes / 8;
+        Self { pages: Fifo::new(cap_bytes - api), api: Fifo::new(api), corpora: Mutex::default(), generation: AtomicU64::new(0) }
+    }
+
+    fn shelf(&self, shelf: Shelf) -> &Fifo {
+        match shelf {
+            Shelf::Pages => &self.pages,
+            Shelf::Api => &self.api,
+        }
+    }
+
+    /// Take it before reading what will be cached, and pass it to `put`.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn get(&self, shelf: Shelf, key: &str) -> Option<Arc<Page>> {
+        self.shelf(shelf).lock().map.get(key).cloned()
+    }
+
+    /// Keeps `page` unless the cache was cleared after `generation` was taken.
+    pub(crate) fn put(&self, shelf: Shelf, key: String, page: Arc<Page>, generation: u64) {
+        self.shelf(shelf).put(key, page, || self.generation() == generation);
+    }
 
     pub fn clear(&self) {
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = CacheInner::default();
+        // first the generation, then the maps: see `Fifo::put`
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *self.pages.lock() = CacheInner::default();
+        *self.api.lock() = CacheInner::default();
         self.corpora.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
-    /// The search's texts for `key`, made by `make` the first time.
+    /// The search's texts for `key`, made by `make` the first time (and kept only if no `clear`
+    /// came after `generation`).
     pub(crate) fn corpus<E>(
         &self,
         key: &str,
+        generation: u64,
         make: impl FnOnce() -> Result<Arc<Vec<crate::search::Doc>>, E>,
     ) -> Result<Arc<Vec<crate::search::Doc>>, E> {
         if let Some(c) = self.corpora.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
             return Ok(c.clone());
         }
         let made = make()?;
-        self.corpora.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned(), made.clone());
+        let mut corpora = self.corpora.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation() == generation {
+            corpora.insert(key.to_owned(), made.clone());
+        }
         Ok(made)
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().map.len()
+    pub fn len(&self, shelf: Shelf) -> usize {
+        self.shelf(shelf).lock().map.len()
     }
 }
 
@@ -124,53 +187,73 @@ pub enum Answer {
     Pass,
 }
 
+/// What an address asks of the DB.
+enum Want {
+    SitemapIndex,
+    Sitemap(usize),
+    Articles,
+    List { lang: String, kind: String, page: i64 },
+    Article { lang: String, kind: String, slug: String, canonical: bool },
+}
+
 /// Blocking: DB and template work. Drafts are not shown here (the admin's signed previews are).
-pub fn answer(st: &AppState, site_idx: usize, path: &str, query: &str) -> Answer {
+pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &str) -> Answer {
     let site = &st.sites[site_idx];
-    let Ok(m) = site.manifest.get() else { return Answer::Pass };
     if path == "/_api/search" {
-        return crate::search::answer(st, site_idx, &m, query);
+        return crate::search::answer(st, site_idx, m, query);
     }
-    let key = if path == "/_api/articles" { format!("{site_idx}\0{path}?{query}") } else { format!("{site_idx}\0{path}") };
-    if let Some(p) = st.pages.get(&key) {
+    // the address alone says whether the DB is needed: the build's own files (most requests)
+    // never wait for its lock
+    let want = if path == "/sitemap.xml" {
+        Want::SitemapIndex
+    } else if let Some(num) = path.strip_prefix("/sitemap-articles-").and_then(|r| r.strip_suffix(".xml")) {
+        match num.parse::<usize>() {
+            Ok(n) if n.to_string() == num => Want::Sitemap(n),
+            _ => return Answer::Pass,
+        }
+    } else if path == "/_api/articles" {
+        Want::Articles
+    } else {
+        match m.route(path) {
+            None => return Answer::Pass,
+            // made from the address: nothing to read and nothing worth a place in the cache
+            Some(Route::Redirect(to)) => return Answer::Page(Arc::new(Page::redirect(to))),
+            Some(Route::List { lang, kind, page }) => Want::List { lang, kind, page },
+            Some(Route::Article { lang, kind, slug, canonical }) => Want::Article { lang, kind, slug, canonical },
+        }
+    };
+    let (shelf, key) = match want {
+        Want::Articles => (Shelf::Api, format!("{site_idx}\0{path}?{query}")),
+        _ => (Shelf::Pages, format!("{site_idx}\0{path}")),
+    };
+    if let Some(p) = st.pages.get(shelf, &key) {
         return Answer::Page(p);
     }
+    let generation = st.pages.generation();
     let result = st.db.with(|c| {
-        Ok(if path == "/sitemap.xml" {
-            Some(sitemap_index(c, site, &m)?)
-        } else if let Some(num) = path.strip_prefix("/sitemap-articles-").and_then(|r| r.strip_suffix(".xml")) {
-            match num.parse::<usize>() {
-                Ok(n) if n.to_string() == num => sitemap(c, &m, n)?,
-                _ => None,
-            }
-        } else if path == "/_api/articles" {
-            Some(api_articles(c, &m, query)?)
-        } else {
-            match m.route(path) {
-                None => None,
-                Some(Route::Redirect(to)) => Some(Page::redirect(to)),
-                Some(Route::List { lang, kind, page }) => render_list(c, site, &m, &lang, &kind, page)?.map(Page::html),
-                Some(Route::Article { lang, kind, slug, canonical }) => {
-                    match db::article(c, &m.id, &kind, &slug)? {
-                        Some(a) if a.is_published() => {
-                            if canonical {
-                                render_article(c, site, &m, &lang, &a, false)?.map(Page::html)
-                            } else if db::text(c, a.id, &lang)?.is_some() {
-                                Some(Page::redirect(format!("{path}/")))
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+        Ok(match want {
+            Want::SitemapIndex => Some(sitemap_index(c, site, m)?),
+            Want::Sitemap(n) => sitemap(c, m, n)?,
+            Want::Articles => Some(api_articles(c, m, query)?),
+            Want::List { lang, kind, page } => render_list(c, site, m, &lang, &kind, page)?.map(Page::html),
+            Want::Article { lang, kind, slug, canonical } => match db::article(c, &m.id, &kind, &slug)? {
+                Some(a) if a.is_published() => {
+                    if canonical {
+                        render_article(c, site, m, &lang, &a, false)?.map(Page::html)
+                    } else if db::text(c, a.id, &lang)?.is_some() {
+                        Some(Page::redirect(format!("{path}/")))
+                    } else {
+                        None
                     }
                 }
-            }
+                _ => None,
+            },
         })
     });
     match result {
         Ok(Some(page)) => {
             let page = Arc::new(page);
-            st.pages.put(key, page.clone());
+            st.pages.put(shelf, key, page.clone(), generation);
             Answer::Page(page)
         }
         Ok(None) => Answer::Pass,
@@ -869,12 +952,46 @@ mod tests {
     #[test]
     fn cache_stays_within_budget() {
         let c = PageCache::new(4000);
+        let g = c.generation();
         for i in 0..20 {
-            c.put(format!("k{i}"), Arc::new(Page::html("x".repeat(500))));
+            c.put(Shelf::Pages, format!("k{i}"), Arc::new(Page::html("x".repeat(500))), g);
         }
-        assert!(c.len() <= 7 && c.len() >= 5, "{}", c.len());
-        assert!(c.get("k19").is_some() && c.get("k0").is_none());
+        assert!(c.len(Shelf::Pages) <= 7 && c.len(Shelf::Pages) >= 5, "{}", c.len(Shelf::Pages));
+        assert!(c.get(Shelf::Pages, "k19").is_some() && c.get(Shelf::Pages, "k0").is_none());
         c.clear();
-        assert_eq!(c.len(), 0);
+        assert_eq!(c.len(Shelf::Pages), 0);
+    }
+
+    #[test]
+    fn api_answers_do_not_push_pages_out() {
+        let c = PageCache::new(64 * 1024);
+        let g = c.generation();
+        c.put(Shelf::Pages, "/guides/a/".into(), Arc::new(Page::html("page".into())), g);
+        // every query is a key of its own
+        for i in 0..2000 {
+            c.put(Shelf::Api, format!("q{i}"), Arc::new(Page::html("[]".repeat(50))), g);
+        }
+        assert!(c.get(Shelf::Pages, "/guides/a/").is_some());
+        assert!(c.len(Shelf::Api) < 2000 && c.get(Shelf::Api, "q1999").is_some());
+    }
+
+    #[test]
+    fn nothing_read_before_a_clear_is_kept_after_it() {
+        let c = PageCache::new(64 * 1024);
+        // a render takes the generation and reads the DB; a write and its clear come; the render ends
+        let g = c.generation();
+        c.clear();
+        c.put(Shelf::Pages, "k".into(), Arc::new(Page::html("old".into())), g);
+        c.put(Shelf::Api, "a".into(), Arc::new(Page::html("old".into())), g);
+        assert!(c.get(Shelf::Pages, "k").is_none() && c.get(Shelf::Api, "a").is_none());
+        let made = c.corpus("en", g, || Ok::<_, ()>(Arc::new(Vec::new()))).unwrap();
+        assert!(made.is_empty());
+        assert!(c.corpora.lock().unwrap().is_empty(), "the old texts are not kept");
+        // a render that started after the clear is kept
+        let g = c.generation();
+        c.put(Shelf::Pages, "k".into(), Arc::new(Page::html("new".into())), g);
+        assert_eq!(c.get(Shelf::Pages, "k").unwrap().body, "new");
+        c.corpus("en", g, || Ok::<_, ()>(Arc::new(Vec::new()))).unwrap();
+        assert_eq!(c.corpora.lock().unwrap().len(), 1);
     }
 }

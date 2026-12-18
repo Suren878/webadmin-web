@@ -34,7 +34,7 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 | `SITES`          | —                           | the sites, separated by commas, as `host=folder`: `pdfmx.com=/app/sites/pdf,tagwipe.com=/app/sites/tagwipe`. The host has no port, and its case does not matter |
 | `STATIC_DIR`     | `build`                     | when `SITES` is not set: one folder, which answers for any host |
 | `DB_PATH`        | `data/sites.sqlite`         | the SQLite file with the articles (the folder is created automatically), relative to where the server is started: a site's repository root, where the kit's Node scripts write to the same file |
-| `CACHE_MB`       | `32`                        | how much memory to keep for rendered article pages, lists and sitemaps |
+| `CACHE_MB`       | `32`                        | how much memory to keep for rendered article pages, lists and sitemaps; an eighth of it goes to the answers of `/_api/*`, so they never push the pages out |
 | `PORT`           | `8080`                      | the port |
 | `HOST`           | `0.0.0.0`                   | the address (`127.0.0.1` when the server is behind a proxy) |
 | `ADMIN_API_KEY`  | —                           | the key the shared admin uses to call `/admin/api/*` (at least 24 characters: `openssl rand -hex 32`). Without it there is no admin API: every `/admin*` answers 404 |
@@ -42,7 +42,8 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 | `STATS`          | —                           | `off` turns the counter off: `/api/e` silently saves nothing |
 | `STATS_DAYS`     | `730`                       | how many days visits are kept (`0`: for ever) |
 | `GEOIP`          | —                           | `off`: no countries. By default the server itself downloads the free DB-IP "IP to Country Lite" database (CC BY 4.0) to `dbip-country-lite.mmdb` next to `DB_PATH` at start and once a month, checks it and swaps it in on the fly (it needs outgoing internet access) |
-| `GEOIP_DB`       | —                           | your own country database file in the MaxMind format (`.mmdb`, for example GeoLite2-Country) instead of DB-IP: the server rereads it when the file changes. Behind Cloudflare the country is taken from `CF-IPCountry`, even without a database |
+| `GEOIP_DB`       | —                           | your own country database file in the MaxMind format (`.mmdb`, for example GeoLite2-Country) instead of DB-IP: the server rereads it when the file changes. Behind Cloudflare (as `CLIENT_IP` finds it) the country is taken from `CF-IPCountry`, even without a database |
+| `CLIENT_IP`      | `auto`                      | where the counter takes a visitor's address from (for the limit per network, the visitor without a number and the country); these headers can be sent by anyone, so each is believed only from a hop that sets it (`src/stats/ip.rs`). `auto`: a connection from a public address is the visitor, and the headers are ignored; one from this host or a private network is a proxy (Caddy), and the visitor is the last `X-Forwarded-For` entry it added (past other proxies on that network); when that address is one of Cloudflare's (their published ranges are built in), `CF-Connecting-IP` and `CF-IPCountry` are used. `X-Real-IP` never is. `cloudflare`: Cloudflare's headers are believed from any connection (only when the server can be reached through Cloudflare alone); `proxy`: the last `X-Forwarded-For` entry, never Cloudflare's headers; `direct`: the connection's address only |
 | `WORKERS`        | `2`                         | the number of tokio worker threads |
 
 ## Admin
@@ -76,7 +77,7 @@ The database is the only place where the articles live (the `data/` folder is no
 
 ## What the site build writes
 
-- `<folder>/_site.json` — the manifest: `id`, `name`, `origin`, `defaultLang`, `languages` (the live languages in order: `code`, `name`, `hreflang`, `dir`), `articles` (`"<type>": {route: "/guides/{slug}/", index: "/guides/", perPage: 20}`; optionally `title`/`description`, which are "language → text" maps for the list pages), `tools` (`"<id>": {route, langs}`), `stats` (the site's actions, see Visits), `pages` (static pages for the admin).
+- `<folder>/_site.json` — the manifest: `id`, `name`, `origin`, `defaultLang`, `languages` (the live languages in order: `code`, `name`, `hreflang`, `dir`), `articles` (`"<type>": {route: "/guides/{slug}/", index: "/guides/", perPage: 20}`; optionally `title`/`description`, which are "language → text" maps for the list pages), `tools` (`"<id>": {route, langs}`), `stats` (the site's actions, see Visits), `pages` (static pages for the admin), `immutable` (folders of the build whose files never change under one address, see Headers).
 - `<folder>/_search.json` — the texts of the build's own pages (not the articles) for the search: `{"pages": [{lang, href, type, tool, title, h1, description, lead, keywords, headings, text, faq: [{q, a}]}]}`, every live language (the kit's `searchIndex()` writes it).
 - `<folder>{prefix}/_shell/article/index.html` and `…/_shell/list/index.html` for every language (the prefix is empty for the default language, `/ru` and the like for the others) — complete pages with markers:
   - `@@name@@` — the value, HTML-escaped; `<!--@@name@@-->` — the value as is (HTML);
@@ -98,7 +99,7 @@ Images in an article's text get `width` and `height` read from their file in the
 
 For lists, the shell sets their `<title>` and description, and `head` adds only canonical, hreflang (the first page of a list that has articles of its own), `og:url`, the site's picture and `noindex, follow` for a fallback list.
 
-Rendered pages are cached in memory; the cache is cleared on any write from the admin, and every 2 seconds the server checks whether someone else (the Node scripts) has written to the database and whether `_site.json` and the shells have changed.
+Rendered pages are cached in memory; the cache is cleared on any write from the admin, and every 2 seconds the server checks whether someone else (the Node scripts) has written to the database and whether `_site.json` and the shells have changed. A page whose render began before a clear is not kept after it. The build's own files are served without waiting for the database (only a missing one is looked up among the removed addresses).
 
 ## Addresses
 
@@ -107,7 +108,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `{prefix}{route}` | a published article. Without the trailing `/`: 301 |
 | `…/index.html` | 301 to the folder (`/guides/index.html` → `/guides/`) on any site |
 | `{prefix}{index}`, `{prefix}{index}page/{n}/` | the list of articles of a type, newest first. If the language has no articles: the default language's articles, `noindex`. `page/1/` → 301 to the list |
-| a deleted or renamed article address | 301 to the redirect, or 410 (the body is the 404 page, below). A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
+| a deleted or renamed article address | 301 to the redirect, or 410 (the body is the 404 page, below), with or without the trailing `/`. A chain (an old address → an address that has been removed too → …) resolves straight to the final address |
 | any other missing address | 404 with the site's `{prefix}/_shell/404/index.html` in the language of the address (its first segment, when it is one of the site's language prefixes), else the default language's, else the build's `404.html` |
 | `/sitemap.xml` | the index: `/sitemap-pages.xml` (a static file of the build) + `/sitemap-articles-{n}.xml` (up to 50,000 addresses and ~40 MB per file, with hreflang, `lastmod` = when the text was edited, and up to three of the text's own images per address). The first file also has the list pages in every language that has published articles |
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
@@ -122,7 +123,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `POST /admin/api/articles` | a new draft: `{site, type, slug, tool, text: {title, description, h1, lead, body, faq: [{q, a}], keywords}}`; `keywords`: the search phrases, comma-separated, the first the main one (left out: kept as they are) |
 | `POST /admin/api/articles/{id}` | `{slug, tool}`; a change of address always leaves a 301 from the old addresses in every language |
 | `POST /admin/api/articles/{id}/status` | `{status: "published" \| "draft"}` |
-| `POST /admin/api/articles/{id}/texts/{lang}` | `{text, current}`; saving the original raises `version`, a translation stores `source_version` (`current: true` means "made from the current version") |
+| `POST /admin/api/articles/{id}/texts/{lang}` | `{text, current, keepTranslations}`; saving the original raises `version`, a translation stores `source_version` (`current: true` means "made from the current version"); `keepTranslations: true` on the original leaves the translations that were current as they were (an edit that may be taken back: the admin's AI experiments) |
 | `DELETE /admin/api/articles/{id}` | deletes the article, its texts and its history. The old addresses keep working: by default each language answers 301 to the page of the article's tool in that language (in the default language if it does not exist there), and without a tool to that language's list of articles. `{redirect: "/x/"}`: 301 to `/x/` with each language's prefix; `{gone: true}`: 410. A draft that was never published leaves no addresses |
 | `GET /admin/api/stats?site=&from=&to=&tz=&step=&…&limit=&parts=` | the site's visit report for a period (unix seconds; `tz` is minutes east of UTC, `step` is `hour`/`day`/`month`): the totals and the previous period, the chart, pages with their languages, entry and exit pages, "not found", languages, sources, channels, campaigns, countries, devices, browsers, systems, events, who is on the site now. Filters: `page`, `lang`, `source`, `channel`, `country`, `device`, `browser`, `os`, `campaign`, `event` (`name` or `name:detail`), `visitor` (`new` or `returning`). `goal`: which event counts as the goal (`download`). `parts=totals,series`: only the totals and the chart. Asked for by name only: `parts=bots` (the robots that read the site) and `parts=retention` (whether people come back: cohorts by the day, week or month of their first visit in the period — `cohort=day|week|month`, by default from the period's length — followed until now, and the period's people by their visits and target actions; `src/stats/retention.rs`) |
 | `GET /admin/preview/{id}/{lang}?until=&sig=` | the article as it is on the site, drafts too — through the signed link from the article's `previews` |
@@ -135,6 +136,6 @@ The schema is `schema.sql` (the server applies it at start, and the Node scripts
 
 ## Headers
 
-`/_app/immutable/*` and `/ocr/*` get `Cache-Control: public, max-age=31536000, immutable`, HTML and directories get `no-cache`, the other static files `public, max-age=3600`, the sitemaps `public, max-age=3600`, `/_api/articles` `public, max-age=300`, the admin `no-store`.
+`/_app/immutable/*` and the folders a site lists in `immutable` of its `_site.json` (`["/ocr/"]`: each starts with `/`, is more than `/` and has no `..`; files whose new version gets a new path) get `Cache-Control: public, max-age=31536000, immutable`, HTML and directories get `no-cache` (in those folders too), the other static files `public, max-age=3600`, the sitemaps `public, max-age=3600`, `/_api/articles` `public, max-age=300`, the admin `no-store`.
 
 On every response of every site: `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Cross-Origin-Opener-Policy: same-origin` and `Content-Security-Policy: frame-ancestors 'none'`. The sites set the rest of the CSP themselves through `<meta>` (`frame-ancestors` does not work in `<meta>`, which is why it is here); the browser applies both policies.

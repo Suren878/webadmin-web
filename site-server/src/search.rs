@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
-    articles::{Answer, Page},
+    articles::{Answer, Page, Shelf},
     db,
     manifest::Manifest,
     markdown,
@@ -707,11 +707,13 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, query: &str) -> Answ
         }
     }
     let key = format!("{site_idx}\0/_api/search\0{lang}\0{limit}\0{}", fold(&q));
-    if let Some(p) = st.pages.get(&key) {
+    if let Some(p) = st.pages.get(Shelf::Api, &key) {
         return Answer::Page(p);
     }
+    // before the texts are read: see `PageCache`
+    let generation = st.pages.generation();
     let site = &st.sites[site_idx];
-    let docs = st.pages.corpus(&format!("{site_idx}\0{lang}"), || {
+    let docs = st.pages.corpus(&format!("{site_idx}\0{lang}"), generation, || {
         let file = site.search.get().ok();
         st.db.with(|c| corpus(c, file.as_deref(), m, &lang)).map(Arc::new)
     });
@@ -729,7 +731,7 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, query: &str) -> Answ
         location: None,
         body: serde_json::to_vec(&items).unwrap_or_default().into(),
     });
-    st.pages.put(key, page.clone());
+    st.pages.put(Shelf::Api, key, page.clone(), generation);
     Answer::Page(page)
 }
 

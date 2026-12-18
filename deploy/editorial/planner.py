@@ -51,6 +51,51 @@ def save(path, data, owner=None):
             tmp.unlink(missing_ok=True)
 
 
+def save_admin(cfg, suffix, data, create=False):
+    """Replace `{server}-{site}{suffix}` in the admin's `editorial` folder. The web process owns that
+    folder and can swap it for a link at any moment, so root never writes there by path: the folder
+    is opened once without following links and every step goes through that descriptor. Without the
+    folder (and not `create`) nothing is written and the answer is False."""
+    owner = cfg.get("owner")
+    folder = Path(cfg["admin"]) / "editorial"
+    created = False
+    if create:
+        try:
+            os.mkdir(folder, 0o750)
+            created = True
+        except FileExistsError:
+            pass
+    try:
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise
+        return False
+    name = f"{cfg['server']}-{cfg['site']}{suffix}"
+    tmp = f".{name}.{os.urandom(6).hex()}.tmp"
+    try:
+        if created and owner is not None:
+            os.fchown(directory, owner, owner)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+                f.flush()
+                if owner is not None:
+                    os.fchown(f.fileno(), owner, owner)
+                os.fsync(f.fileno())
+            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(directory)
+    return True
+
+
 def db(path):
     c = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=4)
     c.execute("PRAGMA query_only=ON")
@@ -616,15 +661,7 @@ def run(cfg, role=None, baseline=False, publish=True):
             },
         )
         if publish:
-            dest = Path(cfg["admin"]) / "editorial"
-            owner = cfg.get("owner")
-            if not dest.exists():
-                dest.mkdir(mode=0o750)
-                if owner is not None:
-                    os.chown(dest, owner, owner)
-            if dest.is_symlink():
-                raise RuntimeError("Refusing symlink output directory")
-            save(dest / f"{cfg['server']}-{cfg['site']}.json", plan, owner)
+            save_admin(cfg, ".json", plan, create=True)
         print(cfg["site"], role or "snapshot", plan["metrics"], len(plan["tasks"]), "tasks", flush=True)
         return int(failure)
 

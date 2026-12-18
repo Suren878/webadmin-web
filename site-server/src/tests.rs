@@ -87,7 +87,7 @@ fn list_shell(lang: &str, title: &str) -> String {
 pub struct Fixture {
     pub st: Shared,
     pub pdf: TempDir,
-    _tag: TempDir,
+    pub tag: TempDir,
     _db: TempDir,
     pub db_path: PathBuf,
 }
@@ -119,7 +119,7 @@ fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
         stats: Some(stats::Stats::open(&dbdir.0.join("visits.sqlite"), geo, 730).unwrap()),
         pages: PageCache::new(8 * 1024 * 1024),
     });
-    Fixture { st, pdf, _tag: tag, _db: dbdir, db_path }
+    Fixture { st, pdf, tag, _db: dbdir, db_path }
 }
 
 fn text(title: &str, body: &str) -> db::TextInput {
@@ -159,7 +159,7 @@ fn seed(st: &AppState) -> (i64, i64, i64, i64, i64) {
     main.faq = json!([{ "q": "Is it free?", "a": "Yes, **free**." }]).to_string();
     let a1 = add(st, "guides", "compress-pdf-for-email", Some("compress"), &main, true);
     st.db
-        .with(|c| db::save_text(c, a1, "ru", "en", &text("Сжать для почты", "Текст.\n\n## Раз\n"), true, "test"))
+        .with(|c| db::save_text(c, a1, "ru", "en", &text("Сжать для почты", "Текст.\n\n## Раз\n"), true, false, "test"))
         .unwrap();
     let a2 = add(st, "guides", "second", None, &text("Second", "Second body."), true);
     let a3 = add(st, "guides", "third", None, &text("Third", "Third body."), true);
@@ -361,6 +361,71 @@ async fn missing_pages_answer_in_the_language_of_the_address() {
     }
 }
 
+#[tokio::test]
+async fn cache_headers_and_the_sites_own_immutable_folders() {
+    let f = fixture(false);
+    for site in [&f.pdf.0, &f.tag.0] {
+        write(site, "_app/immutable/app.js", "js");
+        write(site, "ocr/5/eng.traineddata", "data");
+        write(site, "ocr/5/index.html", "<!doctype html>ocr");
+        write(site, "logo.svg", "<svg/>");
+    }
+    let cache = |host: &'static str, path: &'static str| {
+        let st = f.st.clone();
+        async move {
+            let res = get(&st, host, path).await;
+            assert_eq!(res.status(), StatusCode::OK, "{host}{path}");
+            res.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned()
+        }
+    };
+    const YEAR: &str = "public, max-age=31536000, immutable";
+    for host in ["pdfmx.com", "tagwipe.com"] {
+        assert_eq!(cache(host, "/_app/immutable/app.js").await, YEAR);
+        // nothing else is frozen unless the site says so
+        assert_eq!(cache(host, "/ocr/5/eng.traineddata").await, "public, max-age=3600");
+        assert_eq!(cache(host, "/logo.svg").await, "public, max-age=3600");
+        assert_eq!(cache(host, "/ocr/5/").await, "no-cache");
+    }
+    // the site lists its own folders in `_site.json`
+    write(&f.pdf.0, "_site.json", &MANIFEST.replace(r#""logo": "/icon.png","#, r#""logo": "/icon.png", "immutable": ["/ocr/", "/"],"#));
+    assert_eq!(cache("pdfmx.com", "/ocr/5/eng.traineddata").await, YEAR);
+    // a page never, and `/` is not a folder the site may freeze
+    assert_eq!(cache("pdfmx.com", "/ocr/5/").await, "no-cache");
+    assert_eq!(cache("pdfmx.com", "/logo.svg").await, "public, max-age=3600");
+    // one site's list is its own
+    assert_eq!(cache("tagwipe.com", "/ocr/5/eng.traineddata").await, "public, max-age=3600");
+}
+
+#[tokio::test]
+async fn static_files_do_not_wait_for_the_database() {
+    let f = fixture(false);
+    seed(&f.st);
+    write(&f.pdf.0, "_app/immutable/app.js", "js");
+    // something else (an admin write, a long sitemap) holds the one connection
+    let (held, free) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let st = f.st.clone();
+    let holder = std::thread::spawn(move || {
+        st.db.with(|_| {
+            held.0.send(()).unwrap();
+            let _ = free.1.recv();
+            Ok(())
+        })
+    });
+    held.1.recv().unwrap();
+    let wait = std::time::Duration::from_secs(2);
+    let file = tokio::time::timeout(wait, get(&f.st, "pdfmx.com", "/_app/immutable/app.js")).await;
+    let redirect = tokio::time::timeout(wait, get(&f.st, "pdfmx.com", "/guides/page/1/")).await;
+    let missing = tokio::time::timeout(wait, get(&f.st, "tagwipe.com", "/app.js")).await;
+    free.0.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+    assert_eq!(text_of(file.expect("a file of the build is served without the DB")).await, "js");
+    let res = redirect.expect("a redirect made from the address alone");
+    assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/"));
+    assert_eq!(missing.expect("a site without articles").status(), StatusCode::NOT_FOUND);
+    // and the pages that need it still work
+    assert_eq!(get(&f.st, "pdfmx.com", "/guides/second/").await.status(), StatusCode::OK);
+}
+
 // ---------------------------------------------------------------- articles
 
 fn png(w: u32, h: u32) -> Vec<u8> {
@@ -393,7 +458,7 @@ async fn article_images_and_search_head() {
     let third = f.st.db.with(|c| db::article(c, "pdf", "guides", "third")).unwrap().unwrap();
     let mut t = text("Third", "Intro.\n\n![A cover & more](/img/cover.png \"The cover\")\n\nMore ![x](/img/missing.webp).\n");
     t.keywords = Some("third guide, other".into());
-    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, "test")).unwrap();
+    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, false, "test")).unwrap();
     f.st.pages.clear();
     let h = text_of(get(&f.st, "pdfmx.com", "/guides/third/").await).await;
     assert!(h.contains("<figure><img src=\"/img/cover.png\" alt=\"A cover &amp; more\" width=\"1200\" height=\"675\" decoding=\"async\"><figcaption>The cover</figcaption></figure>"), "{h}");
@@ -406,7 +471,7 @@ async fn article_images_and_search_head() {
     assert_eq!(h.matches("og:image\"").count(), 1, "one picture: {h}");
     // keywords stay when a client sends none
     t.keywords = None;
-    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, "test")).unwrap();
+    f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, false, "test")).unwrap();
     assert_eq!(f.st.db.with(|c| db::text(c, third.id, "en")).unwrap().unwrap().keywords, "third guide, other");
 
     // the sitemap lists the article's own images; the list page has the site's picture
@@ -466,7 +531,7 @@ async fn article_page() {
     // `{{tool}}` in the body: the slot moves there, once
     let main = f.st.db.with(|c| db::article(c, "pdf", "guides", "compress-pdf-for-email")).unwrap().unwrap();
     f.st.db
-        .with(|c| db::save_text(c, main.id, "en", "en", &text("Compress for email", "Intro\n\n{{tool}}\n\n## A\n\nText.\n"), false, "test"))
+        .with(|c| db::save_text(c, main.id, "en", "en", &text("Compress for email", "Intro\n\n{{tool}}\n\n## A\n\nText.\n"), false, false, "test"))
         .unwrap();
     f.st.pages.clear();
     let h = text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await;
@@ -599,6 +664,8 @@ async fn removed_articles_redirect_or_are_gone() {
     assert_eq!(v["targets"]["/ru/guides/compress-pdf-for-email/"], "/ru/compress-pdf/");
     redirects("/guides/compress-pdf-for-email/", "/compress-pdf/").await;
     redirects("/ru/guides/compress-pdf-for-email/", "/ru/compress-pdf/").await;
+    // the old address without its slash too, in one hop
+    redirects("/ru/guides/compress-pdf-for-email", "/ru/compress-pdf/").await;
     // …or, without a tool, to the type's list
     del(a2, json!({})).await;
     redirects("/guides/second/", "/guides/").await;
@@ -607,9 +674,12 @@ async fn removed_articles_redirect_or_are_gone() {
     let res = get(&f.st, "pdfmx.com", "/blog/post/").await;
     assert_eq!(res.status(), StatusCode::GONE);
     assert_eq!(text_of(res).await, "pdf 404");
+    assert_eq!(get(&f.st, "pdfmx.com", "/blog/post").await.status(), StatusCode::GONE);
+    // an address that never was stays a 404, with the slash or without
+    assert_eq!(get(&f.st, "pdfmx.com", "/blog/never").await.status(), StatusCode::NOT_FOUND);
     // an explicit target gets each language's prefix
     let id = add(&f.st, "guides", "custom", None, &text("Custom", "Body."), true);
-    f.st.db.with(|c| db::save_text(c, id, "ru", "en", &text("Своя", "Текст."), true, "test")).unwrap();
+    f.st.db.with(|c| db::save_text(c, id, "ru", "en", &text("Своя", "Текст."), true, false, "test")).unwrap();
     del(id, json!({ "redirect": "/merge-pdf/" })).await;
     redirects("/guides/custom/", "/merge-pdf/").await;
     redirects("/ru/guides/custom/", "/ru/merge-pdf/").await;
@@ -642,6 +712,7 @@ async fn removed_articles_redirect_or_are_gone() {
     };
     rename("third-v2").await;
     redirects("/guides/third/", "/guides/third-v2/").await;
+    redirects("/guides/third", "/guides/third-v2/").await;
     assert_eq!(get(&f.st, "pdfmx.com", "/guides/third-v2/").await.status(), StatusCode::OK);
     rename("third-v3").await;
     redirects("/guides/third/", "/guides/third-v3/").await;
@@ -766,13 +837,25 @@ async fn cache_follows_writes() {
     let f = fixture(true);
     let (a1, ..) = seed(&f.st);
     assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("Compress for email H1"));
+    // an edit that may be taken back (the admin's AI experiments) leaves the translations current
+    let body = json!({ "text": { "title": "Tried", "description": "d", "h1": "Tried H1", "body": "b" }, "keepTranslations": true });
+    let v = json_of(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await).await;
+    assert_eq!(v["texts"]["en"]["version"], 2);
+    assert_eq!(v["texts"]["ru"]["source_version"], 2);
+    assert_eq!(v["langs"]["ru"]["state"], "published");
     // an admin save is visible at once
     let body = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" } });
     let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await;
     assert_eq!(res.status(), StatusCode::OK);
     let v = json_of(res).await;
-    assert_eq!(v["texts"]["en"]["version"], 2);
+    assert_eq!(v["texts"]["en"]["version"], 3);
     assert_eq!(v["langs"]["ru"]["state"], "stale", "the source changed after the translation");
+    // a stale translation is not made current by keeping translations
+    let body = json!({ "text": { "title": "Again", "description": "d", "h1": "Again H1", "body": "b" }, "keepTranslations": true });
+    let v = json_of(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await).await;
+    assert_eq!(v["langs"]["ru"]["state"], "stale");
+    let body = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" } });
+    send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await;
     assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"));
 
     // another process (the Node tools) writing: the fingerprint changes, the watcher clears
@@ -1034,7 +1117,7 @@ async fn the_counter_script_is_served() {
 async fn a_site_counts_its_own_actions() {
     let f = fixture(true);
     write(
-        &f._tag.0,
+        &f.tag.0,
         "_site.json",
         r#"{"id":"tagwipe","name":"TagWipe","origin":"https://tagwipe.com","defaultLang":"en","languages":[{"code":"en"}],
             "stats":{"goal":"save_initiated","funnel":["files_selected","clean_started","save_initiated","Bad Name","files_selected"],

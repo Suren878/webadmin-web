@@ -77,9 +77,21 @@ const significant = (words) => {
 	return long.length ? long : words;
 };
 
+// a phrase of a script without spaces in its pieces, cut where it has spaces or changes script
+// ("PDF 圧縮", "PDF圧縮" → "pdf", "圧縮"): in a sentence a particle comes between them ("PDFを圧縮")
+const RUN = new RegExp(`${UNSPACED.source}+|(?:(?!${UNSPACED.source})\\S)+`, 'g');
+const pieces = (phrase) => phrase.toLowerCase().match(RUN) ?? [];
+const unspaced = (text) => String(text ?? '').toLowerCase().replace(/\s+/g, '');
+// at most this many characters between two pieces: a particle or two (を, の, する)
+const GAP = 3;
+
 /** Whether `text` has every word of `phrase` (in any order and form). */
 export function hasPhrase(text, phrase) {
-	if (UNSPACED.test(phrase)) return String(text ?? '').toLowerCase().replace(/\s+/g, '').includes(phrase.toLowerCase().replace(/\s+/g, ''));
+	if (UNSPACED.test(phrase)) {
+		const hay = unspaced(text);
+		const want = pieces(phrase);
+		return want.length > 0 && want.every((p) => hay.includes(p));
+	}
 	const have = tokens(text);
 	return significant(tokens(phrase)).every((w) => have.some((t) => t.startsWith(stem(w))));
 }
@@ -87,9 +99,23 @@ export function hasPhrase(text, phrase) {
 /** How many times the phrase stands in the text, its words in order with at most one word between. */
 export function phraseCount(text, phrase) {
 	if (UNSPACED.test(phrase)) {
-		const hay = String(text ?? '').toLowerCase().replace(/\s+/g, '');
-		const needle = phrase.toLowerCase().replace(/\s+/g, '');
-		return needle ? hay.split(needle).length - 1 : 0;
+		// the pieces in order, each starting at most GAP characters after the one before
+		const hay = unspaced(text);
+		const want = pieces(phrase);
+		if (!want.length) return 0;
+		let n = 0;
+		for (let i = hay.indexOf(want[0]); i >= 0; ) {
+			let end = i + want[0].length;
+			const ok = want.slice(1).every((p) => {
+				const at = hay.indexOf(p, end);
+				if (at < 0 || at - end > GAP) return false;
+				end = at + p.length;
+				return true;
+			});
+			if (ok) n++;
+			i = hay.indexOf(want[0], ok ? end : i + 1);
+		}
+		return n;
 	}
 	const have = tokens(text);
 	const want = significant(tokens(phrase)).map(stem);

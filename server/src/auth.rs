@@ -21,6 +21,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
     digest::{SHA256, digest},
+    hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,7 +31,7 @@ use serde_json::json;
 use crate::{
     Shared,
     passkey::{self, Place},
-    util::{blocking, db_error, error, json_ok, now_rfc3339, same_origin},
+    util::{blocking, db_error, error, json_ok, now_rfc3339, now_secs, same_origin},
 };
 /// Session cookie: `__Host-` (HTTPS only, this host only) behind TLS, a plain name on local HTTP.
 /// Under a path (`BASE_PATH`, e.g. pdfmx.com/webadmin) it is `__Secure-admin` and is sent only to
@@ -41,8 +42,9 @@ const SESSION_PLAIN: &str = "admin";
 const SESSION_DAYS: u64 = 30;
 /// How long a passkey prompt may stay open.
 const CHALLENGE_WAIT: Duration = Duration::from_secs(300);
+/// The signed part of a challenge: 16 random bytes, its end (seconds), its kind.
+const CHALLENGE_PART: usize = 25;
 const MAX_SESSIONS: usize = 200;
-const MAX_CHALLENGES: usize = 500;
 /// The passkey user handle of the first admin (and of the keys made before there were people).
 const FIRST_HANDLE: &[u8] = b"admin";
 
@@ -63,12 +65,6 @@ struct Session {
     until: Instant,
 }
 
-struct Challenge {
-    /// Making a key (true) or signing in.
-    making: bool,
-    until: Instant,
-}
-
 pub struct Auth {
     /// The admin's domain (`admin.pdfmx.com`); `None`: whatever host is asked, over HTTPS.
     pub host: Option<String>,
@@ -76,7 +72,13 @@ pub struct Auth {
     base: String,
     /// SHA-256 of the cookie value → session.
     sessions: Mutex<HashMap<[u8; 32], Session>>,
-    challenges: Mutex<HashMap<String, Challenge>>,
+    /// Challenges are signed with this key (of this run) and carry their kind and end: nothing
+    /// is kept for one given out, so no number of strangers asking for challenges can push out
+    /// the one a person is signing (a list of them could be flooded).
+    challenge_key: hmac::Key,
+    /// The challenges used up, by their random part, until they end. A challenge counts as used
+    /// only once a key has signed it, so strangers cannot fill this.
+    spent: Mutex<HashMap<[u8; 16], i64>>,
     /// The one-time code of the link that makes the first passkey.
     setup: Mutex<Option<String>>,
     rng: SystemRandom,
@@ -84,13 +86,15 @@ pub struct Auth {
 
 impl Auth {
     pub fn new(host: Option<String>) -> Self {
+        let rng = SystemRandom::new();
         Self {
             host,
             base: String::new(),
             sessions: Mutex::new(HashMap::new()),
-            challenges: Mutex::new(HashMap::new()),
+            challenge_key: hmac::Key::generate(hmac::HMAC_SHA256, &rng).expect("system random"),
+            spent: Mutex::new(HashMap::new()),
             setup: Mutex::new(None),
-            rng: SystemRandom::new(),
+            rng,
         }
     }
 
@@ -195,24 +199,36 @@ impl Auth {
         }
     }
 
+    /// A challenge: 16 random bytes, when it ends, whether it is for making a key, and the
+    /// signature of the three.
     fn new_challenge(&self, making: bool) -> String {
-        let ch = self.token(32);
-        let now = Instant::now();
-        let mut all = self.challenges.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|_, c| c.until > now);
-        if all.len() >= MAX_CHALLENGES
-            && let Some(oldest) = all.iter().min_by_key(|(_, c)| c.until).map(|(k, _)| k.clone())
-        {
-            all.remove(&oldest);
-        }
-        all.insert(ch.clone(), Challenge { making, until: now + CHALLENGE_WAIT });
-        ch
+        let mut part = [0u8; CHALLENGE_PART];
+        self.rng.fill(&mut part[..16]).expect("system random");
+        part[16..24].copy_from_slice(&(now_secs() + CHALLENGE_WAIT.as_secs() as i64).to_be_bytes());
+        part[24] = u8::from(making);
+        let mut ch = part.to_vec();
+        ch.extend_from_slice(hmac::sign(&self.challenge_key, &part).as_ref());
+        URL_SAFE_NO_PAD.encode(ch)
     }
 
-    /// The challenge a browser signed, once: it must be ours, fresh and of this kind.
-    fn take_challenge(&self, ch: &str, making: bool) -> bool {
-        let c = self.challenges.lock().unwrap_or_else(|e| e.into_inner()).remove(ch);
-        c.is_some_and(|c| c.until > Instant::now() && c.making == making)
+    /// The challenge a browser signed: ours, fresh, of this kind and not used yet. Its random
+    /// part and end, for `spend_challenge` once the key has checked out.
+    fn check_challenge(&self, ch: &str, making: bool) -> Option<([u8; 16], i64)> {
+        let raw = URL_SAFE_NO_PAD.decode(ch).ok()?;
+        let (part, tag) = raw.split_at_checked(CHALLENGE_PART)?;
+        hmac::verify(&self.challenge_key, part, tag).ok()?;
+        let until = i64::from_be_bytes(part[16..24].try_into().ok()?);
+        let id: [u8; 16] = part[..16].try_into().ok()?;
+        let fresh = until >= now_secs() && part[24] == u8::from(making);
+        (fresh && !self.spent.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)).then_some((id, until))
+    }
+
+    /// Uses a checked challenge up: false when it already was (the same signature sent twice).
+    fn spend_challenge(&self, (id, until): ([u8; 16], i64)) -> bool {
+        let now = now_secs();
+        let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
+        spent.retain(|_, end| *end >= now);
+        spent.insert(id, until).is_none()
     }
 
     /// The relying party id and the page's origin, where passkeys work: the admin's domain over
@@ -395,16 +411,16 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         Ok(x) => x,
         Err(r) => return r,
     };
-    let checked = (|| -> Result<(SignInIn, Vec<u8>, Vec<u8>, Vec<u8>, String), Response> {
+    let checked = (|| -> Result<(SignInIn, Vec<u8>, Vec<u8>, Vec<u8>, String, ([u8; 16], i64)), Response> {
         let input: SignInIn = parse(&body)?;
         let (cd, ad, sig) = (b64(&input.client_data_json)?, b64(&input.authenticator_data)?, b64(&input.signature)?);
         let ch = passkey::challenge_of(&cd).unwrap_or_default();
-        if !auth.take_challenge(&ch, false) {
+        let Some(spend) = auth.check_challenge(&ch, false) else {
             return Err(error(StatusCode::BAD_REQUEST, "вход устарел: попробуйте ещё раз"));
-        }
-        Ok((input, cd, ad, sig, ch))
+        };
+        Ok((input, cd, ad, sig, ch, spend))
     })();
-    let (input, cd, ad, sig, ch) = match checked {
+    let (input, cd, ad, sig, ch, spend) = match checked {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -420,6 +436,9 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
     if let Err(e) = passkey::check_sign_in(&cd, &ad, &sig, &key, &ch, &Place { rp_id: &rp, origin: &origin }) {
         eprintln!("admin sign-in refused: {e}");
         return error(StatusCode::UNAUTHORIZED, "ключ не подошёл");
+    }
+    if !auth.spend_challenge(spend) {
+        return error(StatusCode::BAD_REQUEST, "вход устарел: попробуйте ещё раз");
     }
     let (st2, id) = (st.clone(), input.id.clone());
     let _ = blocking(move || st2.db.with(|c| c.execute("UPDATE keys SET used = ?2 WHERE id = ?1", params![id, now_rfc3339()])))
@@ -595,9 +614,9 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         Err(r) => return r,
     };
     let ch = passkey::challenge_of(&cd).unwrap_or_default();
-    if !auth.take_challenge(&ch, true) {
+    let Some(spend) = auth.check_challenge(&ch, true) else {
         return error(StatusCode::BAD_REQUEST, "создание ключа устарело: попробуйте ещё раз");
-    }
+    };
     let key = match passkey::check_new_key(&cd, &ad, &spki, input.alg, &raw_id, &ch, &Place { rp_id: &rp, origin: &origin }) {
         Ok(k) => k,
         Err(e) => {
@@ -605,6 +624,9 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
             return error(StatusCode::BAD_REQUEST, "ключ не подошёл: попробуйте ещё раз");
         }
     };
+    if !auth.spend_challenge(spend) {
+        return error(StatusCode::BAD_REQUEST, "создание ключа устарело: попробуйте ещё раз");
+    }
     let guess: String = input.name.chars().filter(|c| !c.is_control()).take(60).collect();
     let name = passkey::maker(&key.aaguid).map(str::to_owned).unwrap_or_else(|| if guess.trim().is_empty() { "Ключ".into() } else { guess.trim().to_owned() });
     let id = URL_SAFE_NO_PAD.encode(&key.id);
@@ -763,6 +785,34 @@ pub async fn remove_key(State(st): State<Shared>, Extension(who): Extension<Who>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenges_cannot_be_flooded_forged_or_used_twice() {
+        let auth = Auth::new(None);
+        let mine = auth.new_challenge(false);
+        // strangers asking for any number of challenges do not push out the one being signed
+        for _ in 0..5_000 {
+            auth.new_challenge(false);
+        }
+        let spend = auth.check_challenge(&mine, false).expect("still good");
+        // of its kind only, and ours only
+        assert!(auth.check_challenge(&mine, true).is_none());
+        assert!(Auth::new(None).check_challenge(&mine, false).is_none());
+        let mut forged = URL_SAFE_NO_PAD.decode(&mine).unwrap();
+        forged[24] = 1;
+        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(&forged), true).is_none());
+        assert!(auth.check_challenge("", false).is_none() && auth.check_challenge("not base64!", false).is_none());
+        // once a key has signed it, it is used up
+        assert!(auth.spend_challenge(spend));
+        assert!(!auth.spend_challenge(spend));
+        assert!(auth.check_challenge(&mine, false).is_none());
+        // and one that has ended is refused
+        let mut old = [0u8; CHALLENGE_PART];
+        old[16..24].copy_from_slice(&(now_secs() - 1).to_be_bytes());
+        let mut ch = old.to_vec();
+        ch.extend_from_slice(hmac::sign(&auth.challenge_key, &old).as_ref());
+        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(ch), false).is_none());
+    }
 
     #[test]
     fn cookies_and_places() {

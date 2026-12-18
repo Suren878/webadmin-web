@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """The AI helper's runner: gives WebAdmin's tasks to the AI programs installed on this computer.
 
-WebAdmin itself runs no model. This script, on a computer that has Claude Code, Codex or Gemini
-CLI signed in, asks WebAdmin for a task (a prompt), gives it to a model and returns the answer.
-A model gets the prompt on standard input in an empty folder, with its tools switched off where
-the program lets: it only writes text. What happens with the text WebAdmin decides.
+WebAdmin itself runs no model. This script, on a computer that has Claude Code or Codex signed
+in, asks WebAdmin for a task (a prompt), gives it to a model and returns the answer. A model gets
+the prompt on standard input in an empty folder, with no tools, no MCP servers and none of the
+user's own settings: it only writes text. What happens with the text WebAdmin decides.
+
+Gemini CLI is not used by default: it has no documented switch to leave out the user's settings
+(~/.gemini/settings.json) and the MCP servers named there, or to turn off its own file and web
+tools. It runs only with a command line of your own in AI_CMD_GEMINI, and keeping that command
+as closed as the two above is then up to you.
 
     ai-runner.py once            take tasks until there are none (for a timer, once an hour)
     ai-runner.py serve [PORT]    the same, and listen on a port (8788) so that WebAdmin can
@@ -14,8 +19,9 @@ Settings, from the environment (or the file named in AI_RUNNER_ENV, lines NAME=v
     WEBADMIN_URL   the admin's address, with its path: https://example.com/webadmin
     AI_TOKEN       the runner's key, from the admin's settings (AI helper)
     AI_ENGINES     which programs to use and in what order: claude,codex,gemini (by default
-                   every one that is installed)
-    AI_CMD_CLAUDE, AI_CMD_CODEX, AI_CMD_GEMINI   another command line for a program
+                   every one that is installed; gemini only with AI_CMD_GEMINI)
+    AI_CMD_CLAUDE, AI_CMD_CODEX   another command line for a program
+    AI_CMD_GEMINI  the command line for Gemini CLI; without it Gemini is not used
     AI_TIMEOUT     seconds a model may take for one answer (600)
     AI_RUNNER_HOST listener address for serve mode (127.0.0.1 by default)
 
@@ -42,8 +48,9 @@ COMMANDS = {
     "claude": 'claude -p --tools "" --output-format text',
     "codex": "codex exec --ignore-user-config --ephemeral --skip-git-repo-check --disable apps --disable shell_tool "
     "--sandbox read-only -c 'approval_policy=\"never\"' -c 'web_search=\"disabled\"' -",
-    "gemini": "gemini",
 }
+# Gemini CLI has no default command (see the top of this file): only AI_CMD_GEMINI.
+ENGINES = ("claude", "codex", "gemini")
 MAX_TASKS = 12
 lock = threading.Lock()
 last_run = 0.0
@@ -60,12 +67,17 @@ def settings():
 
 
 def engines():
-    wanted = [e.strip() for e in os.environ.get("AI_ENGINES", "").split(",") if e.strip()] or list(COMMANDS)
-    return [e for e in wanted if e in COMMANDS and shutil.which(shlex.split(command(e))[0])]
+    wanted = [e.strip() for e in os.environ.get("AI_ENGINES", "").split(",") if e.strip()] or list(ENGINES)
+    found = []
+    for e in wanted:
+        line = shlex.split(command(e)) if e in ENGINES else []
+        if line and shutil.which(line[0]):
+            found.append(e)
+    return found
 
 
 def command(engine):
-    return os.environ.get("AI_CMD_" + engine.upper()) or COMMANDS[engine]
+    return os.environ.get("AI_CMD_" + engine.upper()) or COMMANDS.get(engine, "")
 
 
 def ask(engine, prompt):
@@ -95,7 +107,7 @@ def once():
         last_run = time.time()
         have = engines()
         if not have:
-            return "none of claude, codex, gemini is installed on this computer"
+            return "neither claude nor codex is installed on this computer (gemini runs only with AI_CMD_GEMINI)"
         done = 0
         for _ in range(MAX_TASKS):
             task = call("next", {"engines": have})

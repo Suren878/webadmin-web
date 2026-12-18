@@ -9,6 +9,8 @@ from pathlib import Path
 
 # A dispatcher can recheck permissions just before each external call, including proofreading.
 BEFORE_CALL = ContextVar("editorial_before_call", default=None)
+# Model calls started by this process. A step that fails tells by it whether it reached a model.
+calls = 0
 MODEL = "gpt-6.3-astra"
 EFFORT = "high"
 ROLES = {
@@ -126,6 +128,8 @@ def invoke(role, context, *, schema=SCHEMA, instructions=None, web_search=None):
         ]
         if check := BEFORE_CALL.get():
             check(role)
+        global calls
+        calls += 1
         run = subprocess.run(
             cmd,
             cwd=work,
@@ -163,8 +167,11 @@ def validate(role, result, allowed, links):
 
 
 def review(cfg, role, data, locked, today):
+    from discovery import public_profile
+
     rows = candidates(role, data, locked, today)
-    context = {"site": cfg["origin"], "profile": cfg["profile"], "pages": rows}
+    # The research role searches the live web: the same filtered profile as the discovery roles.
+    context = {"site": cfg["origin"], "profile": public_profile(cfg.get("profile", {})), "pages": rows}
     if role != "research":
         context.update(period=data["period"], metrics=data["metrics"])
     result = invoke(role, context) if rows else {"summary": "Нет свободных страниц для проверки.", "items": []}
