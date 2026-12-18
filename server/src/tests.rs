@@ -175,6 +175,43 @@ async fn updates_from_git() {
 }
 
 #[tokio::test]
+async fn managed_update_source_preserves_working_config_and_pending_checks() {
+    let dir = test_dir("managed-updates");
+    let updates = crate::update::Updates::new(dir.clone(), "0123abc".into());
+    let st = Arc::new(AppState { updates, ..Arc::into_inner(state()).unwrap() });
+    let path = "/api/update/repo";
+    let source = json!({"url":"https://github.com/example/admin","branch":"release"});
+    let site = json!({"url":"https://github.com/example/site","branch":"release"});
+    std::fs::write(dir.join("state.json"), json!({"managedRepo":source}).to_string()).unwrap();
+    // A previous client may already have saved the address of a site.
+    std::fs::write(dir.join("config.json"), site.to_string()).unwrap();
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!(v["updater"]["managedRepo"],source);
+    assert_eq!(call(&st, Method::POST,"/api/update/check",None,true).await.status(),StatusCode::CONFLICT);
+    assert!(!dir.join("request.json").exists());
+    let mut alias = source.clone();
+    alias["url"] = json!("https://github.com/example/admin.git/");
+    let v = json_of(call(&st, Method::POST, path, Some(alias), true).await).await;
+    assert_eq!(v["repo"],source);
+    assert_eq!(v["pending"]["url"],source["url"]);
+    assert_eq!(v["pending"]["action"],"check");
+    let mut wrong_branch = source.clone();
+    wrong_branch["branch"] = json!("dev");
+    for invalid in [site,wrong_branch] {
+        assert_eq!(call(&st,Method::POST,path,Some(invalid),true).await.status(),StatusCode::CONFLICT);
+        let after = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+        assert_eq!(after["repo"],source);
+        assert_eq!(after["pending"],v["pending"]);
+    }
+    let off = json_of(call(&st, Method::DELETE, path, None, true).await).await;
+    assert!(off["repo"].is_null() && off["pending"].is_null());
+    assert_eq!(off["updater"]["managedRepo"],source);
+    let restored = json_of(call(&st, Method::POST, path, Some(source.clone()), true).await).await;
+    assert_eq!(restored["repo"],source);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn needs_signing_in() {
     let st = state();
     for path in ["/api/servers", "/api/sites", "/api/keys", "/api/seo", "/api/s/1/sites"] {

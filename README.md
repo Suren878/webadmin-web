@@ -124,6 +124,8 @@ The admin forgets all people and their keys, and the script prints the link for 
 
 An admin pastes the link of the admin's repository (this one or a fork; https, public) and a branch in the settings, «Обновления» (Updates). The admin shows the version running, what the repository has that it has not (the commits), and the button «Обновить с гита» (Update from git); it looks again once a day and the bell tells when there is a new version.
 
+On managed installations the operator can supply `managedRepo` in the updater’s `state.json` with the HTTPS `url` and `branch` for WebAdmin. The settings then offer to enable, restore or disable checks for that source. The API rejects other repositories before changing the saved configuration. The updater must independently enforce the allowed source. Site deployments are separate.
+
 The work is done by the updater (`deploy/updater.sh`), a small container next to the admin (the service `updater`, which `install.sh` starts). The admin only leaves it requests in its data volume (`/data/update`). An update:
 
 1. fetches the branch and moves the admin's folder on the server (`/opt/webadmin`) to the commit the page showed — not when the folder has changes of its own (`git status`): the page says so and nothing changes;

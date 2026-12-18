@@ -17,6 +17,8 @@
 	const u = $derived(app.update);
 	const repo = $derived(u?.repo ?? null);
 	const st = $derived(u?.state ?? null);
+	const managed = $derived(u?.updater?.managedRepo ?? null);
+	const needsSource = $derived(!!managed && (repo?.url !== managed.url || repo?.branch !== managed.branch));
 	/** the last check is of the repository given now (it changes when the address does) */
 	const fresh = $derived(!!repo && st?.url === repo.url && st?.branch === repo.branch);
 	const job = $derived(st?.job ?? null);
@@ -59,11 +61,10 @@
 		editing = true;
 	}
 
-	async function save(e) {
-		e.preventDefault();
+	async function save(source) {
 		busy = 'save';
 		try {
-			app.update = await api('/update/repo', { method: 'POST', body: { url: form.url, branch: form.branch } });
+			app.update = await api('/update/repo', { method: 'POST', body: { url: source.url, branch: source.branch } });
 			editing = false;
 		} catch (err) {
 			toast(err.message, 'error');
@@ -73,7 +74,7 @@
 	}
 
 	async function forget() {
-		if (!confirm('Забыть ссылку на репозиторий? Сама админка останется как есть.')) return;
+		if (!confirm(managed ? 'Отключить проверку обновлений WebAdmin? Её можно включить снова.' : 'Забыть ссылку на репозиторий? Сама админка останется как есть.')) return;
 		try {
 			app.update = await api('/update/repo', { method: 'DELETE' });
 		} catch (e) {
@@ -120,8 +121,8 @@
 <section class="panel" id="updates">
 	<div class="panel-head">
 		<h2>Обновления админки</h2>
-		{#if repo && !editing}
-			<button class="btn small" disabled={checking || running || !!busy} onclick={() => act('check')}>
+		{#if repo && !needsSource && !editing}
+			<button class="btn small" disabled={checking || waiting || running || !!busy || !alive} onclick={() => act('check')}>
 				{#if checking}<span class="spinner"></span>Проверяю…{:else}<Icon d={I.refresh} size={14} />Проверить{/if}
 			</button>
 		{/if}
@@ -134,7 +135,10 @@
 				<span class="faint">Сейчас работает</span>
 				{#if current}
 					<span class="mono">{short(current)}</span>
-					{#if st?.head?.commit === current}<span class="ellipsis">{st.head.subject}</span><span class="faint nowrap">· {when(st.head.date)}</span>{/if}
+					{#if !managed && st?.head?.commit === current}<span class="ellipsis">{st.head.subject}</span><span class="faint nowrap">· {when(st.head.date)}</span>{/if}
+					{#if managed && st?.integrated && st?.head?.commit === current}
+						<span class="faint">· включает {managed.branch} <span class="mono">{short(st.integrated)}</span></span>
+					{/if}
 					{#if moved}<span class="faint nowrap" title="папку обновили, а админку из неё не пересобрали: ./install.sh на сервере">· в папке {short(st.head.commit)}</span>{/if}
 				{:else}
 					<span class="faint">версия неизвестна</span>
@@ -143,14 +147,35 @@
 
 			{#if !alive}
 				<div class="note warn">
-					<b>Обновлятель не запущен</b> — без него кнопка обновления не сработает. Он ставится вместе с админкой: один раз выполните на сервере в её папке
-					<span class="mono">git pull && ./install.sh</span>, дальше обновлять можно отсюда.
+					<b>Обновлятель не запущен.</b>
+					{#if managed}
+						Проверьте службу обновлений на сервере.
+					{:else}
+						Для первой установки выполните в папке админки на сервере <span class="mono">git pull && ./install.sh</span>.
+					{/if}
 					{#if u.updater?.seen}<span class="faint"> Последний раз был {when(u.updater.seen)}.</span>{/if}
 				</div>
 			{/if}
 
-			{#if !repo || editing}
-				<form class="form" onsubmit={save}>
+			{#if managed}
+				<p class="muted small scope">Здесь обновляется сама WebAdmin. Источник задан на сервере. Подключённые сайты обновляются отдельно.</p>
+			{/if}
+			{#if needsSource}
+				<div class="form">
+					{#if repo}
+						<div class="note warn">Сохранённый адрес или ветка не подходят для этой установки WebAdmin. Восстановите источник, чтобы продолжить проверку.</div>
+					{:else}
+						<p class="muted small">Проверка обновлений отключена.</p>
+					{/if}
+					<div class="source">{managed.url} · {managed.branch}</div>
+					<div class="row">
+						<button class="btn primary" disabled={!!busy || running || waiting} onclick={() => save(managed)}>
+							{repo ? 'Восстановить источник WebAdmin' : 'Включить проверку'}
+						</button>
+					</div>
+				</div>
+			{:else if !repo || (editing && !managed)}
+				<form class="form" onsubmit={(e) => { e.preventDefault(); save(form); }}>
 					<p class="muted small">Вставьте ссылку на git-репозиторий админки — свой форк или основной. Админка будет проверять, что в нём нового, и обновляться по кнопке.</p>
 					<div class="pair">
 						<label class="field grow"><span class="label">Ссылка на репозиторий</span><input class="input" required inputmode="url" placeholder="https://github.com/Suren878/webadmin-web" bind:value={form.url} /></label>
@@ -174,8 +199,12 @@
 						<a class="link ellipsis" href={repo.url} target="_blank" rel="noopener noreferrer">{repo.url.replace(/^https:\/\//, '')}</a>
 						<span class="faint small">ветка <span class="mono">{repo.branch}</span></span>
 					</div>
-					<button class="btn ghost small" disabled={running} onclick={edit}>Изменить</button>
-					<button class="btn ghost small danger" disabled={running} onclick={forget}>Забыть</button>
+					{#if !managed}
+						<button class="btn ghost small" disabled={running} onclick={edit}>Изменить</button>
+					{/if}
+					<button class="btn ghost small" class:danger={!managed} disabled={running || waiting || checking || !!busy} onclick={forget}>
+						{managed ? 'Отключить проверку' : 'Забыть'}
+					</button>
 				</div>
 
 				{#if running || waiting}
@@ -192,7 +221,8 @@
 					<div class="state"><span class="spinner"></span><span class="muted">Смотрю, что в репозитории…</span></div>
 				{:else if fresh && st.error}
 					<div class="error-box">
-						Не удалось прочитать репозиторий{st.checked ? ` (${when(st.checked)})` : ''}. Проверьте ссылку и ветку: репозиторий должен быть открытым.
+						Не удалось проверить обновления{st.checked ? ` (${when(st.checked)})` : ''}.
+						{#if !managed}Проверьте ссылку, ветку и доступ к репозиторию.{/if}
 						<pre class="detail">{st.error}</pre>
 					</div>
 				{:else if fresh && st.latest}
@@ -287,6 +317,10 @@
 		background: var(--warn-soft);
 		color: var(--text);
 		margin-bottom: 12px;
+	}
+	.source, .scope {
+		overflow-wrap: anywhere;
+		margin: 0 0 8px;
 	}
 	.form {
 		display: grid;

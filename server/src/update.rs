@@ -66,6 +66,17 @@ impl Updates {
         read_json(&self.file("config.json"))
     }
 
+    /// A host-managed updater can advertise its allowed repository and branch.
+    /// The operator independently verifies them before fetching or deploying.
+    fn managed_repo(state: &Value) -> Option<Repo> {
+        let source = &state["managedRepo"];
+        checked_repo(source["url"].as_str()?, source["branch"].as_str()?).ok()
+    }
+
+    fn state(&self) -> Value {
+        read_json(&self.file("state.json")).unwrap_or(Value::Null)
+    }
+
     /// Writes `name` whole or not at all (a temporary file renamed over it): the updater never
     /// reads half of it.
     fn write(&self, name: &str, v: &Value) -> std::io::Result<()> {
@@ -84,12 +95,13 @@ impl Updates {
         let seen = seen.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs());
         let log = std::fs::read_to_string(self.file("log.txt")).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
+        let state = self.state();
         json!({
             "repo": self.repo(),
             "running": self.commit,
-            "updater": { "alive": alive, "seen": seen },
+            "updater": { "alive": alive, "seen": seen, "managedRepo": Self::managed_repo(&state) },
             "pending": read_json::<Value>(&self.file("request.json")),
-            "state": read_json::<Value>(&self.file("state.json")),
+            "state": state,
             "log": lines[lines.len().saturating_sub(LOG_LINES)..].join("\n"),
         })
     }
@@ -97,12 +109,16 @@ impl Updates {
     /// Leaves a request for the updater, unless it is busy with another one.
     fn ask(&self, action: &str, commit: Option<&str>, by: &str) -> Result<(), (StatusCode, String)> {
         let Some(repo) = self.repo() else { return Err((StatusCode::BAD_REQUEST, "сначала дайте ссылку на репозиторий".into())) };
+        let state = self.state();
+        if Self::managed_repo(&state).is_some_and(|source| source != repo) {
+            return Err((StatusCode::CONFLICT, "Восстановите источник обновлений WebAdmin в настройках.".into()));
+        }
         if let Some(p) = read_json::<Value>(&self.file("request.json")) {
             if now_secs().saturating_sub(p["at"].as_i64().unwrap_or(0)) < STALE {
                 return Err((StatusCode::CONFLICT, "обновлятель ещё не взял прошлый запрос".into()));
             }
         }
-        let running = read_json::<Value>(&self.file("state.json")).is_some_and(|s| s["job"]["phase"] == "running");
+        let running = state["job"]["phase"] == "running";
         if running && action != "check" {
             return Err((StatusCode::CONFLICT, "обновление уже идёт".into()));
         }
@@ -188,6 +204,14 @@ pub async fn set_repo(State(st): State<Shared>, Extension(who): Extension<auth::
     reply(
         blocking(move || {
             let u = &st.updates;
+            // Reject unsupported changes before touching the current source or any request.
+            let repo = match Updates::managed_repo(&u.state()) {
+                Some(source) if source.branch == repo.branch &&
+                    source.url.strip_suffix(".git").unwrap_or(&source.url) == repo.url.strip_suffix(".git").unwrap_or(&repo.url) => source,
+                Some(_) => return Err(error(StatusCode::CONFLICT,
+                    "Источник обновлений WebAdmin задан на сервере. Сайты обновляются отдельно.")),
+                None => repo,
+            };
             let changed = u.repo().as_ref() != Some(&repo);
             u.write("config.json", &json!(repo)).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось сохранить в {}: {e}", u.dir.display())))?;
             if changed {
