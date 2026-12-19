@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The updater (deploy/updater.sh) against real git repositories, with Docker and the admin's
 # /healthz played by stand-ins: a check, an update, a folder with changes of its own, a failed
-# build, a new version that does not start, a rollback, a job cut short.
+# build, a new version that does not start, a rollback, a job cut short, releases.
 #   bash deploy/updater-test.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -20,6 +20,7 @@ mkdir -p "$t/bin"
 cat >"$t/bin/docker" <<'X'
 #!/usr/bin/env bash
 echo "WEBADMIN_COMMIT=$WEBADMIN_COMMIT docker $*" >>"$CALLS"
+echo "${WEBADMIN_VERSION:-}" >>"$CALLS.version"
 [ -z "${BUILD_FAILS:-}" ]
 X
 cat >"$t/bin/wget" <<'X'
@@ -111,6 +112,57 @@ echo "a repository that is not there"
 ask "{\"id\":\"9\",\"action\":\"check\",\"url\":\"$t/nowhere\",\"branch\":\"main\"}"
 run
 is "the reason is kept" "$(st '.error | length > 0') $(st .behind)" "true null"
+
+echo "releases"
+# v1.10.0 comes after v1.9.0; a pre-release and a tag that is not a version are not offered
+git -C "$t/upstream" tag -a v1.9.0 -m "Release 1.9.0" "$D"
+git -C "$t/upstream" tag -a v1.10.0 -m "Release 1.10.0: faster reports" "$E"
+F="$(commit README.md five 'Sixth version')"
+git -C "$t/upstream" tag v2.0.0-rc.1 "$F"
+git -C "$t/upstream" tag latest "$F"
+ask "{\"id\":\"10\",\"action\":\"check\",\"url\":\"$t/upstream\",\"branch\":\"main\",\"track\":\"releases\"}"
+run
+is "the newest release" "$(st .release.tag) $(st .latest.commit)" "v1.10.0 $E"
+is "newer than the folder" "$(st .release.newer)" true
+is "what it brings" "$(st .behind) $(st '[.commits[].subject] | join(" / ")')" "2 Fifth version / Fourth version"
+is "its notes" "$(st .release.notes | head -n1)" "Release 1.10.0: faster reports"
+is "the way it is followed" "$(st .track) $(st .error)" "releases null"
+ask "{\"id\":\"11\",\"action\":\"update\",\"commit\":\"$E\",\"url\":\"$t/upstream\",\"branch\":\"main\",\"track\":\"releases\"}"
+run
+is "updated to the release" "$(st .job.phase) $(head_)" "done $E"
+is "built as that release" "$(tail -n1 "$CALLS.version")" v1.10.0
+is "the folder is that release" "$(st .head.version)" v1.10.0
+is "nothing newer" "$(st .behind)" 0
+is "and the release is not newer than the folder" "$(st .release.newer)" false
+
+echo "releases, checked once a day by itself"
+G="$(commit README.md six 'Seventh version')"
+git -C "$t/upstream" tag -a v1.11.0 -m "Release 1.11.0" "$G"
+printf '{"url":"%s","branch":"main","track":"releases"}' "$t/upstream" >"$UPDATE_DIR/config.json"
+jq '.checked = 0' "$UPDATE_DIR/state.json" >"$t/s" && mv "$t/s" "$UPDATE_DIR/state.json"
+run
+is "the new release is seen" "$(st .release.tag) $(st .behind)" "v1.11.0 2"
+run
+is "and not checked again the same day" "$(grep -c 'check the releases' "$UPDATE_DIR/log.txt")" 1
+
+echo "a release made on another line is not offered to a folder past it"
+git -C "$t/admin" reset -q --hard "$G"
+git -C "$t/admin" tag v1.12.0 "$G"
+git -C "$t/upstream" checkout -q -b old "$E"
+H="$(commit README.md hotfix 'A fix for 1.10')"
+git -C "$t/upstream" tag -a v1.10.1 -m "Release 1.10.1" "$H"
+git -C "$t/upstream" checkout -q main
+git -C "$t/upstream" tag -d v1.11.0 >/dev/null
+ask "{\"id\":\"13\",\"action\":\"check\",\"url\":\"$t/upstream\",\"branch\":\"main\",\"track\":\"releases\"}"
+run
+is "seen, not newer" "$(st .release.tag) $(st .behind) $(st .release.newer)" "v1.10.1 1 false"
+
+echo "a repository without releases"
+git init -q -b main "$t/bare-history"
+(cd "$t/bare-history" && echo x >f && git add f && git commit -qm only)
+ask "{\"id\":\"12\",\"action\":\"check\",\"url\":\"$t/bare-history\",\"branch\":\"main\",\"track\":\"releases\"}"
+run
+is "says so" "$(st .error) $(st .release)" "the repository has no releases yet (tags like v1.2.3) null"
 
 [ "$fails" = 0 ] && echo "all passed" || {
 	echo "$fails failed"

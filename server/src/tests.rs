@@ -175,6 +175,57 @@ async fn updates_from_git() {
 }
 
 #[tokio::test]
+async fn releases_of_the_folders_own_repository_are_followed_by_themselves() {
+    let dir = test_dir("releases");
+    let updates = crate::update::Updates::new(dir.clone(), "0123abc".into()).version("v1.2.0".into());
+    let st = Arc::new(AppState { updates, ..Arc::into_inner(state()).unwrap() });
+    // until the updater has said where the folder comes from, there is no source
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!((v["repo"].is_null(), v["version"].as_str()), (true, Some("v1.2.0")));
+    // then its repository (without the token in its remote) is followed by its releases, and
+    // checked at once
+    std::fs::write(dir.join("state.json"), json!({ "origin": "https://x-access-token:secret@github.com/someone/webadmin-fork.git", "origin_branch": "main" }).to_string()).unwrap();
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!(v["repo"], json!({ "url": "https://github.com/someone/webadmin-fork.git", "branch": "main" }));
+    assert_eq!(v["track"], "releases");
+    assert_eq!((v["pending"]["action"].as_str(), v["pending"]["track"].as_str()), (Some("check"), Some("releases")));
+    assert!(!std::fs::read_to_string(dir.join("config.json")).unwrap().contains("secret"));
+    // an update asks for the release's commit, the same way
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    let v = json_of(call(&st, Method::POST, "/api/update/apply", Some(json!({ "commit": "89abcdef" })), true).await).await;
+    assert_eq!((v["pending"]["action"].as_str(), v["pending"]["track"].as_str()), (Some("update"), Some("releases")));
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+
+    // turned off: the folder's repository is not taken again
+    let v = json_of(call(&st, Method::DELETE, "/api/update/repo", None, true).await).await;
+    assert!(v["repo"].is_null() && v["track"].is_null());
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert!(v["repo"].is_null() && v["pending"].is_null());
+    // a source given by hand: releases unless the branch is asked for; an unknown way is refused
+    let fork = json!({ "url": "https://github.com/someone/webadmin-fork", "branch": "dev", "track": "branch" });
+    let v = json_of(call(&st, Method::POST, "/api/update/repo", Some(fork), true).await).await;
+    assert_eq!((v["track"].as_str(), v["pending"]["track"].as_str()), (Some("branch"), Some("branch")));
+    let bad = json!({ "url": "https://github.com/someone/webadmin-fork", "branch": "dev", "track": "nightly" });
+    assert_eq!(call(&st, Method::POST, "/api/update/repo", Some(bad), true).await.status(), StatusCode::BAD_REQUEST);
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    let v = json_of(call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "https://github.com/someone/webadmin-fork", "branch": "main" })), true).await).await;
+    assert_eq!(v["track"], "releases");
+    // a source saved before there were releases keeps following its branch
+    std::fs::write(dir.join("config.json"), json!({ "url": "https://github.com/someone/webadmin-fork", "branch": "main" }).to_string()).unwrap();
+    assert_eq!(json_of(call(&st, Method::GET, "/api/update", None, true).await).await["track"], "branch");
+    // where the operator gives the source, nothing is taken by itself
+    for f in ["config.json", "off", "request.json"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    std::fs::write(dir.join("state.json"), json!({ "origin": "https://github.com/someone/webadmin-fork.git", "managedRepo": { "url": "https://github.com/op/admin", "branch": "stable" } }).to_string()).unwrap();
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert!(v["repo"].is_null() && v["pending"].is_null());
+    let v = json_of(call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "https://github.com/op/admin", "branch": "stable" })), true).await).await;
+    assert_eq!(v["track"], "branch");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn managed_update_source_preserves_working_config_and_pending_checks() {
     let dir = test_dir("managed-updates");
     let updates = crate::update::Updates::new(dir.clone(), "0123abc".into());

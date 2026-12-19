@@ -2,8 +2,12 @@
 //! its own container, so it only keeps the repository's address and leaves requests in a folder it
 //! shares with the updater (`deploy/updater.sh`, a container next to it that may drive Docker):
 //!
-//! - `config.json`, written here: `{url, branch}`, the repository to update from;
-//! - `request.json`, written here: `{id, action: check | update | rollback, commit?, url, branch, by, at}`;
+//! - `config.json`, written here: `{url, branch, track}`, the repository to update from and how to
+//!   follow it: its releases (`releases`: tags `v1.2.3`, the newest one) or every commit of the
+//!   branch (`branch`, also what a source saved before there were releases follows);
+//! - `off`, written here: someone turned the checks off, so the folder's own repository is not
+//!   taken as the source again (see `adopt_origin`);
+//! - `request.json`, written here: `{id, action: check | update | rollback, commit?, url, branch, track, by, at}`;
 //! - `state.json`, `log.txt`, `alive`, written by the updater: what the admin's folder on the
 //!   server has, what the repository has, the last job and its output, and (touched every few
 //!   seconds) that it is running.
@@ -45,6 +49,9 @@ const STALE: i64 = 10 * 60;
 /// Lines of the last job's output the page shows.
 const LOG_LINES: usize = 80;
 
+/// How a source is followed; the first is what a new source gets.
+const TRACKS: [&str; 2] = ["releases", "branch"];
+
 /// One request at a time: two admins (or a double click) must not both find the way free.
 static ASKING: Mutex<()> = Mutex::new(());
 /// Each write gets its own temporary file.
@@ -54,6 +61,9 @@ pub struct Updates {
     dir: PathBuf,
     /// The commit the running admin was built from (`WEBADMIN_COMMIT`), if it was told.
     commit: String,
+    /// Its release (`WEBADMIN_VERSION`, `git describe` of that commit: `v1.2.3`, or
+    /// `v1.2.3-4-gabcdef0` for one after it), if it was told.
+    version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -66,7 +76,13 @@ impl Updates {
     pub fn new(dir: PathBuf, commit: String) -> Self {
         // made by the admin, so that it is the admin's (the updater runs as root)
         let _ = std::fs::create_dir_all(&dir);
-        Self { dir, commit }
+        Self { dir, commit, version: String::new() }
+    }
+
+    /// The release the running admin was built from.
+    pub fn version(mut self, version: String) -> Self {
+        self.version = version;
+        self
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -75,6 +91,40 @@ impl Updates {
 
     fn repo(&self) -> Option<Repo> {
         read_json(&self.file("config.json"))
+    }
+
+    /// How the source is followed: `releases` or `branch` (a source saved before releases).
+    fn track(&self) -> &'static str {
+        let config: Value = read_json(&self.file("config.json")).unwrap_or(Value::Null);
+        if config["track"] == "releases" { "releases" } else { "branch" }
+    }
+
+    fn save_source(&self, repo: &Repo, track: &str) -> std::io::Result<()> {
+        self.write("config.json", &json!({ "url": repo.url, "branch": repo.branch, "track": track }))?;
+        match std::fs::remove_file(self.file("off")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// With no source given, the repository the admin's folder was cloned from (as the updater
+    /// found it), followed by its releases: an installation made with `git clone` hears of a new
+    /// version without anyone setting it up. Only checks: updating stays an admin's click. Not
+    /// once someone turned the checks off, and not where the operator gives the source
+    /// (`managedRepo`, which the settings offer to turn on). True when it took the source now.
+    fn adopt_origin(&self) -> bool {
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.repo().is_some() || self.file("off").exists() {
+            return false;
+        }
+        let state = self.state();
+        if Self::managed_repo(&state).is_some() {
+            return false;
+        }
+        let Some(origin) = state["origin"].as_str() else { return false };
+        let branch = state["origin_branch"].as_str().unwrap_or_default();
+        let Ok(repo) = checked_repo(&without_login(origin), branch) else { return false };
+        self.save_source(&repo, TRACKS[0]).is_ok()
     }
 
     /// A host-managed updater can advertise its allowed repository and branch.
@@ -116,9 +166,12 @@ impl Updates {
         if let Some(origin) = state["origin"].as_str() {
             state["origin"] = json!(without_login(origin));
         }
+        let repo = self.repo();
         json!({
-            "repo": self.repo(),
+            "track": repo.as_ref().map(|_| self.track()),
+            "repo": repo,
             "running": self.commit,
+            "version": self.version,
             "updater": { "alive": alive, "seen": seen, "managedRepo": Self::managed_repo(&state) },
             "pending": read_json::<Value>(&self.file("request.json")),
             "state": state,
@@ -146,7 +199,7 @@ impl Updates {
         let mut id = [0u8; 8];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "нет случайных чисел".to_owned()))?;
         let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let mut req = json!({ "id": id, "action": action, "url": repo.url, "branch": repo.branch, "by": by, "at": now_secs() });
+        let mut req = json!({ "id": id, "action": action, "url": repo.url, "branch": repo.branch, "track": self.track(), "by": by, "at": now_secs() });
         if let Some(c) = commit {
             req["commit"] = json!(c);
         }
@@ -216,9 +269,19 @@ async fn name_of(st: &Shared, who: &auth::Who) -> String {
         .unwrap_or_default()
 }
 
-/// `GET /api/update`
+/// `GET /api/update`. The first look takes the folder's own repository as the source, when
+/// there is none yet, and asks the updater to check it at once.
 pub async fn status(State(st): State<Shared>) -> Response {
-    reply(blocking(move || json_ok(&st.updates.status())).await)
+    reply(
+        blocking(move || {
+            let u = &st.updates;
+            if u.adopt_origin() {
+                let _ = u.ask("check", None, "");
+            }
+            json_ok(&u.status())
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -226,6 +289,9 @@ struct RepoIn {
     url: String,
     #[serde(default)]
     branch: String,
+    /// `releases` (the default) or `branch`.
+    #[serde(default)]
+    track: Option<String>,
 }
 
 /// `POST /api/update/repo` `{url, branch}`: the repository to update from; checked at once.
@@ -235,20 +301,28 @@ pub async fn set_repo(State(st): State<Shared>, Extension(who): Extension<auth::
         Ok(r) => r,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    let asked = match input.track.as_deref() {
+        None | Some("") => None,
+        Some(t) => match TRACKS.iter().find(|k| **k == t) {
+            Some(k) => Some(*k),
+            None => return error(StatusCode::BAD_REQUEST, "обновляться можно по релизам (releases) или по ветке (branch)"),
+        },
+    };
     let by = name_of(&st, &who).await;
     reply(
         blocking(move || {
             let u = &st.updates;
             // Reject unsupported changes before touching the current source or any request.
-            let repo = match Updates::managed_repo(&u.state()) {
+            // a source the operator gives is followed by its branch, as the operator set it up
+            let (repo, track) = match Updates::managed_repo(&u.state()) {
                 Some(source) if source.branch == repo.branch &&
-                    source.url.strip_suffix(".git").unwrap_or(&source.url) == repo.url.strip_suffix(".git").unwrap_or(&repo.url) => source,
+                    source.url.strip_suffix(".git").unwrap_or(&source.url) == repo.url.strip_suffix(".git").unwrap_or(&repo.url) => (source, "branch"),
                 Some(_) => return Err(error(StatusCode::CONFLICT,
                     "Источник обновлений WebAdmin задан на сервере. Сайты обновляются отдельно.")),
-                None => repo,
+                None => (repo, asked.unwrap_or(TRACKS[0])),
             };
-            let changed = u.repo().as_ref() != Some(&repo);
-            u.write("config.json", &json!(repo)).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось сохранить в {}: {e}", u.dir.display())))?;
+            let changed = u.repo().as_ref() != Some(&repo) || u.track() != track;
+            u.save_source(&repo, track).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось сохранить в {}: {e}", u.dir.display())))?;
             if changed {
                 // a pending request was for the old address
                 let _ = std::fs::remove_file(u.file("request.json"));
@@ -262,10 +336,14 @@ pub async fn set_repo(State(st): State<Shared>, Extension(who): Extension<auth::
     )
 }
 
-/// `DELETE /api/update/repo`: forget the repository (the admin stays as it is).
+/// `DELETE /api/update/repo`: forget the repository and stop checking (the admin stays as it
+/// is; the folder's own repository is not taken as the source again).
 pub async fn forget_repo(State(st): State<Shared>) -> Response {
     reply(blocking(move || {
         let u = &st.updates;
+        if let Err(e) = u.write("off", &json!({ "at": now_secs() })) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось сохранить в {}: {e}", u.dir.display()));
+        }
         for f in ["config.json", "request.json"] {
             let _ = std::fs::remove_file(u.file(f));
         }

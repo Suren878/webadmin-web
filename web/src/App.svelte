@@ -52,6 +52,11 @@
 			loadUpdate();
 		}
 	});
+	// the updater looks for a new version once a day: a page left open hears of it within the hour
+	onMount(() => {
+		const every = setInterval(() => app.signedIn && loadUpdate(), 3600_000);
+		return () => clearInterval(every);
+	});
 
 	// /traffic/1/pdf/… → section, server, site, rest
 	const parts = $derived(route.path.split('/').filter(Boolean));

@@ -89,6 +89,25 @@ export async function loadUpdate() {
 	}
 }
 
+/** The updater's last check is of the source given now (the address, branch and way to follow it). */
+export function updateChecked(up = app.update) {
+	const st = up?.state;
+	return !!up?.repo && st?.url === up.repo.url && st?.branch === up.repo.branch && (st?.track ?? 'branch') === (up.track ?? 'branch');
+}
+
+/**
+ * A newer version of the admin that an admin can put in now: `{commit, label, setup}` (`label`:
+ * the release, `v1.3.0`, or the commit), or null — none, not checked, or an update under way.
+ */
+export function newAdminVersion(up = app.update) {
+	const st = up?.state;
+	if (!isAdmin() || !updateChecked(up) || !up.updater?.alive || up.pending) return null;
+	if (!(st.behind > 0) || !st.latest?.commit || st.job?.phase === 'running' || st.error) return null;
+	// a release older than the one the admin is (made on another line) is not an update
+	if (st.release?.newer === false) return null;
+	return { commit: st.latest.commit, label: st.release?.tag ?? st.latest.commit.slice(0, 7), setup: st.setup ?? [] };
+}
+
 /** Who is on each site now (a short report of the last 5 minutes per site). */
 export async function loadLive() {
 	const now = Math.floor(Date.now() / 1000);

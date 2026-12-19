@@ -72,6 +72,7 @@ Tests: `cd server && cargo test` (signing in with a passkey, invitations and rol
 | `WEB_DIR`    | `web/dist`                  | the built page |
 | `UPDATE_DIR` | `update` next to `DB_PATH`  | where the admin and the updater leave each other files ([updates from git](#updates-from-git)) |
 | `WEBADMIN_COMMIT` | empty                  | the commit the admin was built from, shown in the settings (`install.sh` and the updater set it) |
+| `WEBADMIN_VERSION` | empty                | the release it is, `git describe` of that commit (`v1.2.3`, or `v1.2.3-4-gabcdef0` after it), shown in the settings (`install.sh` and the updater set it) |
 
 ## Deployment
 
@@ -102,7 +103,7 @@ How the admin reaches the internet is chosen by the script:
 
 Another path: `BASE_PATH=/admin ./install.sh pdfmx.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
 
-To update: in the settings, «WebAdmin» → «Обновить с гита» ([updates from git](#updates-from-git)), or by hand: `cd /opt/webadmin && git pull && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
+To update: the button «Обновить до vX.Y.Z» at the top of the admin when a new release is out, or the settings, «Обновления» ([updates from git](#updates-from-git)); by hand: `cd /opt/webadmin && git fetch --tags && git checkout vX.Y.Z && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
 
 Use a dedicated HTTPS subdomain if the admin shares an origin with a public site. Treat a domain change as a separate deployment:
 
@@ -122,7 +123,9 @@ The admin forgets all people and their keys, and the script prints the link for 
 
 ### Updates from git
 
-An admin pastes the link of the admin's repository (this one or a fork; https, public) and a branch in the settings, «WebAdmin». The admin shows the version running, what the repository has that it has not (the commits), and the button «Обновить с гита» (Update from git); it looks again once a day and the bell tells when there is a new version.
+The admin follows the repository it was cloned from (the folder's `origin`, when it is an https address) by its releases, with nobody setting it up: once a day the updater looks for a newer release, and when there is one, admins see the button «Обновить до vX.Y.Z» (Update to vX.Y.Z) at the top of every page and in the bell. The settings, «Обновления», show the version running, the release's notes and the commits it brings. It only checks by itself: updating is always an admin's click.
+
+In the same place an admin can give another repository (a fork; https, public) and choose what counts as a new version: **releases** (tags `vMAJOR.MINOR.PATCH`, the highest by its numbers; pre-releases such as `v1.3.0-rc.1` are not offered) or **a branch** (every new commit, for those who develop the admin; a source saved before there were releases keeps following its branch). «Отключить» turns the checks off for good: the folder's repository is not taken again until someone gives a source.
 
 On managed installations the operator can supply `managedRepo` in the updater’s `state.json` with the HTTPS `url` and `branch` for WebAdmin. The settings then offer to enable, restore or disable checks for that source. The API rejects other repositories before changing the saved configuration. The updater must independently enforce the allowed source. Site deployments are separate.
 
@@ -135,6 +138,10 @@ The work is done by the updater (`deploy/updater.sh`), a small container next to
 A version that changes the installation's own files (`docker-compose.yml`, `install.sh`, `deploy/…`) is marked on the page: after updating, run `./install.sh` on the server. The first time, the updater itself comes with `git pull && ./install.sh`.
 
 The updater drives Docker through its socket, which is as much as root on the server can do, and it runs whatever the repository's branch holds: only admins set the link, and only a repository you trust belongs there. `UPDATER=off ./install.sh` takes the updater away (it stays off: `.env` keeps `UPDATER=off`); the settings then only show the version.
+
+### Releases
+
+A release is an annotated tag `vMAJOR.MINOR.PATCH` on a commit of `main`; its message is the notes the admins see. `deploy/release.sh 1.3.0` makes one (the notes: the commits since the last release, to edit; `-m "…"` gives them) and refuses a version that is not after the last one; then `git push origin v1.3.0` publishes it. A tag made on GitHub's Releases page works too, but the admin shows the tag's message, not the text written on that page.
 
 ## Site releases from Git
 

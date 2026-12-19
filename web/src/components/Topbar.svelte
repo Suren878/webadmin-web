@@ -2,9 +2,10 @@
 	// The bar above the sheet, on the window's base: the menu button and where one is on the left;
 	// on the right, buttons that open pop-ups (the menu on the left is for moving between pages):
 	// the search, notifications, settings (the theme, and the way to all settings), the profile.
+	// For admins, a new version of the admin brings a button that puts it in.
 	import { SECTIONS } from '../lib/sections.js';
 	import { saved } from '../lib/saved.js';
-	import { app, allSites, setTheme, isAdmin, ROLE, untranslated } from '../lib/state.svelte.js';
+	import { app, allSites, setTheme, isAdmin, ROLE, untranslated, newAdminVersion, updateChecked, toast } from '../lib/state.svelte.js';
 	import { route, go, query, to } from '../lib/router.svelte.js';
 	import { api } from '../lib/api.js';
 	import { ago, plural, langName } from '../lib/format.js';
@@ -103,9 +104,10 @@
 		}
 		// a new version of the admin in its repository, or an update that failed
 		const up = app.update;
-		const st = up?.repo && up.state?.url === up.repo.url ? up.state : null;
-		if (st?.behind > 0 && st.job?.phase !== 'running') {
-			out.push({ id: `update:${st.latest?.commit}`, kind: '', icon: I.upload, text: 'Новая версия админки', sub: `${st.behind} ${plural(st.behind, 'изменение', 'изменения', 'изменений')} в ${up.repo.branch}`, href: '/settings#updates' });
+		const st = updateChecked(up) ? up.state : null;
+		if (st?.behind > 0 && st.job?.phase !== 'running' && !st.error && st.release?.newer !== false) {
+			const changes = `${st.behind} ${plural(st.behind, 'изменение', 'изменения', 'изменений')}`;
+			out.push({ id: `update:${st.latest?.commit}`, kind: '', icon: I.upload, text: st.release ? `Вышла версия админки ${st.release.tag}` : 'Новая версия админки', sub: st.release ? changes : `${changes} в ${up.repo.branch}`, href: '/settings#updates' });
 		}
 		if (st?.job?.phase === 'failed') out.push({ id: `update-failed:${st.job.id}`, kind: 'danger', icon: I.upload, text: 'Обновление админки не удалось', sub: 'подробности в настройках', href: '/settings#updates' });
 		for (const s of sites) {
@@ -164,6 +166,26 @@
 		go(href);
 	}
 
+	// ---------------------------------------------------------------- a new version
+	const fresh = $derived(newAdminVersion());
+	let updating = $state(false);
+	async function updateNow() {
+		const v = fresh;
+		if (!v) return;
+		const setup = v.setup.length ? `\n\nЭта версия меняет файлы установки (${v.setup.join(', ')}): после обновления выполните на сервере ./install.sh.` : '';
+		if (!confirm(`Обновить админку до ${v.label}?\n\nОна пересоберётся и перезапустится — это несколько минут. После перезапуска нужно будет войти снова.${setup}`)) return;
+		updating = true;
+		try {
+			app.update = await api('/update/apply', { method: 'POST', body: { commit: v.commit } });
+			// the settings show how it goes
+			go('/settings#updates');
+		} catch (e) {
+			toast(e.message, 'error');
+		} finally {
+			updating = false;
+		}
+	}
+
 	const who = $derived(app.auth?.person || '');
 	const initials = $derived(
 		(who || app.auth?.key || 'А')
@@ -202,6 +224,11 @@
 	</div>
 
 	<div class="actions">
+		{#if fresh}
+			<button class="update" disabled={updating} onclick={updateNow} title="Вышла новая версия админки: {fresh.label}. Обновить сейчас">
+				<Icon d={I.upload} size={15} /><span class="update-text">Обновить <span class="update-to">до {fresh.label}</span></span>
+			</button>
+		{/if}
 		<button class="ic find" class:active={searching} onclick={openSearch} aria-label="Поиск (⌘K)" title="Поиск (⌘K)"><Icon d={I.search} size={20} /></button>
 		<div class="pop-wrap">
 			<button class="ic" class:active={menu === 'notes'} onclick={() => toggle('notes')} aria-label="Уведомления" aria-expanded={menu === 'notes'} title="Уведомления">
@@ -272,6 +299,36 @@
 		height: 62px;
 		padding: 0 14px 0 6px;
 		color: var(--text);
+	}
+	.update {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 32px;
+		padding: 0 12px;
+		margin-right: 6px;
+		border: 0;
+		border-radius: 999px;
+		background: linear-gradient(135deg, var(--accent), var(--accent-2));
+		color: #fff;
+		box-shadow: 0 6px 18px -6px var(--accent-glow);
+		font: inherit;
+		font-size: 13px;
+		font-weight: 600;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.update:hover {
+		filter: brightness(1.08);
+	}
+	.update:disabled {
+		opacity: 0.6;
+		cursor: default;
+	}
+	@media (max-width: 640px) {
+		.update-to {
+			display: none;
+		}
 	}
 	.ic {
 		position: relative;

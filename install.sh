@@ -109,9 +109,10 @@ fi
 
 # ---- build and start ---------------------------------------------------------------------------
 say "Building and starting (a few minutes the first time)…"
-# the version, shown in the settings
+# the version, shown in the settings: the commit and the release it is (or comes after)
 WEBADMIN_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
-export WEBADMIN_COMMIT
+WEBADMIN_VERSION="$(git describe --tags --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+export WEBADMIN_COMMIT WEBADMIN_VERSION
 docker compose up -d --build --remove-orphans
 [ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)"
 

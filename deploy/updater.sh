@@ -5,12 +5,17 @@
 # path), the admin's data volume and the Docker socket. The admin and it talk through files in
 # UPDATE_DIR:
 #
-#   config.json   from the admin: {"url", "branch"}, the repository to update from
-#   request.json  from the admin: {"id", "action": check | update | rollback, "commit", "url", "branch"}
-#   state.json    from here: the folder's commit, the repository's newest one and what is between,
-#                 the last job
+#   config.json   from the admin: {"url", "branch", "track"}, the repository to update from and
+#                 how: its releases ("releases": the highest tag vMAJOR.MINOR.PATCH) or the
+#                 newest commit of the branch ("branch", also when "track" is not there)
+#   request.json  from the admin: {"id", "action": check | update | rollback, "commit", "url", "branch", "track"}
+#   state.json    from here: the folder's commit, the repository's newest release or commit and
+#                 what is between, the last job
 #   log.txt       from here: the output of the last job
 #   alive         touched here every few seconds: the admin shows whether the updater runs
+#
+# A release is a tag like v1.2.3 (pre-releases such as v1.3.0-rc.1 are not offered); its message
+# is what the page shows as the release's notes.
 #
 # An update moves the folder to the commit the page showed (the folder must have no changes of
 # its own), rebuilds the admin's image and restarts its container. When the build fails, or the
@@ -47,6 +52,9 @@ put() {
 	shift
 	jq "$@" "$filter" "$state" >"$state.tmp" && mv "$state.tmp" "$state"
 }
+# the release a commit is, or comes after: v1.2.3, v1.2.3-4-gabcdef0, or nothing
+version_of() { g describe --tags --match 'v[0-9]*' "$1" 2>/dev/null; }
+
 # a commit as {commit, subject, date}, or null
 commit_json() {
 	local out
@@ -69,8 +77,8 @@ own() {
 # what the folder has now, and where it came from (a suggestion for the page; a login or token in
 # the remote's address stays out of it)
 remember_head() {
-	put '.head = $h | .origin = $o | .origin_branch = $b' \
-		--argjson h "$(commit_json HEAD)" \
+	put '.head = ($h | if . then . + {version: (if $v == "" then null else $v end)} else . end) | .origin = $o | .origin_branch = $b' \
+		--argjson h "$(commit_json HEAD)" --arg v "$(version_of HEAD)" \
 		--arg o "$(g remote get-url origin 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#')" \
 		--arg b "$(g symbolic-ref --short -q HEAD)"
 }
@@ -83,6 +91,52 @@ fetch() {
 		why="${out:-git fetch failed}"
 		return 1
 	fi
+}
+
+# the repository's newest release: its tag in $tag and in the folder's tags, its commit in
+# refs/webadmin/latest; on failure the reason is in $why
+fetch_release() {
+	why="" tag=""
+	local out
+	case "$1" in -*)
+		why="not a repository address: $1"
+		return 1
+		;;
+	esac
+	if ! out="$(timeout 60 git -C "$REPO" ls-remote --tags --refs "$1" 2>&1)"; then
+		why="${out:-git ls-remote failed}"
+		return 1
+	fi
+	# vMAJOR.MINOR.PATCH only, the highest by its numbers (v1.10.0 after v1.9.0)
+	tag="$(printf '%s\n' "$out" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' |
+		sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)"
+	if [ -z "$tag" ]; then
+		why="the repository has no releases yet (tags like v1.2.3)"
+		return 1
+	fi
+	tag="v$tag"
+	if ! out="$(timeout 180 git -C "$REPO" fetch --no-tags --quiet -- "$1" "+refs/tags/$tag:refs/tags/$tag" 2>&1)"; then
+		why="${out:-git fetch failed}"
+		return 1
+	fi
+	g update-ref refs/webadmin/latest "$(g rev-parse "refs/tags/$tag^{commit}")"
+}
+
+# whether release $1 (1.2.3) comes after the release the folder is, or after (a folder on a
+# commit past a newer release is not offered an older one made on another line)
+after_ours() {
+	local ours
+	ours="$(g describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD 2>/dev/null)" || return 0
+	ours="${ours#v}"
+	[ "$ours" != "$1" ] && [ "$(printf '%s\n%s\n' "$ours" "$1" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)" = "$1" ]
+}
+
+# after a check or an update: whether the release found comes after the folder's
+mark_newer() {
+	local t
+	t="$(jq -r '.release.tag // empty' "$state")"
+	[ -n "$t" ] || return 0
+	put '.release.newer = $w' --argjson w "$(after_ours "${t#v}" && echo true || echo false)"
 }
 
 # the folder against refs/webadmin/latest: how far behind (and ahead), the commits between, and
@@ -99,23 +153,36 @@ compare() {
 }
 
 check() {
-	local url="$1" branch="$2"
-	say "check $url ($branch)"
-	put '.url = $u | .branch = $b | .checked = $t | .checking = true' --arg u "$url" --arg b "$branch" --argjson t "$(now)"
-	if fetch "$url" "$branch"; then
-		compare
-		put '.error = null | .checking = false'
-		say "the folder is $(jq -r .behind "$state") commit(s) behind"
+	local url="$1" branch="$2" track="$3"
+	put '.url = $u | .branch = $b | .track = $k | .checked = $t | .checking = true' \
+		--arg u "$url" --arg b "$branch" --arg k "$track" --argjson t "$(now)"
+	if [ "$track" = releases ]; then
+		say "check the releases of $url"
+		if fetch_release "$url"; then
+			compare
+			put '.release = {tag: $g, notes: $n} | .error = null | .checking = false' \
+				--arg g "$tag" --arg n "$(g for-each-ref --format='%(contents)' "refs/tags/$tag" | head -c 4000)"
+			mark_newer
+			say "the newest release is $tag; the folder is $(jq -r .behind "$state") commit(s) behind"
+			return
+		fi
 	else
-		put 'del(.latest, .behind, .ahead, .commits, .setup) | .error = $e | .checking = false' --arg e "$why"
-		say "check failed: $why"
+		say "check $url ($branch)"
+		if fetch "$url" "$branch"; then
+			compare
+			put 'del(.release) | .error = null | .checking = false'
+			say "the folder is $(jq -r .behind "$state") commit(s) behind"
+			return
+		fi
 	fi
+	put 'del(.latest, .behind, .ahead, .commits, .setup, .release) | .error = $e | .checking = false' --arg e "$why"
+	say "check failed: $why"
 }
 
 # rebuild and restart the admin from the folder as it is now
 deploy() {
 	say "build $(g rev-parse --short HEAD) and restart $SERVICE"
-	(cd "$REPO" && WEBADMIN_COMMIT="$(g rev-parse HEAD)" docker compose up -d --build --no-deps "$SERVICE") >>"$LOG" 2>&1
+	(cd "$REPO" && WEBADMIN_COMMIT="$(g rev-parse HEAD)" WEBADMIN_VERSION="$(version_of HEAD)" docker compose up -d --build --no-deps "$SERVICE") >>"$LOG" 2>&1
 }
 
 healthy() {
@@ -138,7 +205,7 @@ finish() {
 }
 
 update() {
-	local id="$1" action="$2" target="$3" url="$4" branch="$5" from dirty
+	local id="$1" action="$2" target="$3" url="$4" branch="$5" track="$6" from dirty
 	from="$(g rev-parse HEAD)"
 	put '.job = {id: $i, action: $a, phase: "running", started: $t, from: $f, to: $to, by: $by}' \
 		--arg i "$id" --arg a "$action" --argjson t "$(now)" --arg f "$from" --arg to "$target" --arg by "$by"
@@ -153,7 +220,7 @@ update() {
 	say "$action: $(g rev-parse --short "$from") → ${target:0:12}"
 	# the commit was fetched by the check that showed it; else fetch now
 	if ! g cat-file -e "$target^{commit}" 2>/dev/null; then
-		fetch "$url" "$branch" || {
+		if [ "$track" = releases ]; then fetch_release "$url"; else fetch "$url" "$branch"; fi || {
 			finish fetch "$why"
 			return
 		}
@@ -194,7 +261,7 @@ update() {
 round() {
 	touch "$DIR/alive"
 	if [ -s "$DIR/request.json" ]; then
-		local req id action commit url branch
+		local req id action commit url branch track
 		req="$(cat "$DIR/request.json")"
 		rm -f "$DIR/request.json"
 		id="$(jq -r '.id // ""' <<<"$req")"
@@ -202,22 +269,23 @@ round() {
 		commit="$(jq -r '.commit // ""' <<<"$req")"
 		url="$(jq -r '.url // ""' <<<"$req")"
 		branch="$(jq -r '.branch // "main"' <<<"$req")"
+		track="$(jq -r '.track // "branch"' <<<"$req")"
 		by="$(jq -r '.by // ""' <<<"$req")"
 		case "$action" in
-		check) check "$url" "$branch" ;;
+		check) check "$url" "$branch" "$track" ;;
 		update | rollback)
 			# the log is the job's own
 			: >"$LOG"
-			update "$id" "$action" "$commit" "$url" "$branch"
+			update "$id" "$action" "$commit" "$url" "$branch" "$track"
 			remember_head
-			g rev-parse -q --verify refs/webadmin/latest >/dev/null && compare
+			g rev-parse -q --verify refs/webadmin/latest >/dev/null && compare && mark_newer
 			# this script may have changed with the folder: the next round runs the new one
 			[ "${1:-}" = once ] || exec "$self"
 			;;
 		*) say "unknown request: $req" ;;
 		esac
 	elif [ -s "$DIR/config.json" ] && [ $(($(now) - $(jq -r '.checked // 0' "$state"))) -ge "$EVERY" ]; then
-		check "$(jq -r .url "$DIR/config.json")" "$(jq -r '.branch // "main"' "$DIR/config.json")"
+		check "$(jq -r .url "$DIR/config.json")" "$(jq -r '.branch // "main"' "$DIR/config.json")" "$(jq -r '.track // "branch"' "$DIR/config.json")"
 	fi
 }
 

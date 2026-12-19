@@ -72,6 +72,8 @@ struct Config {
     update_dir: PathBuf,
     /// The commit this admin was built from (`WEBADMIN_COMMIT`, set by install.sh and the updater)
     commit: String,
+    /// Its release (`WEBADMIN_VERSION`: `git describe` of that commit, set by install.sh and the updater)
+    version: String,
 }
 
 fn var(key: &str) -> Option<String> {
@@ -93,6 +95,7 @@ impl Config {
             search_path: var("SEARCH_DB").map_or_else(|| db_path.with_file_name("search.sqlite"), PathBuf::from),
             update_dir: var("UPDATE_DIR").map_or_else(|| db_path.with_file_name("update"), PathBuf::from),
             commit: var("WEBADMIN_COMMIT").unwrap_or_default(),
+            version: var("WEBADMIN_VERSION").unwrap_or_default(),
             db_path,
             web_dir: var("WEB_DIR").map_or_else(|| here("web/dist", "../web/dist"), PathBuf::from),
             admin_host: var("ADMIN_HOST").map(|h| h.trim_end_matches('/').trim_start_matches("https://").to_ascii_lowercase()),
@@ -184,7 +187,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(search, gsc::google::API),
         web_dir: cfg.web_dir.clone(),
-        updates: update::Updates::new(cfg.update_dir.clone(), cfg.commit.clone()),
+        updates: update::Updates::new(cfg.update_dir.clone(), cfg.commit.clone()).version(cfg.version.clone()),
     });
     if env::args().nth(1).as_deref() == Some("refresh-inventory") {
         let site = env::args().nth(2).ok_or("usage: webadmin refresh-inventory SERVER/SITE [PATH ...]")?;
