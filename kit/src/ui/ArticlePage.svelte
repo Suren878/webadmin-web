@@ -10,6 +10,7 @@
 	import { ICONS, iconHtml } from './icons.js';
 	import { val, raw, when, each, cut, esc, fillHtml, enhanceShell } from '../shell.js';
 	import { useI18n } from '../i18n.js';
+	import { person } from '../site.js';
 
 	const TOOLS_SHOWN = 6;
 
@@ -36,6 +37,11 @@
 	const shownTools = $derived((tools?.items ?? []).filter((x) => x.id !== own).slice(0, TOOLS_SHOWN));
 
 	const go = `<a class="btn btn-primary" href="#tool" data-go>${esc(cta.button)}</a>`;
+	// who wrote it, when the site names a person (site.config.js `author`), linked to their page
+	const author = person();
+	const by = author
+		? `<span class="post-author">${iconHtml(ICONS.user, 15, 1.8)}${author.url ? `<a class="link-quiet" href="${esc(author.url)}" rel="author">${esc(author.name)}</a>` : esc(author.name)}</span>`
+		: '';
 	const checks = (cta.badges ?? []).map((b) => `<li>${iconHtml(ICONS.check, 14, 2.4)}${esc(b)}</li>`).join('');
 
 	const post = [
@@ -44,7 +50,7 @@
 		when('draft', '<p class="draft-badge">Draft</p>'),
 		`<h1 class="h1 post-title">${val('h1')}</h1>`,
 		when('lead', `<p class="lead post-lead">${val('lead')}</p>`),
-		`<p class="byline post-meta"><span>${iconHtml(ICONS.calendar, 15, 1.8)}${fillHtml(t('articles.updated'), 'date', `<time datetime="${val('updated')}" data-format>${val('updated')}</time>`)}</span><span>${iconHtml(ICONS.clock, 15, 1.8)}${fillHtml(t('articles.readTime'), 'n', val('minutes'))}</span></p>`,
+		`<p class="byline post-meta">${by}<span>${iconHtml(ICONS.calendar, 15, 1.8)}${fillHtml(t('articles.updated'), 'date', `<time datetime="${val('updated')}" data-format>${val('updated')}</time>`)}</span><span>${iconHtml(ICONS.clock, 15, 1.8)}${fillHtml(t('articles.readTime'), 'n', val('minutes'))}</span></p>`,
 		// the tool goes where the text says {{tool}}, else right after the lead
 		cut('tool-slot', `<section class="tool-slot" id="tool" aria-label="${esc(t('articles.toolTitle'))}" data-tool="${val('tool')}"></section>`),
 		`<div class="prose post-body">${raw('body')}</div>`,

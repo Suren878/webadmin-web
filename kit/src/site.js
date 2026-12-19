@@ -18,3 +18,22 @@ export function articleType() {
  * `ogImage` ('/og.jpg', or '/og/{lang}.png' for one per language); null when it has none.
  */
 export const ogImage = (lang) => (SITE.ogImage ? `${SITE.origin}${SITE.ogImage.replace('{lang}', lang)}` : null);
+
+/**
+ * The person who writes the site's articles: `author` in its site.config.js, a name alone or
+ * `{ name, url, description, image, sameAs }` — `url` their page (`https://…`, or one the site
+ * builds, `/about/`: the byline links to it, so a missing one fails the build like any broken link),
+ * `description` who they are (one text, or `{ en, ru, … }`), `image` their photo, `sameAs` their
+ * profiles elsewhere. The article pages show the name under the title, and their structured data
+ * name the person as the author instead of the site; `reviewer`, of the same shape, is who checks
+ * the texts (`reviewedBy`). Null when the site names no one: the site is the author.
+ * @param {'author' | 'reviewer'} [role]
+ * @returns {{ name: string, url: string } | null}
+ */
+export function person(role = 'author') {
+	const p = SITE[role];
+	const name = String((typeof p === 'string' ? p : p?.name) ?? '').trim();
+	if (!name) return null;
+	const url = String((typeof p === 'object' && p?.url) || '').trim();
+	return { name, url: /^(\/(?!\/)|https?:\/\/)/.test(url) ? url : '' };
+}

@@ -114,10 +114,10 @@ async function importDir() {
 			const t = textOf(meta, body);
 			const date = String(meta.date ?? today());
 			// the SEO checks of the source and of every translation, before anything is written
-			let errors = report(`${def}/${type}/${file}`, checkArticle(t, { slug, source: true, origin, image }));
+			let errors = report(`${def}/${type}/${file}`, checkArticle(t, { slug, source: true, origin, image, tool: meta.tool }));
 			for (const lang of langs) {
 				const tf = path.join(dir, lang, type, file);
-				if (fs.existsSync(tf)) errors += report(`${lang}/${type}/${file}`, checkArticle(textOf(...Object.values(splitFrontmatter(fs.readFileSync(tf, 'utf8'), YAML))), { origin, image }));
+				if (fs.existsSync(tf)) errors += report(`${lang}/${type}/${file}`, checkArticle(textOf(...Object.values(splitFrontmatter(fs.readFileSync(tf, 'utf8'), YAML))), { origin, image, tool: meta.tool }));
 			}
 			if (errors && !flag('force')) {
 				console.log(`✗ ${site.id} ${type}/${slug}: ${errors} error(s), not imported (fix them, or --force)`);
@@ -176,13 +176,13 @@ async function check() {
 		const image = imageInfo(site);
 		const rows = db
 			.prepare(
-				`SELECT a.type, a.slug, a.status, t.lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords
+				`SELECT a.type, a.slug, a.status, a.tool, t.lang, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords
 				FROM articles a JOIN texts t ON t.article_id = a.id WHERE a.site = ? ORDER BY a.type, a.slug, t.lang`
 			)
 			.all(site.id)
 			.filter((r) => !only || r.lang === only);
 		for (const r of rows) {
-			const issues = checkArticle(r, { slug: r.slug, source: r.lang === site.defaultLang, origin: site.config.origin, image });
+			const issues = checkArticle(r, { slug: r.slug, source: r.lang === site.defaultLang, origin: site.config.origin, image, tool: r.tool });
 			texts++;
 			errors += report(`${site.id} ${r.lang}/${r.type}/${r.slug}${r.status === 'draft' ? ' (draft)' : ''}`, issues, { errorsOnly: flag('errors') });
 			warnings += issues.filter((i) => i.level === 'warning').length;

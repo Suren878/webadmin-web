@@ -5,6 +5,9 @@
   "type": "module",
   "license": "AGPL-3.0-or-later",
   "description": "The kit of the WebAdmin platform for building sites: languages, content, SEO, translation, the visit counter's door",
+  "scripts": {
+    "test": "node --test"
+  },
   "bin": {
     "site-translate": "scripts/translate.mjs",
     "site-articles": "scripts/articles.mjs",

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import planner
+import reviewers
 import strategy as s
 
 
@@ -158,6 +159,45 @@ class StrategyTests(unittest.TestCase):
             self.data["pages"]["/tips/live/"] = {}
             with patch("reviewers.invoke", return_value=dict(draft, **change)), self.assertRaises(ValueError):
                 s.compose(self.cfg, tasks[0], self.data)
+
+    def test_writer_and_proofreader_get_the_facts_and_a_contradiction_rejects_the_draft(self):
+        _, tasks = self.queue(self.queue()[0], self.edits)
+        self.cfg["profile"]["facts"] = ["Files up to 200 MB", "Nothing is uploaded", 7, "  "]
+        draft = {"slug": "valid-path", "description": "About a file", "h1": "Portrait", "lead": "Look", "body": "word " * 100, "faq": []}
+        for verdict, error in (
+            ({"accept": True, "contradictions": []}, None),
+            # one contradiction named is a rejection, even with accept=true
+            ({"accept": True, "contradictions": ["The text says 500 MB; the facts say up to 200 MB"]}, "contradicts"),
+            ({"accept": False, "contradictions": []}, "review failed"),
+        ):
+            with self.subTest(verdict=verdict), patch("reviewers.invoke", side_effect=[draft, verdict]) as invoke:
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        s.compose(self.cfg, tasks[0], self.data)
+                else:
+                    self.assertEqual(s.compose(self.cfg, tasks[0], self.data)["slug"], "valid-path")
+                (writer, wctx), wkw = invoke.call_args_list[0]
+                (proof, pctx), pkw = invoke.call_args_list[1]
+                self.assertEqual((writer, proof), ("writer", "proofreader"))
+                # the facts on their own, once: only the strings, not again in the profile
+                facts = ["Files up to 200 MB", "Nothing is uploaded"]
+                self.assertEqual((wctx["facts"], pctx["facts"]), (facts, facts))
+                self.assertNotIn("facts", wctx["profile"])
+                self.assertEqual(pctx["draft"], draft)
+                self.assertIn("facts", wkw["instructions"])
+                self.assertIn("contradictions", pkw["instructions"])
+                self.assertIn("accept=false", pkw["instructions"])
+                self.assertEqual(pkw["schema"]["required"], ["accept", "contradictions"])
+
+    def test_facts_from_a_list_or_lines(self):
+        self.assertEqual(reviewers.facts({"facts": " A \n\nB\n"}), ["A", "B"])
+        self.assertEqual(reviewers.facts({"facts": ["A", None, "", "B"]}), ["A", "B"])
+        self.assertEqual(reviewers.facts({"facts": {"a": 1}}), [])
+        self.assertEqual(reviewers.facts(None), [])
+        with patch("reviewers.invoke", return_value={"accept": True}) as invoke:
+            # an answer without the list is no contradiction; facts are taken from the profile when not given
+            self.assertEqual(reviewers.proofread({"profile": {"facts": "X"}}, {"body": "b"}), {"accept": True, "contradictions": []})
+            self.assertEqual(invoke.call_args.args[1]["facts"], ["X"])
 
     def test_model_cannot_choose_foreign_pages_or_invent_numbers(self):
         self.data["titles"] = {"/tips/a/": "A"}

@@ -19,7 +19,7 @@ use crate::{
     AppState,
     db::{self, Article},
     imagesize,
-    manifest::{Language, Manifest, Route, shell_path},
+    manifest::{Language, Manifest, Person, Route, shell_path},
     markdown::{self, Ctx, LinkRef, TOOL_MARKER},
     sites::Site,
     template::{Vars, escape, vars},
@@ -200,6 +200,7 @@ enum Want {
 pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &str) -> Answer {
     let site = &st.sites[site_idx];
     if path == "/_api/search" {
+        crate::schedule::catch_up(st);
         return crate::search::answer(st, site_idx, m, query);
     }
     // the address alone says whether the DB is needed: the build's own files (most requests)
@@ -222,6 +223,9 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &
             Some(Route::Article { lang, kind, slug, canonical }) => Want::Article { lang, kind, slug, canonical },
         }
     };
+    // a scheduled article whose time has come is out before anything is read (after the address
+    // is known: the build's files and redirects do not wait for this either)
+    crate::schedule::catch_up(st);
     let (shelf, key) = match want {
         Want::Articles => (Shelf::Api, format!("{site_idx}\0{path}?{query}")),
         _ => (Shelf::Pages, format!("{site_idx}\0{path}")),
@@ -410,10 +414,16 @@ fn render_article(
     {
         images.push(m.absolute(src));
     }
+    // the person who writes the site's articles, else the site itself; and who checked them
+    let author = m.author.as_ref().map_or_else(|| org.clone(), |p| person_ld(m, p, lang));
+    let mut page = serde_json::json!({ "@type": "WebPage", "@id": url });
+    if let Some(r) = &m.reviewer {
+        page["reviewedBy"] = person_ld(m, r, lang);
+    }
     let mut posting = serde_json::json!({
         "@type": "BlogPosting", "headline": text.h1, "name": title, "description": text.description,
         "datePublished": date, "dateModified": text.updated, "inLanguage": language.hreflang(),
-        "url": url, "mainEntityOfPage": { "@type": "WebPage", "@id": url }, "author": org, "publisher": org,
+        "url": url, "mainEntityOfPage": page, "author": author, "publisher": org,
         "wordCount": body.words.round() as u64,
     });
     if !images.is_empty() {
@@ -546,6 +556,25 @@ fn og_image(head: &mut String, url: &str, alt: &str, size: Option<(u32, u32)>) {
     if let Some((w, h)) = size {
         let _ = write!(head, "<meta property=\"og:image:width\" content=\"{w}\">\n<meta property=\"og:image:height\" content=\"{h}\">\n");
     }
+}
+
+/// A person in structured data: the name, their page, who they are in the page's language (else
+/// the site's), their photo and their profiles elsewhere.
+fn person_ld(m: &Manifest, p: &Person, lang: &str) -> serde_json::Value {
+    let mut v = serde_json::json!({ "@type": "Person", "name": p.name });
+    if !p.url.is_empty() {
+        v["url"] = m.absolute(&p.url).into();
+    }
+    if let Some(d) = p.description(lang, &m.default_lang) {
+        v["description"] = d.into();
+    }
+    if !p.image.is_empty() {
+        v["image"] = m.absolute(&p.image).into();
+    }
+    if !p.same_as.is_empty() {
+        v["sameAs"] = p.same_as.clone().into();
+    }
+    v
 }
 
 /// JSON-LD with `<`, `>` and `&` escaped so the text cannot close the script element.

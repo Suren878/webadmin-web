@@ -3,7 +3,7 @@
 	import { api, serverApi } from '../../lib/api.js';
 	import { planPath } from '../../lib/editorial.js';
 	import { langName } from '../../lib/format.js';
-	import { go, to } from '../../lib/router.svelte.js';
+	import { to } from '../../lib/router.svelte.js';
 	import { isAdmin, toast } from '../../lib/state.svelte.js';
 	import { checkArticle, describe } from '../../../../kit/src/seo-lint.js';
 
@@ -17,8 +17,13 @@
 		day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'shortOffset'
 	});
 	const status = {
-		scheduled: 'В плане', due: 'Пора проверить', published: 'Опубликовано',
-		changed: 'Версия изменилась', different: 'На сайте другая версия', missing: 'Статья не найдена', unavailable: 'Нет ответа с сайта'
+		scheduled: 'Запланирована', due: 'Ждёт публикации', published: 'Опубликовано', unscheduled: 'Снята на сайте',
+		changed: 'Текст изменился', different: 'На сайте другая версия', missing: 'Статья не найдена', unavailable: 'Нет ответа с сайта'
+	};
+	const hint = {
+		due: 'Время вышло, а сайт её ещё не опубликовал. Проверьте, что сервер сайта работает.',
+		changed: 'Текст изменился после проверки, поэтому сайт её не опубликует. Отмените дату и проверьте новую версию.',
+		unscheduled: 'На сайте статья снова черновик и сама не выйдет. Отмените дату и поставьте новую.'
 	};
 
 	let queue = $state.raw(null);
@@ -44,7 +49,8 @@
 	const text = $derived(review?.texts[lang]);
 	const issues = $derived(review ? Object.entries(review.texts).flatMap(([code, t]) =>
 		checkArticle({ ...t, faq: t.faq_items }, {
-			slug: review.slug, source: code === review.source, origin: site.manifest?.origin
+			slug: review.slug, source: code === review.source, origin: site.manifest?.origin,
+			tool: review.tool, tools: site.manifest ? Object.keys(site.manifest.tools ?? {}) : undefined
 		}).map((i) => ({ ...i, codeLang: code }))) : []);
 	const errors = $derived(issues.filter((i) => i.level === 'error'));
 	const ready = $derived(approved && at && at * 1000 > now && !errors.length);
@@ -100,18 +106,12 @@
 		});
 	}
 
-	function inspect(id, open = false) {
+	function inspect(id) {
 		run(async (signal) => {
 			const data = await api(`${path}?article=${id}`, { signal });
 			if (signal.aborted) return;
 			if (data.article !== id || data.source !== site.manifest?.defaultLang) throw new Error('Проект изменился. Обновите страницу.');
-			if (data.revision !== queue.revision || (open && (!data.at || data.version !== review.version))) {
-				throw new Error('Очередь изменилась. Обновите список.');
-			}
-			if (open && !errors.length) {
-				go(`/articles/${site.key}/${id}`);
-				return;
-			}
+			if (data.revision !== queue.revision) throw new Error('Очередь изменилась. Обновите список.');
 			clearReview();
 			lang = data.source;
 			review = data;
@@ -123,7 +123,7 @@
 			await api(path, { method: 'POST', body: { ...body, revision: queue.revision }, signal });
 			if (signal.aborted) return;
 			const adding = body.action === 'schedule';
-			toast(adding ? 'Дата сохранена. Выпуск подтвердите в редакторе.' : 'Статья убрана из очереди');
+			toast(adding ? 'Запланировано: сайт опубликует статью сам' : 'Статья убрана из очереди');
 			clearReview();
 			const page = adding ? 1 : queue.page;
 			queue = null;
@@ -151,7 +151,7 @@
 			</div>
 		</header>
 		<div class="panel-body">
-			<p class="muted">В указанное время статья получит отметку «Пора проверить». Для публикации откройте редактор и подтвердите выпуск вручную. Время указано для {zone}.</p>
+			<p class="muted">В указанное время сервер сайта сам опубликует статью и сообщит о ней поисковикам через IndexNow. Выйдет именно проверенная версия: если до даты сохранить правку текста или адреса, публикация отменится. Время указано для {zone}.</p>
 			{#if busy}<span class="spinner" role="status" aria-label="Загрузка"></span>{/if}
 			{#if error}<div class="error-box" role="alert">{error}</div>{/if}
 			{#if review}
@@ -192,7 +192,8 @@
 				{:else if review.at}
 					<div class="line">
 						<b>{format.format(review.at * 1000)}</b>
-						<button class="btn primary" disabled={busy} onclick={() => inspect(review.article, true)}>Продолжить в редакторе</button>
+						<span class="muted">Сайт опубликует её сам.</span>
+						<a class="link" href={to(`/articles/${site.key}/${review.article}`)}>Открыть в редакторе</a>
 					</div>
 				{:else}
 					<div class="line">
@@ -210,7 +211,7 @@
 						<input type="checkbox" bind:checked={approved} disabled={busy || !at || at * 1000 <= now} />
 						Текст проверен. Одобряю эту версию для выпуска.
 					</label>
-					<button class="btn primary" disabled={busy || !ready} onclick={schedule}>Добавить в очередь</button>
+					<button class="btn primary" disabled={busy || !ready} onclick={schedule}>Запланировать публикацию</button>
 				{/if}
 			{:else if drafts}
 				{#each drafts.items as draft (draft.id)}
@@ -230,13 +231,13 @@
 							<b>{row.title || 'Статья №' + row.article}</b>
 							<div class="line meta">
 								<time class="num" datetime={new Date(row.at * 1000).toISOString()}>{format.format(row.at * 1000)}</time>
-								<span class="pill" class:ok={state === 'published'} class:accent={state === 'due'} class:warn={['missing', 'changed', 'different', 'unavailable'].includes(state)}>{status[state]}</span>
+								<span class="pill" class:ok={state === 'published'} class:accent={state === 'due'} class:warn={['missing', 'changed', 'different', 'unavailable', 'unscheduled'].includes(state)}>{status[state]}</span>
 							</div>
-							{#if state === 'changed'}<p class="muted">Отмените дату и проверьте новую версию.</p>{/if}
+							{#if hint[state]}<p class="muted">{hint[state]}</p>{/if}
 						</div>
 						<div class="line">
 							{#if removing === row.article}
-								<button class="btn small danger" disabled={busy} onclick={() => change({ action: 'cancel', article: row.article })}>Убрать из очереди</button>
+								<button class="btn small danger" disabled={busy} onclick={() => change({ action: 'cancel', article: row.article })}>{state === 'published' ? 'Убрать из очереди' : 'Отменить публикацию'}</button>
 								<button class="btn small" onclick={() => removing = null}>Оставить</button>
 							{:else}
 								{#if state === 'scheduled' || state === 'due'}

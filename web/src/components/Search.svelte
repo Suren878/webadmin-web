@@ -56,7 +56,7 @@
 				.map((p) => ({ label: p.title, sub: `${p.route} · посещаемость`, href: `/traffic/${s.key}?period=30d&page=${encodeURIComponent(p.route)}`, icon: I.chart }));
 			if (pages.length) out.push({ title: `Страницы · ${s.name}`, items: pages });
 		}
-		const arts = articles.map((a) => ({ label: a.title || a.slug, sub: a.status === 'published' ? a.slug : `${a.slug} · черновик`, href: `/articles/${siteKey}/${a.id}`, icon: I.doc }));
+		const arts = articles.map((a) => ({ label: a.title || a.slug, sub: a.status === 'published' ? a.slug : `${a.slug} · ${a.status === 'scheduled' ? 'запланирована' : 'черновик'}`, href: `/articles/${siteKey}/${a.id}`, icon: I.doc }));
 		if (arts.length) out.push({ title: `Статьи · ${site?.name ?? ''}`, items: arts });
 		return out;
 	});

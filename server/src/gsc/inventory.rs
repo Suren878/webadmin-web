@@ -123,7 +123,8 @@ impl Inventory {
             }
             // The state of a *text* is independent of the status of the article.
             match a.status.as_str() {
-                "draft" => continue,
+                // not out yet: a scheduled article goes out by itself later
+                "draft" | "scheduled" => continue,
                 "published" => {}
                 _ => return Err("неизвестное состояние статьи".into()),
             }

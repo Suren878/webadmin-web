@@ -194,7 +194,12 @@ pub async fn sites(State(st): State<Shared>, headers: HeaderMap) -> Response {
         return r;
     }
     let st2 = st.clone();
-    match blocking(move || sites_summary(&st2)).await {
+    match blocking(move || {
+        crate::schedule::catch_up(&st2);
+        sites_summary(&st2)
+    })
+    .await
+    {
         Ok(Ok(sites)) => json_ok(&json!({ "sites": sites })),
         Ok(Err(e)) => db_error(e),
         Err(r) => r,
@@ -244,7 +249,7 @@ fn lang_states(m: &Manifest, a: &Article, metas: &[&db::TextMeta]) -> (BTreeMap<
     (langs, fresh)
 }
 
-/// `GET /admin/api/articles?site=&type=&status=&lacking=<lang|*>&q=&page=&per=`
+/// `GET /admin/api/articles?site=&type=&status=<draft|scheduled|published>&lacking=<lang|*>&q=&page=&per=`
 pub async fn list(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     if let Err(r) = check(&st, &headers).await {
         return r;
@@ -252,6 +257,7 @@ pub async fn list(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): R
     let q = query_map(raw);
     let st2 = st.clone();
     let res = blocking(move || -> rusqlite::Result<serde_json::Value> {
+        crate::schedule::catch_up(&st2);
         let manifests: Vec<Arc<Manifest>> = st2
             .sites
             .iter()
@@ -264,7 +270,7 @@ pub async fn list(State(st): State<Shared>, headers: HeaderMap, RawQuery(raw): R
             .collect();
         let per = q.get("per").and_then(|p| p.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
         let page = q.get("page").and_then(|p| p.parse::<i64>().ok()).unwrap_or(1).max(1);
-        let status = q.get("status").map(String::as_str).filter(|s| matches!(*s, "draft" | "published"));
+        let status = q.get("status").map(String::as_str).filter(|s| matches!(*s, "draft" | "scheduled" | "published"));
         let filter = db::AdminFilter {
             sites: &sites,
             kind: q.get("type").map(String::as_str),
@@ -359,6 +365,7 @@ pub async fn get_article(State(st): State<Shared>, headers: HeaderMap, Path(id):
     }
     let st2 = st.clone();
     blocking(move || {
+        crate::schedule::catch_up(&st2);
         st2.db
             .with(|c| {
                 Ok(match load(&st2, c, id) {
@@ -509,12 +516,20 @@ fn paths(c: &rusqlite::Connection, m: &Manifest, a: &Article, slug: &str) -> rus
 }
 
 /// `(language, path)` of the article in every live language it has a text in.
-fn lang_paths(c: &rusqlite::Connection, m: &Manifest, a: &Article, slug: &str) -> rusqlite::Result<Vec<(String, String)>> {
+pub(crate) fn lang_paths(c: &rusqlite::Connection, m: &Manifest, a: &Article, slug: &str) -> rusqlite::Result<Vec<(String, String)>> {
     Ok(db::text_meta(c, &[a.id])?
         .into_iter()
         .filter(|(_, t)| m.lang(&t.lang).is_some())
         .filter_map(|(_, t)| Some((t.lang.clone(), m.article_path(&a.kind, slug, &t.lang)?)))
         .collect())
+}
+
+/// What the search engines hear of when an article comes or goes: its addresses (`paths`, as
+/// [`lang_paths`] gives them) and the first page of its type's list in those languages.
+pub(crate) fn announced(m: &Manifest, a: &Article, paths: &[(String, String)]) -> Vec<String> {
+    let mut urls: Vec<String> = paths.iter().map(|(_, p)| m.url(p)).collect();
+    urls.extend(paths.iter().filter_map(|(lang, _)| m.list_path(&a.kind, lang, 1)).map(|p| m.url(&p)));
+    urls
 }
 
 /// Where a removed article sends visitors by default, per language: its tool's page in that
@@ -573,7 +588,14 @@ pub async fn update(State(st): State<Shared>, headers: HeaderMap, Path(id): Path
                     } else {
                         Vec::new()
                     };
+                    // a live article's pages changed: the old addresses and the new ones
+                    let changed: Vec<String> = if a.is_published() && (slug != a.slug || tool != a.tool) {
+                        paths(c, &m, &a, &a.slug)?.into_iter().chain(paths(c, &m, &a, &slug)?).map(|p| m.url(&p)).collect()
+                    } else {
+                        Vec::new()
+                    };
                     db::update_meta(c, &a, &slug, tool.as_deref(), &moved)?;
+                    st2.indexnow.submit(&m, changed);
                     let a = db::article_by_id(c, id)?.expect("just updated");
                     Ok(Ok(json_ok(&json!({ "moved": moved.len(), "article": article_json(&st2, c, &m, &a)? }))))
                 })
@@ -588,9 +610,41 @@ pub async fn update(State(st): State<Shared>, headers: HeaderMap, Path(id): Path
 #[derive(Deserialize)]
 struct StatusIn {
     status: String,
+    /// For `scheduled`: when (RFC 3339, or Unix seconds).
+    #[serde(default)]
+    publish_at: Option<serde_json::Value>,
+    /// Only if the article has had exactly this many texts saved (the version that was checked).
+    #[serde(default)]
+    revisions: Option<i64>,
+    /// Only if the article has this status now (`scheduled`: cancel a schedule, never take down
+    /// what is already out).
+    #[serde(default)]
+    from: Option<String>,
 }
 
-/// `POST /admin/api/articles/{id}/status` — `{"status": "published" | "draft"}`
+/// How far in the past a publication time may be (a clock that is a little off); it goes out at once.
+const PAST_SLACK: i64 = 300;
+/// The last second a publication can be scheduled for: 9999-12-31T23:59:59Z.
+const LAST_SECOND: i64 = 253_402_300_799;
+
+fn publish_time(v: Option<&serde_json::Value>, now: i64) -> Result<i64, Response> {
+    let at = match v {
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        Some(serde_json::Value::String(s)) => crate::dates::parse_rfc3339(s),
+        _ => return Err(error(StatusCode::BAD_REQUEST, "для статуса scheduled нужно время publish_at (RFC 3339 или секунды Unix)")),
+    };
+    match at {
+        None => Err(error(StatusCode::BAD_REQUEST, "publish_at: время в формате RFC 3339 (2026-12-20T10:00:00Z) или секунды Unix")),
+        Some(at) if at < now - PAST_SLACK => Err(error(StatusCode::BAD_REQUEST, "время публикации уже прошло")),
+        Some(at) if at > LAST_SECOND => Err(error(StatusCode::BAD_REQUEST, "время публикации слишком далеко")),
+        Some(at) => Ok(at),
+    }
+}
+
+/// `POST /admin/api/articles/{id}/status` — `{"status": "published" | "draft" | "scheduled",
+/// "publish_at"?, "revisions"?, "from"?}`. A scheduled article goes out by itself at `publish_at`
+/// with the texts it has now (`schedule.rs`); a text or address saved before then takes it back
+/// to the drafts. `revisions` and `from` make the change conditional: 409 otherwise.
 pub async fn set_status(State(st): State<Shared>, headers: HeaderMap, Path(id): Path<i64>, body: Bytes) -> Response {
     if let Err(r) = check(&st, &headers).await {
         return r;
@@ -599,9 +653,11 @@ pub async fn set_status(State(st): State<Shared>, headers: HeaderMap, Path(id): 
     flatten(
         blocking(move || -> Result<Response, Response> {
             let input: StatusIn = parse_body(&body)?;
-            if !matches!(input.status.as_str(), "published" | "draft") {
-                return Err(error(StatusCode::BAD_REQUEST, "статус: published или draft"));
+            let status = input.status.as_str();
+            if !matches!(status, "published" | "draft" | "scheduled") {
+                return Err(error(StatusCode::BAD_REQUEST, "статус: published, draft или scheduled"));
             }
+            let at = if status == "scheduled" { Some(publish_time(input.publish_at.as_ref(), crate::schedule::now())?) } else { None };
             let r = st2
                 .db
                 .with(|c| {
@@ -609,12 +665,29 @@ pub async fn set_status(State(st): State<Shared>, headers: HeaderMap, Path(id): 
                         Ok(x) => x,
                         Err(r) => return Ok(Err(r)),
                     };
-                    let live = paths(c, &m, &a, &a.slug)?;
-                    db::set_status(c, &a, &input.status, &live)?;
+                    if input.from.as_deref().is_some_and(|f| f != a.status) {
+                        return Ok(Err(error(StatusCode::CONFLICT, &format!("статус статьи уже другой: {}", a.status))));
+                    }
+                    if input.revisions.is_some_and(|n| Ok(n) != db::revision_count(c, a.id)) {
+                        return Ok(Err(error(StatusCode::CONFLICT, "текст статьи изменился после проверки")));
+                    }
+                    if status == "scheduled" && a.is_published() {
+                        return Ok(Err(error(StatusCode::CONFLICT, "статья уже опубликована")));
+                    }
+                    let live = lang_paths(c, &m, &a, &a.slug)?;
+                    let at_text = at.map(crate::dates::rfc3339);
+                    db::set_status(c, &a, status, at_text.as_deref(), &live.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>())?;
+                    // the search engines hear of an article that came out or was taken down
+                    if a.is_published() != (status == "published") {
+                        st2.indexnow.submit(&m, announced(&m, &a, &live));
+                    }
                     let a = db::article_by_id(c, id)?.expect("just updated");
                     Ok(Ok(json_ok(&article_json(&st2, c, &m, &a)?)))
                 })
                 .map_err(db_error)?;
+            if let Some(at) = at.filter(|_| r.is_ok()) {
+                st2.schedule.scheduled(at);
+            }
             st2.pages.clear();
             r
         })
@@ -662,6 +735,7 @@ pub async fn save_text(
                     if lang != m.default_lang && db::text(c, a.id, &m.default_lang)?.is_none() {
                         return Ok(Err(error(StatusCode::CONFLICT, "сначала сохраните текст на основном языке")));
                     }
+                    let new = db::text(c, a.id, &lang)?.is_none();
                     db::save_text(c, a.id, &lang, &m.default_lang, &text, input.current, input.keep_translations, &who)?;
                     if a.is_published()
                         && let Some(p) = m.article_path(&a.kind, &a.slug, &lang)
@@ -669,7 +743,12 @@ pub async fn save_text(
                         let tx = c.transaction()?;
                         db::clear_gone(&tx, &a.site, &p)?;
                         tx.commit()?;
+                        // the page changed; a new language is also in the list
+                        let urls = if new { announced(&m, &a, &[(lang.clone(), p)]) } else { vec![m.url(&p)] };
+                        st2.indexnow.submit(&m, urls);
                     }
+                    // a scheduled article is back among the drafts now
+                    let a = db::article_by_id(c, id)?.expect("just saved");
                     Ok(Ok(json_ok(&article_json(&st2, c, &m, &a)?)))
                 })
                 .map_err(db_error)?;
@@ -729,7 +808,9 @@ pub async fn delete(State(st): State<Shared>, headers: HeaderMap, Path(id): Path
                     } else {
                         Vec::new()
                     };
+                    let live = if a.is_published() { lang_paths(c, &m, &a, &a.slug)? } else { Vec::new() };
                     db::delete(c, &a, &gone)?;
+                    st2.indexnow.submit(&m, announced(&m, &a, &live));
                     let targets: BTreeMap<&str, Option<&str>> =
                         gone.iter().map(|(p, t)| (p.as_str(), t.as_deref())).collect();
                     Ok(Ok(json_ok(&json!({ "gone": gone.len(), "targets": targets }))))

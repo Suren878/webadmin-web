@@ -138,10 +138,10 @@
 	const langState = (l) => data?.langs?.[l]?.state ?? 'missing';
 	const isSource = $derived(lang === source);
 	const words = $derived((form?.body ?? '').trim().split(/\s+/).filter(Boolean).length);
-	const seo = $derived(form ? checkArticle(form, { slug: meta.slug, source: isSource, origin: m?.origin }) : []);
+	const seo = $derived(form ? checkArticle(form, { slug: meta.slug, source: isSource, origin: m?.origin, tool: meta.tool, tools: m ? tools : undefined }) : []);
 	const seoErrors = $derived(seo.filter((i) => i.level === 'error'));
 	/** the source text's errors, which keep a draft from being published */
-	const sourceErrors = $derived(forms[source] ? checkArticle(forms[source], { slug: meta.slug, source: true, origin: m?.origin }).filter((i) => i.level === 'error') : []);
+	const sourceErrors = $derived(forms[source] ? checkArticle(forms[source], { slug: meta.slug, source: true, origin: m?.origin, tool: meta.tool, tools: m ? tools : undefined }).filter((i) => i.level === 'error') : []);
 
 	// raw HTML in the text is shown as text here, never run
 	marked.use({
@@ -189,6 +189,7 @@
 			return;
 		}
 		busy = 'save';
+		const wasScheduled = data?.article?.status === 'scheduled';
 		try {
 			const v = await serverApi(site.serverId, `articles/${id}/texts/${lang}`, { method: 'POST', body: { text: form, current: isSource ? false : current } });
 			const keep = { ...forms };
@@ -196,6 +197,7 @@
 			// other languages keep what is being typed there
 			for (const l of Object.keys(keep)) if (l !== lang) forms[l] = keep[l];
 			toast(isSource ? 'Сохранено' : `Перевод (${lang}) сохранён`);
+			if (wasScheduled && v.article?.status !== 'scheduled') toast('Публикация по расписанию отменена: статья снова черновик', 'error');
 		} catch (e) {
 			toast(e.message, 'error');
 		} finally {
@@ -239,12 +241,14 @@
 
 	async function saveMeta() {
 		busy = 'meta';
+		const wasScheduled = data?.article?.status === 'scheduled';
 		try {
 			const v = await serverApi(site.serverId, `articles/${id}`, { method: 'POST', body: { slug: meta.slug.trim(), tool: meta.tool || null } });
 			const keep = { ...forms };
 			fill(v.article);
 			for (const l of Object.keys(keep)) forms[l] = keep[l];
 			toast(v.moved ? `Адрес изменён, старые адреса перенаправляют на новый (${v.moved})` : 'Сохранено');
+			if (wasScheduled && v.article?.article?.status !== 'scheduled') toast('Публикация по расписанию отменена: статья снова черновик', 'error');
 		} catch (e) {
 			toast(e.message, 'error');
 		} finally {
@@ -263,11 +267,13 @@
 			return;
 		}
 		busy = 'status';
+		// a scheduled article taken back: only if it is still scheduled (never take down what went out meanwhile)
+		const unschedule = status === 'draft' && data.article.status === 'scheduled';
 		try {
 			const keep = { ...forms };
-			fill(await serverApi(site.serverId, `articles/${id}/status`, { method: 'POST', body: { status } }));
+			fill(await serverApi(site.serverId, `articles/${id}/status`, { method: 'POST', body: unschedule ? { status, from: 'scheduled' } : { status } }));
 			for (const l of Object.keys(keep)) forms[l] = keep[l];
-			toast(status === 'published' ? 'Опубликовано' : 'Снято с публикации');
+			toast(status === 'published' ? 'Опубликовано' : unschedule ? 'Публикация отменена, статья снова черновик' : 'Снято с публикации');
 		} catch (e) {
 			toast(e.message, 'error');
 		} finally {
@@ -314,7 +320,9 @@
 		<div class="crumbs">
 			<h1 class="ellipsis">{isNew ? 'Новая статья' : forms[source]?.title || data?.article?.slug || '…'}</h1>
 			{#if data}
-				{#if data.article.status === 'published'}<span class="pill ok">Опубликована</span>{:else}<span class="pill">Черновик</span>{/if}
+				{#if data.article.status === 'published'}<span class="pill ok">Опубликована</span>
+				{:else if data.article.status === 'scheduled'}<span class="pill accent">Выйдет {dateTime(data.article.publish_at)}</span>
+				{:else}<span class="pill">Черновик</span>{/if}
 			{/if}
 		</div>
 		<div class="actions">
@@ -322,6 +330,9 @@
 				<button class="btn" onclick={openPreview} title="Открыть на сайте, как будет выглядеть"><Icon d={I.eye} size={16} />Предпросмотр</button>
 				{#if data.article.status === 'published'}
 					<button class="btn" disabled={!!busy} onclick={() => setStatus('draft')}>Снять с публикации</button>
+				{:else if data.article.status === 'scheduled'}
+					<button class="btn" disabled={!!busy} onclick={() => setStatus('draft')}>Отменить публикацию</button>
+					<button class="btn" disabled={!!busy} onclick={() => setStatus('published')}><Icon d={I.upload} size={16} />Опубликовать сейчас</button>
 				{:else}
 					<button class="btn" disabled={!!busy} onclick={() => setStatus('published')}><Icon d={I.upload} size={16} />Опубликовать</button>
 				{/if}
@@ -342,6 +353,12 @@
 	{:else if !form}
 		<div class="panel skeleton" style="height: 480px"></div>
 	{:else}
+		{#if data?.article?.status === 'scheduled'}
+			<section class="note" role="status">
+				Статья выйдет сама {dateTime(data.article.publish_at)}: сервер сайта опубликует её и сообщит поисковикам. Выйдет проверенная версия:
+				если сохранить правку текста, адреса или инструмента, публикация отменится и статья вернётся в черновики.
+			</section>
+		{/if}
 		{#if idea}
 			<section class="note assignment">
 				<div class="row">
@@ -497,6 +514,7 @@
 					<section class="panel box small muted">
 						<div>Создана {dateTime(data.article.created)}</div>
 						{#if data.article.published}<div>Опубликована {dateTime(data.article.published)}</div>{/if}
+						{#if data.article.publish_at}<div>Запланирована на {dateTime(data.article.publish_at)}</div>{/if}
 						{#if data.texts[lang]}<div>Текст ({lang}) изменён {ago(data.texts[lang].updated)}</div>{/if}
 						<div>Сохранений: {data.revisions}</div>
 						<button class="btn small danger del" onclick={() => (showDelete = true)}><Icon d={I.trash} size={14} />Удалить статью</button>

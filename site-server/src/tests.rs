@@ -17,7 +17,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{AppState, Shared, access, articles::PageCache, db, router, sites, statics, stats};
+use crate::{AppState, Shared, access, articles::PageCache, db, indexnow, router, schedule, sites, statics, stats};
 
 /// The admin API key in the tests.
 const KEY: &str = "test-key-0123456789abcdef0123456789";
@@ -99,6 +99,10 @@ fn fixture(admin: bool) -> Fixture {
 }
 
 fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
+    fixture_full(admin, geo, indexnow::IndexNow::off())
+}
+
+fn fixture_full(admin: bool, geo: stats::geo::Source, indexnow: indexnow::IndexNow) -> Fixture {
     let (pdf, tag, dbdir) = (TempDir::new(), TempDir::new(), TempDir::new());
     write(&pdf.0, "index.html", "pdf home");
     write(&pdf.0, "404.html", "pdf 404");
@@ -118,6 +122,8 @@ fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
         db: db::Db::open(&db_path).unwrap(),
         stats: Some(stats::Stats::open(&dbdir.0.join("visits.sqlite"), geo, 730).unwrap()),
         pages: PageCache::new(8 * 1024 * 1024),
+        schedule: schedule::Schedule::default(),
+        indexnow,
     });
     Fixture { st, pdf, tag, _db: dbdir, db_path }
 }
@@ -141,7 +147,7 @@ fn add(st: &AppState, kind: &str, slug: &str, tool: Option<&str>, t: &db::TextIn
             let id = db::create(c, &db::NewArticle { site: "pdf", kind, slug, tool, lang: "en", text: t }, "test")?;
             if publish {
                 let a = db::article_by_id(c, id)?.unwrap();
-                db::set_status(c, &a, "published", &[])?;
+                db::set_status(c, &a, "published", None, &[])?;
                 // distinct, increasing publication times
                 c.execute("UPDATE articles SET published = ?2 WHERE id = ?1", rusqlite::params![id, format!("2026-11-{:02}T10:00:00Z", 10 + id)])?;
             }
@@ -480,6 +486,67 @@ async fn article_images_and_search_head() {
     assert!(x.contains("<image:image><image:loc>https://pdfmx.com/img/cover.png</image:loc></image:image><image:image><image:loc>https://pdfmx.com/img/missing.webp</image:loc></image:image></url>"), "{x}");
     let l = text_of(get(&f.st, "pdfmx.com", "/guides/").await).await;
     assert!(l.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/og/en.png\">"), "{l}");
+}
+
+/// The structured data of an article's page.
+fn json_ld_of(h: &str) -> Value {
+    let s = h.split("<script type=\"application/ld+json\">").nth(1).and_then(|s| s.split("</script>").next()).expect("JSON-LD");
+    serde_json::from_str(s).unwrap()
+}
+
+/// The articles' author: the person the site names (`author` in `_site.json`) with their page, a
+/// line in the page's language and their profiles, and who checked the texts (`reviewedBy` of the
+/// page); the site stays the publisher. A site that names no one, or names them wrongly, is the
+/// author itself, as before.
+#[tokio::test]
+async fn article_author_is_the_sites_person() {
+    let f = fixture(false);
+    seed(&f.st);
+    let post = |v: &Value| v["@graph"][0].clone();
+    let v = json_ld_of(&text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await);
+    let site = json!({ "@type": "Organization", "name": "Online PDF Tools", "url": "https://pdfmx.com/", "logo": { "@type": "ImageObject", "url": "https://pdfmx.com/icon.png" } });
+    assert_eq!(post(&v)["author"], site);
+    assert_eq!(post(&v)["publisher"], site);
+    assert_eq!(post(&v)["mainEntityOfPage"], json!({ "@type": "WebPage", "@id": "https://pdfmx.com/guides/compress-pdf-for-email/" }));
+
+    let with = |people: &str| {
+        let m = MANIFEST.replacen("\"logo\": \"/icon.png\",", &format!("\"logo\": \"/icon.png\", {people},"), 1);
+        assert_ne!(m, MANIFEST);
+        write(&f.pdf.0, "_site.json", &m);
+        f.st.pages.clear();
+    };
+    with(
+        r#""author": { "name": " Jane Doe ", "url": "/about/", "image": "/people/jane.webp",
+                      "description": { "en": "Writes the guides & tests every tool.", "ru": "Пишет руководства и проверяет каждый инструмент." },
+                      "sameAs": ["https://www.linkedin.com/in/jane-doe", "javascript:alert(1)", "/about/"] },
+           "reviewer": "John Roe""#,
+    );
+    let jane = |d: &str| {
+        json!({ "@type": "Person", "name": "Jane Doe", "url": "https://pdfmx.com/about/", "description": d,
+                "image": "https://pdfmx.com/people/jane.webp", "sameAs": ["https://www.linkedin.com/in/jane-doe"] })
+    };
+    let h = text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await;
+    assert!(h.contains("\\u0026 tests"), "escaped in the script: {h}");
+    let v = json_ld_of(&h);
+    assert_eq!(post(&v)["author"], jane("Writes the guides & tests every tool."));
+    assert_eq!(post(&v)["publisher"], site);
+    assert_eq!(
+        post(&v)["mainEntityOfPage"],
+        json!({ "@type": "WebPage", "@id": "https://pdfmx.com/guides/compress-pdf-for-email/", "reviewedBy": { "@type": "Person", "name": "John Roe" } })
+    );
+    // in Russian, the Russian line
+    let v = json_ld_of(&text_of(get(&f.st, "pdfmx.com", "/ru/guides/compress-pdf-for-email/").await).await);
+    assert_eq!(post(&v)["author"], jane("Пишет руководства и проверяет каждый инструмент."));
+
+    // a person without a name, or of another shape, is no one: the site is the author again and the page still answers
+    for people in [r#""author": { "url": "/about/" }, "reviewer": 7"#, r#""author": ["Jane"], "reviewer": { "name": "  " }"#] {
+        with(people);
+        let res = get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await;
+        assert_eq!(res.status(), StatusCode::OK, "{people}");
+        let v = json_ld_of(&text_of(res).await);
+        assert_eq!(post(&v)["author"], site, "{people}");
+        assert!(post(&v)["mainEntityOfPage"].get("reviewedBy").is_none(), "{people}");
+    }
 }
 
 #[tokio::test]
@@ -1611,3 +1678,6 @@ async fn countries_from_a_downloaded_database() {
     assert_eq!(v["live"]["countries"][0]["country"], "DE");
 }
 
+
+#[path = "publish_tests.rs"]
+mod publish;

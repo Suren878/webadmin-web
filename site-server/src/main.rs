@@ -10,8 +10,10 @@ mod articles;
 mod dates;
 mod db;
 mod imagesize;
+mod indexnow;
 mod manifest;
 mod markdown;
+mod schedule;
 mod search;
 mod sites;
 mod statics;
@@ -47,6 +49,10 @@ pub struct AppState {
     pub stats: Option<stats::Stats>,
     /// Rendered article/list pages, sitemaps and API answers.
     pub pages: articles::PageCache,
+    /// When the next scheduled article goes out.
+    pub schedule: schedule::Schedule,
+    /// Article addresses waiting to be sent to IndexNow.
+    pub indexnow: indexnow::IndexNow,
 }
 
 impl AppState {
@@ -79,6 +85,8 @@ struct Config {
     geoip: stats::geo::Source,
     /// `STATS_DAYS`: visits are kept this many days (0: for ever).
     stats_days: i64,
+    /// `INDEXNOW_URL` (by default the shared endpoint); `None` with `INDEXNOW=off`.
+    indexnow: Option<String>,
     workers: usize,
 }
 
@@ -123,6 +131,8 @@ impl Config {
                 url: var("GEOIP_URL").unwrap_or_else(|| stats::geo::DBIP_URL.to_owned()),
             },
         };
+        let indexnow_off = matches!(var("INDEXNOW").map(|v| v.to_ascii_lowercase()).as_deref(), Some("off" | "0" | "false" | "no"));
+        let indexnow = (!indexnow_off).then(|| var("INDEXNOW_URL").unwrap_or_else(|| indexnow::ENDPOINT.to_owned()));
         Ok(Self {
             host: var("HOST").unwrap_or_else(|| "0.0.0.0".into()),
             port,
@@ -133,6 +143,7 @@ impl Config {
             stats_days,
             cache_mb,
             api_key: var("ADMIN_API_KEY"),
+            indexnow,
             workers,
         })
     }
@@ -177,6 +188,8 @@ async fn run(cfg: Config) -> Result<(), String> {
         db,
         stats,
         pages: articles::PageCache::new(cfg.cache_mb * 1024 * 1024),
+        schedule: schedule::Schedule::default(),
+        indexnow: indexnow::IndexNow::new(cfg.indexnow.clone()),
     });
 
     let addr: SocketAddr = format!("{}:{}", bracket_v6(&cfg.host), cfg.port)
@@ -186,9 +199,10 @@ async fn run(cfg: Config) -> Result<(), String> {
         tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("cannot bind {addr}: {e}"))?;
 
     eprintln!(
-        "server on http://{addr}  db={}  admin API={}  visits={}",
+        "server on http://{addr}  db={}  admin API={}  IndexNow={}  visits={}",
         std::fs::canonicalize(&cfg.db_path).unwrap_or_else(|_| cfg.db_path.clone()).display(),
         if state.api.is_some() { "on (ADMIN_API_KEY)" } else { "off (no ADMIN_API_KEY)" },
+        cfg.indexnow.as_deref().map_or("off (INDEXNOW=off)", |_| "on for sites with indexNowKey"),
         match (&cfg.stats_path, &cfg.geoip) {
             (None, _) => "off (STATS=off)".to_owned(),
             (Some(p), geo) => format!(
@@ -214,6 +228,8 @@ async fn run(cfg: Config) -> Result<(), String> {
     }
 
     spawn_cache_watcher(state.clone());
+    schedule::spawn(state.clone());
+    indexnow::spawn(state.clone());
     axum::serve(listener, router(state.clone()).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await

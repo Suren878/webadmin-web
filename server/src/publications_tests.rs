@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
@@ -43,8 +40,69 @@ fn draft() -> Value {
         "texts":{"ru":text("ru"), "en":text("en")},"sourceLang":"ru","revisions":4,"previews":{"ru":"private-link"}})
 }
 
+/// A stand-in site server: its article (`Null`: none), the status changes it was asked for, the
+/// answers it gives them instead of changing anything (first in, first out), and what it does
+/// while it changes one (`during`).
+#[derive(Clone, Default)]
+struct Site {
+    article: Arc<Mutex<Value>>,
+    writes: Arc<Mutex<Vec<Value>>>,
+    answers: Arc<Mutex<Vec<StatusCode>>>,
+    during: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+}
+
+impl Site {
+    fn set(&self, v: Value) {
+        *self.article.lock().unwrap() = v;
+    }
+    fn status(&self) -> Value {
+        self.article.lock().unwrap()["article"]["status"].clone()
+    }
+    fn writes(&self) -> Vec<Value> {
+        self.writes.lock().unwrap().clone()
+    }
+
+    async fn answer(self, req: Request<Body>) -> Response {
+        assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer private-key");
+        let (method, path) = (req.method().clone(), req.uri().path().to_owned());
+        if method == Method::GET {
+            assert_eq!(path, "/admin/api/articles/9");
+            let value = self.article.lock().unwrap().clone();
+            return if value.is_null() { StatusCode::NOT_FOUND.into_response() } else { Json(value).into_response() };
+        }
+        assert_eq!((method, path.as_str()), (Method::POST, "/admin/api/articles/9/status"));
+        let body: Value = serde_json::from_slice(&to_bytes(req.into_body(), LIMIT).await.unwrap()).unwrap();
+        self.writes.lock().unwrap().push(body.clone());
+        if let Some(f) = self.during.lock().unwrap().take() {
+            f();
+        }
+        let planned = {
+            let mut answers = self.answers.lock().unwrap();
+            (!answers.is_empty()).then(|| answers.remove(0))
+        };
+        if let Some(code) = planned {
+            return code.into_response();
+        }
+        let mut v = self.article.lock().unwrap();
+        if v.is_null() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        // what the site server checks: the status now and the texts saved
+        if (body["from"].is_string() && body["from"] != v["article"]["status"]) || (body["revisions"].is_u64() && body["revisions"] != v["revisions"]) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        v["article"]["status"] = body["status"].clone();
+        let fields = v["article"].as_object_mut().unwrap();
+        match body["publish_at"].as_i64() {
+            Some(at) => fields.insert("publish_at".into(), json!(crate::util::rfc3339(at))),
+            None => fields.remove("publish_at"),
+        };
+        Json(v.clone()).into_response()
+    }
+}
+
 #[tokio::test]
-async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
+async fn release_queue_schedules_the_checked_version_on_the_site() {
     use StatusCode as S;
 
     let dir = std::env::temp_dir().join(format!("webadmin-publications-{}-{}", std::process::id(), now_secs()));
@@ -64,23 +122,11 @@ async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
     });
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listen.local_addr().unwrap();
-    let version = Arc::new(Mutex::new(draft()));
-    let writes = Arc::new(AtomicUsize::new(0));
-    let (respond, changes) = (version.clone(), writes.clone());
-    let cms = Router::new().fallback(any(move |req: Request<Body>| async move {
-        if req.method() != Method::GET {
-            changes.fetch_add(1, Ordering::SeqCst);
-        }
-        assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer private-key");
-        assert_eq!(req.uri().path(), "/admin/api/articles/9");
-        let value = respond.lock().unwrap().clone();
-        if value.is_null() {
-            S::NOT_FOUND.into_response()
-        } else {
-            Json(value).into_response()
-        }
-    }));
-    let site = tokio::spawn(async move { axum::serve(listen, cms).await.unwrap() });
+    let cms = Site::default();
+    cms.set(draft());
+    let handler = cms.clone();
+    let app = Router::new().fallback(any(move |req: Request<Body>| handler.clone().answer(req)));
+    let site = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() });
     st.db
         .with(|c| {
             c.execute(
@@ -126,7 +172,9 @@ async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
     assert_eq!(first["total"], 0);
     assert!(!queue_path.exists());
     let view = call(&st, "?article=9", None, S::OK).await;
-    let add = json!({"action":"schedule","article":9,"revision":0,"version":view["version"],"at":now_secs()+500,"reviewed":true});
+    assert_eq!((view["status"].as_str(), view["revisions"].as_u64()), (Some("draft"), Some(4)));
+    let at = now_secs() + 500;
+    let add = json!({"action":"schedule","article":9,"revision":0,"version":view["version"],"at":at,"reviewed":true});
     for (key, v) in [("at", json!(now_secs() - 1)), ("reviewed", json!(false)), ("status", json!("published"))] {
         let mut invalid = add.clone();
         invalid[key] = v;
@@ -136,6 +184,8 @@ async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
         ("/article/id", json!(15), S::NOT_FOUND),
         ("/article/site", json!("other"), S::NOT_FOUND),
         ("/article/status", json!("published"), S::CONFLICT),
+        // scheduled on the site by someone else
+        ("/article/status", json!("scheduled"), S::CONFLICT),
         ("/article/slug", json!("another"), S::CONFLICT),
         ("/article/created", json!("2026-03-16"), S::CONFLICT),
         ("/texts/en/version", json!(5), S::CONFLICT),
@@ -143,63 +193,136 @@ async fn release_queue_checks_the_saved_version_and_never_writes_to_the_site() {
     ] {
         let mut modified = draft();
         *modified.pointer_mut(pointer).unwrap() = value;
-        *version.lock().unwrap() = modified;
+        cms.set(modified);
         call(&st, "", Some(&add), status).await;
     }
-    *version.lock().unwrap() = Value::Null;
+    cms.set(Value::Null);
     call(&st, "", Some(&add), S::NOT_FOUND).await;
     assert!(!queue_path.exists());
+    assert!(cms.writes().is_empty(), "nothing is asked of the site before the checks pass");
 
     let mut same = draft();
     same["previews"]["ru"] = json!("private-refreshed");
-    *version.lock().unwrap() = same;
+    cms.set(same);
+    // the site refuses (a text saved since the check), is too old to schedule, fails: no date
+    for (answer, status) in [(S::CONFLICT, S::CONFLICT), (S::BAD_REQUEST, S::BAD_GATEWAY), (S::INTERNAL_SERVER_ERROR, S::BAD_GATEWAY)] {
+        cms.answers.lock().unwrap().push(answer);
+        call(&st, "", Some(&add), status).await;
+        assert!(!queue_path.exists());
+    }
+    assert_eq!(cms.status(), "draft");
+    let asked = json!({"status":"scheduled","publish_at":at,"revisions":4,"from":"draft"});
+    assert_eq!(cms.writes(), vec![asked.clone(); 3]);
+    cms.writes.lock().unwrap().clear();
+
+    // scheduled on the site, then in the queue
     call(&st, "", Some(&add), S::OK).await;
+    assert_eq!(cms.writes(), [asked]);
+    assert_eq!(cms.status(), "scheduled");
     call(&st, "", Some(&add), S::CONFLICT).await;
     let mut duplicate = add.clone();
     duplicate["revision"] = json!(1);
     call(&st, "", Some(&duplicate), S::CONFLICT).await;
+    assert_eq!(cms.writes().len(), 1, "a stale or repeated date never reaches the site");
     let q = call(&st, "", None, S::OK).await;
     assert_eq!(q["items"][0]["status"], "scheduled");
     assert_eq!(q["total"], 1);
     let mut saved = editorial::read(&queue_path, LIMIT).unwrap();
     assert_eq!(saved["items"][0], json!({"article":9,"version":view["version"],"at":add["at"]}));
+    // a queued article can be looked at while it waits on the site
+    let queued = call(&st, "?article=9", None, S::OK).await;
+    assert_eq!((queued["status"].as_str(), queued["at"].as_i64()), (Some("scheduled"), Some(at)));
     saved["items"][0]["at"] = json!(now_secs() - 1);
     editorial::replace(&queue_path, &saved).unwrap();
     assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "due");
-    version.lock().unwrap()["texts"]["en"]["body"] = json!("Updated translation");
+    // taken off its schedule on the site
+    cms.article.lock().unwrap()["article"]["status"] = json!("draft");
+    assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "unscheduled");
+    cms.article.lock().unwrap()["texts"]["en"]["body"] = json!("Updated translation");
     assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "changed");
     call(&st, "?article=9", None, S::CONFLICT).await;
-    version.lock().unwrap()["article"]["status"] = json!("published");
+    cms.article.lock().unwrap()["article"]["status"] = json!("published");
     assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "different");
-    *version.lock().unwrap() = draft();
-    version.lock().unwrap()["article"]["status"] = json!("published");
-    version.lock().unwrap()["article"]["published"] = json!("2026-03-16");
+    let mut out = draft();
+    out["article"]["status"] = json!("published");
+    out["article"]["published"] = json!("2026-03-16");
+    cms.set(out.clone());
     assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "published");
     call(&st, "?article=9", None, S::CONFLICT).await;
-    *version.lock().unwrap() = Value::Null;
+    cms.set(Value::Null);
     assert_eq!(call(&st, "", None, S::OK).await["items"][0]["status"], "missing");
 
-    site.abort();
-    let _ = site.await;
-    let cancel = json!({"action":"cancel","article":9,"revision":1});
+    // done: an article already out stays out
+    cms.set(out);
+    cms.writes.lock().unwrap().clear();
+    let cancel = |revision: u64| json!({"action":"cancel","article":9,"revision":revision});
+    call(&st, "", Some(&cancel(1)), S::OK).await;
+    call(&st, "", Some(&cancel(1)), S::CONFLICT).await;
+    assert_eq!(cms.status(), "published");
+    assert!(cms.writes().is_empty());
+
+    // cancelled: back to the drafts on the site
+    cms.set(draft());
+    let mut again = add.clone();
+    again["revision"] = json!(2);
+    call(&st, "", Some(&again), S::OK).await;
+    assert_eq!(cms.status(), "scheduled");
     // with the strategy switched off the queue takes no new dates, but can still be read and cancelled
     let mut off = active.clone();
     off["strategyEnabled"] = json!(false);
     fs::write(&plan, off.to_string()).unwrap();
     assert_eq!(call(&st, "", None, S::OK).await["total"], 1);
-    let mut again = add.clone();
-    again["revision"] = json!(1);
-    call(&st, "", Some(&again), S::NOT_FOUND).await;
-    call(&st, "", Some(&cancel), S::OK).await;
-    call(&st, "", Some(&cancel), S::CONFLICT).await;
-    fs::write(&plan, active.to_string()).unwrap();
-    call(&st, "", Some(&add), S::BAD_GATEWAY).await;
+    let mut more = add.clone();
+    more["revision"] = json!(3);
+    call(&st, "", Some(&more), S::NOT_FOUND).await;
+    // the site does not answer: the date stays, or it would still go out
+    cms.answers.lock().unwrap().push(S::SERVICE_UNAVAILABLE);
+    call(&st, "", Some(&cancel(3)), S::BAD_GATEWAY).await;
+    assert_eq!(call(&st, "", None, S::OK).await["total"], 1);
+    assert_eq!(cms.status(), "scheduled");
+    call(&st, "", Some(&cancel(3)), S::OK).await;
+    assert_eq!(cms.status(), "draft");
+    assert_eq!(cms.writes().last().unwrap(), &json!({"status":"draft","from":"scheduled"}));
     assert_eq!(call(&st, "", None, S::OK).await["total"], 0);
+    fs::write(&plan, active.to_string()).unwrap();
+
+    // the queue changes while the site schedules: the site takes it back
+    let (path, during) = (queue_path.clone(), editorial::read(&queue_path, LIMIT).unwrap());
+    *cms.during.lock().unwrap() = Some(Box::new(move || {
+        let mut moved = during;
+        moved["revision"] = json!(9);
+        editorial::replace(&path, &moved).unwrap();
+    }));
+    let mut raced = add.clone();
+    raced["revision"] = json!(4);
+    call(&st, "", Some(&raced), S::CONFLICT).await;
+    assert_eq!(cms.status(), "draft");
+    assert_eq!(cms.writes().last().unwrap(), &json!({"status":"draft","from":"scheduled"}));
+    assert_eq!(call(&st, "", None, S::OK).await["total"], 0);
+
+    // the site is down: no new date, and no cancel of one it may still publish
+    let mut last = add.clone();
+    last["revision"] = json!(9);
+    call(&st, "", Some(&last), S::OK).await;
+    site.abort();
+    let _ = site.await;
+    let mut late = add.clone();
+    late["revision"] = json!(10);
+    late["article"] = json!(10);
+    call(&st, "", Some(&late), S::BAD_GATEWAY).await;
+    call(&st, "", Some(&cancel(10)), S::BAD_GATEWAY).await;
+    assert_eq!(call(&st, "", None, S::OK).await["total"], 1);
+    let mut saved = editorial::read(&queue_path, LIMIT).unwrap();
     saved["site"] = json!("elsewhere");
     editorial::replace(&queue_path, &saved).unwrap();
-    call(&st, "", Some(&cancel), S::INTERNAL_SERVER_ERROR).await;
+    call(&st, "", Some(&cancel(10)), S::INTERNAL_SERVER_ERROR).await;
     assert_eq!(editorial::read(&queue_path, LIMIT).unwrap(), saved);
-    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    saved["site"] = json!("news");
+    editorial::replace(&queue_path, &saved).unwrap();
+    // a server removed from the admin has nothing left to cancel
+    st.db.with(|c| c.execute("DELETE FROM servers WHERE id = 1", [])).unwrap();
+    call(&st, "", Some(&cancel(10)), S::OK).await;
+    assert_eq!(editorial::read(&queue_path, LIMIT).unwrap()["items"], json!([]));
     assert_eq!(fs::read_to_string(root.join("1-news.state.json")).unwrap(), "untouched");
     assert_eq!(fs::read_to_string(plan).unwrap(), active.to_string());
     drop(st);

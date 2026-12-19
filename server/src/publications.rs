@@ -1,6 +1,10 @@
-//! Release dates for individually reviewed drafts. The site API can only change
-//! status unconditionally. Only the editor may do that. This module makes GETs
-//! to the site and persists decisions, never texts or signed preview links.
+//! Release dates for individually reviewed drafts. A date sets the article
+//! `scheduled` on its site server, which publishes it by itself at that time,
+//! and only with the texts that were reviewed: the site refuses the date if a
+//! text was saved since the check (`revisions`) and takes the article back to
+//! the drafts if one is saved before the date. Cancelling sets it back to
+//! `draft` there, and never touches an article that is already out. This module
+//! persists decisions, never texts or signed preview links.
 
 use std::{fs, io, path::Path as FilePath, sync::Mutex};
 
@@ -72,37 +76,44 @@ impl Queue {
         self.items.iter().find(|e| e.article == id)
     }
 
-    fn apply(&mut self, change: Change) -> Result<(), Response> {
-        let revision = match &change {
+    /// Whether the change fits the queue as it is; checked before the site is asked, and again
+    /// under the write lock.
+    fn admits(&self, change: &Change) -> Result<(), Response> {
+        let revision = match change {
             Change::Schedule { revision, .. } | Change::Cancel { revision, .. } => *revision,
         };
         if self.revision != revision {
             return Err(conflict());
         }
-        let next = revision.checked_add(1).ok_or_else(conflict)?;
+        revision.checked_add(1).ok_or_else(conflict)?;
         match change {
-            Change::Schedule {
-                article,
-                at,
-                version,
-                reviewed,
-                ..
-            } => {
-                if !reviewed || at <= now_secs() || at > LAST_SECOND {
+            Change::Schedule { article, at, reviewed, .. } => {
+                if !reviewed || *at <= now_secs() || *at > LAST_SECOND {
                     return Err(error(StatusCode::BAD_REQUEST, "Проверьте текст и выберите время в будущем."));
                 }
-                if self.lookup(article).is_some() {
+                if self.lookup(*article).is_some() {
                     return Err(error(StatusCode::CONFLICT, "Статья уже в очереди. Сначала отмените прежнюю дату."));
                 }
+            }
+            Change::Cancel { article, .. } => {
+                self.lookup(*article).ok_or_else(conflict)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, change: Change) -> Result<(), Response> {
+        self.admits(&change)?;
+        match change {
+            Change::Schedule { article, at, version, .. } => {
                 self.items.push(Entry { article, at, version });
                 self.items.sort_by_key(|e| e.at);
             }
             Change::Cancel { article, .. } => {
-                let index = self.items.iter().position(|e| e.article == article).ok_or_else(conflict)?;
-                self.items.remove(index);
+                self.items.retain(|e| e.article != article);
             }
         }
-        self.revision = next;
+        self.revision += 1;
         Ok(())
     }
 }
@@ -185,6 +196,28 @@ fn unavailable() -> Response {
     error(StatusCode::BAD_GATEWAY, "Не удалось проверить статью на сервере сайта.")
 }
 
+fn not_cancelled() -> Response {
+    error(StatusCode::BAD_GATEWAY, "Сайт не ответил, публикация на нём не отменена. Попробуйте ещё раз.")
+}
+
+/// `POST articles/{id}/status` on the site; its answer's status, `None` without an answer.
+async fn set_status(st: &Shared, s: &servers::Server, id: i64, body: Value) -> Option<StatusCode> {
+    let body = Bytes::from(body.to_string());
+    match servers::call(st, s, Method::POST, &format!("articles/{id}/status"), "editorial", Some(body)).await {
+        Ok((code, ..)) => Some(code),
+        Err(e) => {
+            eprintln!("publication queue: article {id}: {e}");
+            None
+        }
+    }
+}
+
+/// Back to the drafts on the site, if it is still scheduled there (`from`: never an article
+/// that is already out).
+async fn unschedule(st: &Shared, s: &servers::Server, id: i64) -> Option<StatusCode> {
+    set_status(st, s, id, json!({"status": "draft", "from": "scheduled"})).await
+}
+
 async fn article(st: &Shared, s: &servers::Server, site: &str, id: i64) -> Result<Value, Response> {
     if id < 1 {
         return Err(missing());
@@ -201,7 +234,7 @@ async fn article(st: &Shared, s: &servers::Server, site: &str, id: i64) -> Resul
     }
     let source = v["sourceLang"].as_str().ok_or_else(unavailable)?;
     let texts = v["texts"].as_object().ok_or_else(unavailable)?;
-    if !matches!(a["status"].as_str(), Some("draft" | "published"))
+    if !matches!(a["status"].as_str(), Some("draft" | "scheduled" | "published"))
         || !["type", "slug", "created"].iter().all(|k| a[k].as_str().is_some_and(|s| !s.is_empty()))
         || !texts.contains_key(source)
         || !v["revisions"].is_u64()
@@ -216,17 +249,19 @@ async fn article(st: &Shared, s: &servers::Server, site: &str, id: i64) -> Resul
     {
         return Err(unavailable());
     }
-    // Status and first publication time change on release. Compare the content
-    // separately so a different version published by hand is never marked done.
+    // Status, release time and first publication time change on release. Compare the
+    // content separately so a different version published by hand is never marked done.
     let mut meta = a.clone();
     if let Some(fields) = meta.as_object_mut() {
         fields.remove("status");
         fields.remove("published");
+        fields.remove("publish_at");
     }
     let bytes = serde_json::to_vec(&(s.id, &s.url, meta, source, texts, &v["revisions"])).map_err(|_| unavailable())?;
     let version = URL_SAFE_NO_PAD.encode(digest(&SHA256, &bytes));
     let mut out = json!({"article": id, "title": texts[source]["title"], "source": source, "version": version,
-        "slug": a["slug"], "type": a["type"], "tool": a["tool"], "status": a["status"]});
+        "slug": a["slug"], "type": a["type"], "tool": a["tool"], "status": a["status"], "publishAt": a["publish_at"],
+        "revisions": v["revisions"]});
     // Return only editor fields. In particular, omit expiring signed previews.
     for text in v["texts"].as_object_mut().unwrap().values_mut() {
         text.as_object_mut().unwrap().retain(|k, _| {
@@ -240,9 +275,14 @@ async fn article(st: &Shared, s: &servers::Server, site: &str, id: i64) -> Resul
     Ok(out)
 }
 
+/// A draft not yet released; with `expected` (it is queued with that version) it may already be
+/// scheduled on the site.
 fn check_draft(data: &Value, expected: Option<&str>) -> Result<(), Response> {
-    if data["status"] != "draft" {
-        return Err(error(StatusCode::CONFLICT, "Статья уже опубликована."));
+    match data["status"].as_str() {
+        Some("draft") => {}
+        Some("scheduled") if expected.is_some() => {}
+        Some("scheduled") => return Err(error(StatusCode::CONFLICT, "Статья уже запланирована на сайте.")),
+        _ => return Err(error(StatusCode::CONFLICT, "Статья уже опубликована.")),
     }
     if expected.is_some_and(|version| data["version"] != version) {
         return Err(changed());
@@ -286,12 +326,16 @@ async fn get(st: Shared, server: i64, site: String, view: View) -> Result<Respon
                 Err(_) => "unavailable",
                 Ok(data) => {
                     item["title"] = data["title"].clone();
-                    match (data["status"] == "published", data["version"] == e.version) {
-                        (true, true) => "published",
-                        (true, false) => "different",
-                        (false, false) => "changed",
-                        _ if e.at <= now_secs() => "due",
-                        _ => "scheduled",
+                    match (data["status"].as_str(), data["version"] == e.version) {
+                        (Some("published"), true) => "published",
+                        (Some("published"), false) => "different",
+                        (_, false) => "changed",
+                        // the site publishes it by itself; past the date it has not yet
+                        (Some("scheduled"), true) if e.at <= now_secs() => "due",
+                        (Some("scheduled"), true) => "scheduled",
+                        // a draft on the site: its date was taken back there, or it was queued
+                        // before the sites published by themselves
+                        _ => "unscheduled",
                     }
                 }
             };
@@ -312,15 +356,63 @@ pub async fn show(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
 
 async fn update(st: Shared, server: i64, site: String, body: Bytes) -> Result<Response, Response> {
     let change: Change = parse(&body)?;
-    if let Change::Schedule { article: id, version, .. } = &change {
-        queue(&st, server, &site, None, true).await?;
-        let s = servers::find(&st, server).await?;
-        let data = article(&st, &s, &site, *id).await?;
-        check_draft(&data, Some(version))?;
+    match &change {
+        Change::Schedule { article: id, version, at, .. } => {
+            let (id, at) = (*id, *at);
+            queue(&st, server, &site, None, true).await?.admits(&change)?;
+            let s = servers::find(&st, server).await?;
+            let data = article(&st, &s, &site, id).await?;
+            check_draft(&data, None)?;
+            if data["version"] != version.as_str() {
+                return Err(changed());
+            }
+            // the site publishes it by itself at `at`, with the texts that were checked only
+            let body = json!({"status": "scheduled", "publish_at": at, "revisions": data["revisions"], "from": "draft"});
+            match set_status(&st, &s, id, body).await {
+                Some(code) if code.is_success() => {}
+                Some(StatusCode::CONFLICT) => return Err(changed()),
+                Some(StatusCode::NOT_FOUND) => return Err(missing()),
+                Some(StatusCode::BAD_REQUEST) => {
+                    return Err(error(StatusCode::BAD_GATEWAY, "Сервер сайта не умеет откладывать публикацию: обновите его."));
+                }
+                _ => return Err(error(StatusCode::BAD_GATEWAY, "Не удалось запланировать статью на сервере сайта.")),
+            }
+            match queue(&st, server, &site, Some(change), false).await {
+                Ok(q) => Ok(json_ok(&json!({"revision": q.revision}))),
+                Err(r) => {
+                    // the queue changed meanwhile: the site must not publish what it does not list
+                    unschedule(&st, &s, id).await;
+                    Err(r)
+                }
+            }
+        }
+        Change::Cancel { article: id, .. } => {
+            let id = *id;
+            queue(&st, server, &site, None, false).await?.admits(&change)?;
+            // A date only taken off the list would still go out: the site goes first. A server
+            // removed from the admin has nothing left to cancel.
+            let s = match servers::find(&st, server).await {
+                Ok(s) => Some(s),
+                Err(r) if r.status() == StatusCode::NOT_FOUND => None,
+                Err(r) => return Err(r),
+            };
+            if let Some(s) = s {
+                match article(&st, &s, &site, id).await {
+                    // only what is scheduled there: an older site server ignores `from`
+                    Ok(data) if data["status"] == "scheduled" => match unschedule(&st, &s, id).await {
+                        // 409: no longer scheduled there (out already, or a draft)
+                        Some(code) if code.is_success() || code == StatusCode::CONFLICT || code == StatusCode::NOT_FOUND => {}
+                        _ => return Err(not_cancelled()),
+                    },
+                    Ok(_) => {}
+                    Err(r) if r.status() == StatusCode::NOT_FOUND => {}
+                    Err(_) => return Err(not_cancelled()),
+                }
+            }
+            let q = queue(&st, server, &site, Some(change), false).await?;
+            Ok(json_ok(&json!({"revision": q.revision})))
+        }
     }
-    // A user must still be able to cancel when the site is unavailable.
-    let q = queue(&st, server, &site, Some(change), false).await?;
-    Ok(json_ok(&json!({"revision": q.revision})))
 }
 
 pub async fn edit(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>, body: Bytes) -> Response {

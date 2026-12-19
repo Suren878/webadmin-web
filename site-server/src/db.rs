@@ -63,6 +63,9 @@ pub struct Article {
     pub status: String,
     pub created: String,
     pub published: Option<String>,
+    /// When a `scheduled` article goes out (RFC 3339, UTC); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_at: Option<String>,
 }
 
 impl Article {
@@ -76,7 +79,7 @@ impl Article {
     }
 }
 
-const ARTICLE_COLS: &str = "a.id, a.site, a.type, a.slug, a.tool, a.status, a.created, a.published";
+const ARTICLE_COLS: &str = "a.id, a.site, a.type, a.slug, a.tool, a.status, a.created, a.published, a.publish_at";
 
 fn article_row(r: &rusqlite::Row) -> rusqlite::Result<Article> {
     Ok(Article {
@@ -88,6 +91,7 @@ fn article_row(r: &rusqlite::Row) -> rusqlite::Result<Article> {
         status: r.get(5)?,
         created: r.get(6)?,
         published: r.get(7)?,
+        publish_at: r.get(8)?,
     })
 }
 
@@ -101,7 +105,50 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
     if !has("texts", "keywords")? {
         c.execute_batch("ALTER TABLE texts ADD COLUMN keywords TEXT NOT NULL DEFAULT ''")?;
     }
+    // an `articles` table from before scheduled publication: its status check is part of the table,
+    // so the table is made again as schema.sql has it (SQLite's own way of changing a table)
+    let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'articles'", [], |r| r.get(0))?;
+    if !sql.contains("'scheduled'") || !has("articles", "publish_rev")? {
+        rebuild_articles(c)?;
+    }
     Ok(())
+}
+
+/// `articles` as schema.sql makes it, with every row kept. Texts, revisions and the log refer to
+/// it by name, so they follow it; foreign keys are off meanwhile so nothing is deleted with it.
+fn rebuild_articles(c: &Connection) -> rusqlite::Result<()> {
+    const HEAD: &str = "CREATE TABLE IF NOT EXISTS articles (";
+    let start = SCHEMA.find(HEAD).expect("schema.sql makes articles");
+    let end = start + SCHEMA[start..].find(");").expect("the statement ends") + 2;
+    let create = SCHEMA[start..end].replacen(HEAD, "CREATE TABLE articles_new (", 1);
+    c.pragma_update(None, "foreign_keys", "OFF")?;
+    let done = c.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         {create}
+         INSERT INTO articles_new (id, site, type, slug, tool, status, created, published)
+             SELECT id, site, type, slug, tool, status, created, published FROM articles;
+         DROP TABLE articles;
+         ALTER TABLE articles_new RENAME TO articles;
+         CREATE INDEX IF NOT EXISTS articles_list ON articles (site, type, status, published);"
+    ));
+    let checked = done.and_then(|()| {
+        let broken: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        if broken == 0 {
+            Ok(())
+        } else {
+            let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY);
+            Err(rusqlite::Error::SqliteFailure(code, Some(format!("{broken} rows lost their article"))))
+        }
+    });
+    let finished = match checked {
+        Ok(()) => c.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    };
+    c.pragma_update(None, "foreign_keys", "ON")?;
+    finished
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -492,7 +539,7 @@ pub fn admin_list(c: &Connection, f: &AdminFilter) -> rusqlite::Result<(i64, Vec
     args.push(f.offset.into());
     let rows = st
         .query_map(params_from_iter(args.iter()), |r| {
-            Ok(AdminRow { article: article_row(r)?, title: r.get(8)?, version: r.get(9)?, updated: r.get(10)? })
+            Ok(AdminRow { article: article_row(r)?, title: r.get(9)?, version: r.get(10)?, updated: r.get(11)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((total, rows))
@@ -607,19 +654,24 @@ pub fn save_text(
         author,
         &serde_json::json!({ "text": t, "version": version, "sourceVersion": source_version }),
     )?;
+    // a scheduled article goes out only as it was when scheduled
+    unschedule(&tx, id)?;
     let saved = text(&tx, id, lang)?.expect("row just written");
     tx.commit()?;
     Ok(saved)
 }
 
 /// `published` sets the first publication date once; `live_paths` (the article's paths in every
-/// language it has) stop being gone.
-pub fn set_status(c: &mut Connection, a: &Article, status: &str, live_paths: &[String]) -> rusqlite::Result<()> {
+/// language it has) stop being gone. `publish_at` is for `scheduled` (RFC 3339, UTC): the article
+/// is pinned to its newest revision then (see [`due`]); any other status clears it.
+pub fn set_status(c: &mut Connection, a: &Article, status: &str, publish_at: Option<&str>, live_paths: &[String]) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
+    let publish_at = publish_at.filter(|_| status == "scheduled");
     tx.execute(
-        "UPDATE articles SET status = ?2, published = CASE WHEN ?2 = 'published' AND published IS NULL THEN ?3 ELSE published END \
+        "UPDATE articles SET status = ?2, published = CASE WHEN ?2 = 'published' AND published IS NULL THEN ?3 ELSE published END, \
+         publish_at = ?4, publish_rev = CASE WHEN ?4 IS NULL THEN NULL ELSE (SELECT MAX(id) FROM revisions WHERE article_id = ?1) END \
          WHERE id = ?1",
-        params![a.id, status, now_rfc3339()],
+        params![a.id, status, now_rfc3339(), publish_at],
     )?;
     if status == "published" {
         for p in live_paths {
@@ -627,6 +679,63 @@ pub fn set_status(c: &mut Connection, a: &Article, status: &str, live_paths: &[S
         }
     }
     tx.commit()
+}
+
+/// A scheduled article back to the drafts (its texts or address changed). True when it was scheduled.
+pub fn unschedule(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    Ok(c.execute(
+        "UPDATE articles SET status = 'draft', publish_at = NULL, publish_rev = NULL WHERE id = ?1 AND status = 'scheduled'",
+        [id],
+    )? > 0)
+}
+
+/// A scheduled article whose time has come.
+pub struct Due {
+    pub article: Article,
+    /// Its texts are still the ones it was scheduled with.
+    pub unchanged: bool,
+}
+
+/// Scheduled articles with `publish_at` at or before `now` (Unix seconds), oldest first.
+pub fn due(c: &Connection, now: i64) -> rusqlite::Result<Vec<Due>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {ARTICLE_COLS}, a.publish_rev IS (SELECT MAX(id) FROM revisions WHERE article_id = a.id) \
+         FROM articles a WHERE a.status = 'scheduled' AND CAST(strftime('%s', a.publish_at) AS INTEGER) <= ?1 \
+         ORDER BY a.publish_at, a.id"
+    ))?;
+    st.query_map([now], |r| Ok(Due { article: article_row(r)?, unchanged: r.get(9)? }))?.collect()
+}
+
+/// The earliest `publish_at` after `now` of a scheduled article (Unix seconds).
+pub fn next_due(c: &Connection, now: i64) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT MIN(t) FROM (SELECT CAST(strftime('%s', publish_at) AS INTEGER) AS t FROM articles WHERE status = 'scheduled') WHERE t > ?1",
+        [now],
+        |r| r.get(0),
+    )
+}
+
+/// Publishes a scheduled article at its time: the first publication date is the scheduled one.
+/// False when it is no longer scheduled (someone changed it meanwhile).
+pub fn publish_scheduled(c: &mut Connection, a: &Article, live_paths: &[String]) -> rusqlite::Result<bool> {
+    let tx = c.transaction()?;
+    let n = tx.execute(
+        "UPDATE articles SET status = 'published', published = COALESCE(published, publish_at), publish_at = NULL, publish_rev = NULL \
+         WHERE id = ?1 AND status = 'scheduled' AND publish_at IS ?2",
+        params![a.id, a.publish_at],
+    )?;
+    if n > 0 {
+        for p in live_paths {
+            clear_gone(&tx, &a.site, p)?;
+        }
+    }
+    tx.commit()?;
+    Ok(n > 0)
+}
+
+/// Revisions saved of an article (every text save adds one).
+pub fn revision_count(c: &Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COUNT(*) FROM revisions WHERE article_id = ?1", [id], |r| r.get(0))
 }
 
 /// New slug/tool. `moved` = `(old path, new path)` per language: old paths answer 301 to the new ones.
@@ -639,6 +748,10 @@ pub fn update_meta(
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     tx.execute("UPDATE articles SET slug = ?2, tool = ?3 WHERE id = ?1", params![a.id, slug, tool])?;
+    // a scheduled article goes out only as it was when scheduled
+    if a.slug != slug || a.tool.as_deref() != tool {
+        unschedule(&tx, a.id)?;
+    }
     // the marks on the admin's charts: a new tool block or address
     for (what, before, after) in [("tool", a.tool.as_deref().unwrap_or(""), tool.unwrap_or("")), ("slug", a.slug.as_str(), slug)] {
         if before != after {

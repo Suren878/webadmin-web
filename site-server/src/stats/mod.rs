@@ -999,6 +999,8 @@ mod tests {
             db: crate::db::Db::open(&data.0.join("sites.sqlite")).unwrap(),
             stats: Some(stats),
             pages: crate::articles::PageCache::new(1 << 20),
+            schedule: crate::schedule::Schedule::default(),
+            indexnow: crate::indexnow::IndexNow::off(),
         };
         (st, dir, data)
     }
@@ -1070,7 +1072,7 @@ mod tests {
                     let id = crate::db::create(c, &crate::db::NewArticle { site: "pdf", kind: "guides", slug, tool: None, lang: "en", text: &t }, "test")?;
                     if publish {
                         let a = crate::db::article_by_id(c, id)?.unwrap();
-                        crate::db::set_status(c, &a, "published", &[])?;
+                        crate::db::set_status(c, &a, "published", None, &[])?;
                     }
                     Ok(())
                 })

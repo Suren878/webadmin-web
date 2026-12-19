@@ -2,7 +2,7 @@
 	// The articles of a site: search, type, status, what lacks a translation. A row opens the editor.
 	import { serverApi } from '../lib/api.js';
 	import { route, setQuery, query, go, to } from '../lib/router.svelte.js';
-	import { date, ago, num, langName } from '../lib/format.js';
+	import { date, dateTime, ago, num, langName } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
 	import { untranslated } from '../lib/state.svelte.js';
 
@@ -72,7 +72,7 @@
 			</select>
 		{/if}
 		<div class="seg">
-			{#each [['', 'Все'], ['published', 'Опубликованы'], ['draft', 'Черновики']] as [v, l] (v)}
+			{#each [['', 'Все'], ['published', 'Опубликованы'], ['scheduled', 'Запланированы'], ['draft', 'Черновики']] as [v, l] (v)}
 				<button class:on={(q.get('status') ?? '') === v} onclick={() => setQuery({ status: v || null, page: null })}>{l}</button>
 			{/each}
 		</div>
@@ -116,7 +116,7 @@
 								<div class="faint mono ellipsis">{a.slug}{a.tool ? ` · ${a.tool}` : ''}</div>
 							</td>
 							{#if types.length > 1}<td class="muted c-type">{typeTitle(a.type)}</td>{/if}
-							<td>{#if a.status === 'published'}<span class="pill ok">Опубликована</span>{:else}<span class="pill">Черновик</span>{/if}</td>
+							<td>{#if a.status === 'published'}<span class="pill ok">Опубликована</span>{:else if a.status === 'scheduled'}<span class="pill accent" title={dateTime(a.publish_at)}>Запланирована</span>{:else}<span class="pill">Черновик</span>{/if}</td>
 							{#if langs.length > 1}
 								<td class="c-langs">
 									<div class="cov" title="Переводы актуальны: {a.fresh} из {a.of}{stale ? `, устарели: ${stale}` : ''}">

@@ -20,6 +20,10 @@ export const IMAGE_BYTES_MAX = 300 * 1024;
 export const COVER_WIDTH_MIN = 1200;
 /** Share of the words the main phrase may take before the text reads as stuffed. */
 export const DENSITY_MAX = 0.03;
+/** Words in a row that make one shingle when paragraphs are compared (letters ×2 in scripts without spaces). */
+export const SHINGLE = 5;
+/** Share of the shorter paragraph's shingles found in another one before the two read as one block said twice. */
+export const REPEAT_MIN = 0.5;
 
 const IMAGE_TYPES = ['webp', 'avif', 'jpg', 'jpeg', 'png', 'svg', 'gif'];
 
@@ -209,6 +213,57 @@ function plain(s) {
 		.replace(/[*_`~>#|]/g, ' ');
 }
 
+/** A text as one line of its words: case, punctuation and Markdown marks don't count. */
+const flat = (s) => tokens(plain(s)).join(' ');
+
+/** The start of a text, at most `max` wide, for a message. */
+function excerpt(s, max = 40) {
+	const t = plain(s).replace(/\s+/g, ' ').trim();
+	let out = '';
+	for (const ch of t) {
+		if (width(out + ch) > max) return `${out.trimEnd()}…`;
+		out += ch;
+	}
+	return out;
+}
+
+/**
+ * The shingles of a paragraph: every run of SHINGLE words, or of twice as many letters where
+ * the script has no spaces between words (CJK, Thai). Null when the paragraph is too short to
+ * be a block worth comparing (fewer than two shingles' worth).
+ */
+function shingles(s) {
+	const units = tokens(plain(s)).flatMap((t) => (UNSPACED.test(t) ? [...t] : [t]));
+	const letters = units.filter((u) => u.length === 1 && UNSPACED.test(u)).length;
+	const k = letters * 2 > units.length ? SHINGLE * 2 : SHINGLE;
+	if (units.length < k * 2) return null;
+	const out = new Set();
+	for (let i = 0; i + k <= units.length; i++) out.add(units.slice(i, i + k).join(' '));
+	return out;
+}
+
+/** Pairs of paragraphs that say nearly the same: `[later, earlier]`, each later one once. */
+function repeats(paragraphs) {
+	const sets = paragraphs.map(shingles);
+	const out = [];
+	for (let j = 1; j < sets.length; j++) {
+		const b = sets[j];
+		if (!b) continue;
+		for (let i = 0; i < j; i++) {
+			const a = sets[i];
+			if (!a) continue;
+			const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+			let shared = 0;
+			for (const s of small) if (big.has(s)) shared++;
+			if (shared / small.size >= REPEAT_MIN) {
+				out.push([j, i]);
+				break;
+			}
+		}
+	}
+	return out;
+}
+
 const own = (href, origin) => href.startsWith('/') && !href.startsWith('//') ? true : !!origin && (href === origin || href.startsWith(`${origin.replace(/\/$/, '')}/`));
 const internal = (href, origin) => /^(tool|article):/.test(href) || href.startsWith('#') || own(href, origin) || (!/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//'));
 
@@ -219,11 +274,15 @@ const internal = (href, origin) => /^(tool|article):/.test(href) || href.startsW
  *   slug?: string,
  *   source?: boolean,
  *   origin?: string,
- *   image?: (src: string) => { bytes?: number, width?: number, height?: number } | null | undefined
+ *   image?: (src: string) => { bytes?: number, width?: number, height?: number } | null | undefined,
+ *   tool?: string | null,
+ *   tools?: string[]
  * }} [opts] `slug`: the article's address word (checked for the main phrase in the source
  *   language); `source`: this is the source-language text; `origin`: the site's address, whose
  *   absolute links are its own; `image`: what is known about an image file (null: there is none;
- *   undefined: unknown, not checked).
+ *   undefined: unknown, not checked); `tool`: the article's own tool, which its page shows even
+ *   where the text has no `{{tool}}`; `tools`: the site's tools (an empty list: the site has none,
+ *   so no text is asked to lead to one; undefined: unknown).
  * @returns {{ level: 'error' | 'warning', code: string, vars?: Record<string, string | number> }[]}
  */
 export function checkArticle(text, opts = {}) {
@@ -256,6 +315,12 @@ export function checkArticle(text, opts = {}) {
 	if (!h1) error('h1_missing');
 	else if (width(h1) > H1_MAX) warn('h1_long', { n: width(h1), max: H1_MAX });
 	if (!lead) warn('lead_missing');
+	// the description is the snippet under the result: one copied from the lead or the opening
+	// says nothing the page doesn't, and a cut-off copy ends mid-word
+	const d = flat(description);
+	const copies = (src) => !!d && (d === src || (width(d) >= DESCRIPTION_MIN * 0.6 && src.startsWith(d)));
+	const leadCopied = copies(flat(lead));
+	if (leadCopied) warn('description_is_lead', { what: 'lead' });
 
 	// the text and its headings
 	if (!body.trim()) {
@@ -263,6 +328,7 @@ export function checkArticle(text, opts = {}) {
 		return out;
 	}
 	const b = parseBody(body);
+	if (!leadCopied && b.paragraphs.length && copies(flat(b.paragraphs[0]))) warn('description_is_lead', { what: 'paragraph' });
 	const words = Math.round(countWords(b.text));
 	if (words < WORDS_MIN) warn('words_few', { n: words, min: WORDS_MIN });
 	let prev = 1;
@@ -283,6 +349,8 @@ export function checkArticle(text, opts = {}) {
 	const h2 = b.headings.filter((h) => h.level === 2);
 	if (h2.length < 2 && words >= WORDS_MIN) warn('h2_few', { n: h2.length });
 	if (b.tools > 1) warn('tool_twice', { n: b.tools });
+	// a block said twice: what generated texts do to fill a length
+	for (const [j, i] of repeats(b.paragraphs).slice(0, 3)) warn('paragraph_repeat', { text: excerpt(b.paragraphs[j]), other: excerpt(b.paragraphs[i]) });
 
 	// images
 	if (!b.images.length) warn('img_none');
@@ -317,6 +385,16 @@ export function checkArticle(text, opts = {}) {
 	if (items.some((f) => !String(f?.q ?? '').trim() !== !String(f?.a ?? '').trim())) error('faq_incomplete');
 	if (!items.some((f) => String(f?.q ?? '').trim())) warn('faq_none');
 
+	// the way to what the site offers: its tool in the text ({{tool}}), a link to a tool (in the
+	// text or an answer), or the article's own tool, which the page shows after the lead
+	const toTool =
+		b.tools > 0 ||
+		b.links.some((l) => l.href.startsWith('tool:')) ||
+		items.some((f) => /\]\(\s*<?tool:/.test(String(f?.a ?? ''))) ||
+		!!opts.tool ||
+		(Array.isArray(opts.tools) && !opts.tools.length);
+	if (!toTool) warn('tool_link_none');
+
 	// the search phrases: the main one belongs in the title, H1, description, the opening, a
 	// heading, an image's description and the address, without filling the text with it
 	const keys = keywordList(text?.keywords);
@@ -348,6 +426,8 @@ const RU = {
 	h1_missing: () => 'Нет H1.',
 	h1_long: (v) => `H1 длинный: ${v.n} симв., лучше до ${v.max}.`,
 	lead_missing: () => 'Нет вводного абзаца (lead): короткий ответ в начале чаще попадает в ответы поиска и ИИ.',
+	description_is_lead: (v) =>
+		`Описание (description) повторяет ${v.what === 'paragraph' ? 'начало первого абзаца' : 'вводный абзац (lead)'}: напишите его отдельно — что человек найдёт на странице и почему стоит открыть её.`,
 	body_missing: () => 'Нет текста статьи.',
 	words_few: (v) => `В тексте ${v.n} слов: от ${v.min} статья обычно ранжируется лучше.`,
 	body_h1: (v) => `В тексте заголовок первого уровня «${v.text}»: H1 на странице один — заголовок статьи. Начинайте разделы с ##.`,
@@ -356,6 +436,8 @@ const RU = {
 	heading_id_duplicate: (v) => `Якорь {#${v.id}} у двух заголовков.`,
 	h2_few: (v) => `Разделов (##) ${v.n}: длинный текст без подзаголовков хуже читается и хуже попадает в ответы поиска.`,
 	tool_twice: (v) => `{{tool}} стоит ${v.n} раза: инструмент встанет только на первое место.`,
+	paragraph_repeat: (v) => `Абзац «${v.text}» почти повторяет абзац «${v.other}»: повторы поисковики считают водой. Оставьте один.`,
+	tool_link_none: () => 'Статья никуда не ведёт: нет {{tool}}, ссылки на инструмент (tool:id) и инструмента статьи. Покажите, где сделать то, о чём текст.',
 	img_none: () => 'В статье нет картинки: она не попадёт в поиск по картинкам, а в соцсетях покажется общая картинка сайта.',
 	img_http: (v) => `Картинка по http: ${v.src} — браузер её не покажет на https-странице.`,
 	img_external: (v) => `Картинка с чужого сайта: ${v.src} — сайт показывает только свои картинки. Положите файл в static/.`,
@@ -392,6 +474,8 @@ const EN = {
 	h1_missing: () => 'No H1.',
 	h1_long: (v) => `The H1 is long: ${v.n} characters, keep it under ${v.max}.`,
 	lead_missing: () => 'No lead: a short answer at the top gets into search and AI answers more often.',
+	description_is_lead: (v) =>
+		`The description repeats ${v.what === 'paragraph' ? 'the start of the first paragraph' : 'the lead'}: write it on its own — what the page gives and why open it.`,
 	body_missing: () => 'No body text.',
 	words_few: (v) => `The text has ${v.n} words: from ${v.min} an article usually ranks better.`,
 	body_h1: (v) => `The text has a first-level heading "${v.text}": the page has one H1, the article's. Start sections with ##.`,
@@ -400,6 +484,8 @@ const EN = {
 	heading_id_duplicate: (v) => `Two headings have the anchor {#${v.id}}.`,
 	h2_few: (v) => `${v.n} sections (##): a long text without subheadings reads worse and gets into search answers less.`,
 	tool_twice: (v) => `{{tool}} is there ${v.n} times: the tool goes to the first one only.`,
+	paragraph_repeat: (v) => `The paragraph "${v.text}" nearly repeats "${v.other}": search engines read repeats as filler. Keep one.`,
+	tool_link_none: () => 'The article leads nowhere: no {{tool}}, no link to a tool (tool:id) and no tool of its own. Show where to do what the text is about.',
 	img_none: () => 'The article has no image: it won\'t show in image search, and shared links show the site\'s picture.',
 	img_http: (v) => `An image over http: ${v.src} — browsers don't show it on an https page.`,
 	img_external: (v) => `An image from another site: ${v.src} — the site shows only its own images. Put the file in static/.`,

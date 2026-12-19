@@ -1,10 +1,12 @@
 // GET for the site's src/routes/_site.json/+server.js: what the Rust server needs to know about
 // a build: its languages, article types and their addresses, tool pages (for `tool:` links in
 // articles), the static pages (for the admin), the actions it counts (`stats` of its
-// site.config.js: `{ goal, funnel: [...], events: { id: name | { en, ru } } }`), and the pictures
-// the articles' pages name: the one shared links show and the site's logo, and the folders of
-// the build whose files never change under one address (`immutable: ['/ocr/']`: a new version
-// gets a new path), which the server lets browsers keep for a year. Not served publicly.
+// site.config.js: `{ goal, funnel: [...], events: { id: name | { en, ru } } }`), the pictures
+// the articles' pages name: the one shared links show and the site's logo, the folders of the
+// build whose files never change under one address (`immutable: ['/ocr/']`: a new version gets a
+// new path), which the server lets browsers keep for a year, and its IndexNow key (`indexNowKey`,
+// also served at /<key>.txt), with which the server tells the search engines about the articles
+// it publishes, edits and takes down. Not served publicly.
 import { SITE } from '../site.js';
 import { DEFAULT_LOCALE } from '../locales.js';
 import { LIVE_LOCALES } from '../server/i18n.js';
@@ -32,7 +34,11 @@ export function siteManifest({ tools = () => ({}) } = {}) {
 			...(SITE.stats ? { stats: SITE.stats } : {}),
 			...(SITE.ogImage ? { ogImage: SITE.ogImage } : {}),
 			...(SITE.logo ? { logo: SITE.logo } : {}),
-			...(SITE.immutable?.length ? { immutable: SITE.immutable } : {})
+			...(SITE.immutable?.length ? { immutable: SITE.immutable } : {}),
+			// the person who writes the articles and the one who checks them (see ../site.js)
+			...(SITE.author ? { author: SITE.author } : {}),
+			...(SITE.reviewer ? { reviewer: SITE.reviewer } : {}),
+			...(SITE.indexNowKey ? { indexNowKey: SITE.indexNowKey } : {})
 		};
 		return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 	};

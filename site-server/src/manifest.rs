@@ -41,6 +41,17 @@ pub struct Manifest {
     /// version gets a new path: `/ocr/`), served to be cached for a year.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub immutable: Vec<String>,
+    /// The person who writes the articles (`author` in the site's `site.config.js`): the articles'
+    /// structured data names them instead of the site. None: the site is the author.
+    #[serde(default, deserialize_with = "person", skip_serializing_if = "Option::is_none")]
+    pub author: Option<Person>,
+    /// The person who checks the articles before they go out: `reviewedBy` of the article's page.
+    #[serde(default, deserialize_with = "person", skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<Person>,
+    /// The site's IndexNow key (its build serves `/<key>.txt`): with it the server tells the search
+    /// engines about the articles it publishes, edits and takes down (`indexnow.rs`). Public by design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_now_key: Option<String>,
 }
 
 /// The actions of a site: the events its pages send, which of them make the funnel, and which
@@ -86,6 +97,73 @@ impl SiteStats {
         }
         self
     }
+}
+
+/// A real person behind the articles: a name, their page, a line about them, their profiles.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    pub name: String,
+    /// Their page: on the site (`/about/`) or elsewhere (`https://…`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// Who they are: one text, or one per language (`{ "en": "…", "ru": "…" }`).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub description: serde_json::Value,
+    /// Their photo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    /// Their profiles elsewhere (`https://…`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_as: Vec<String>,
+}
+
+impl Person {
+    /// What they are said to be in `lang`, else in `fallback`; a plain text is the same in all.
+    pub fn description(&self, lang: &str, fallback: &str) -> Option<&str> {
+        let s = match &self.description {
+            serde_json::Value::String(s) => Some(s.as_str()),
+            serde_json::Value::Object(map) => [lang, fallback]
+                .iter()
+                .find_map(|l| map.get(*l).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())),
+            _ => None,
+        };
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+/// An address a page may name: the site's own path or a web address.
+fn address(s: &str) -> bool {
+    (s.starts_with('/') && !s.starts_with("//")) || s.starts_with("https://") || s.starts_with("http://")
+}
+
+/// A person as the site describes them: a name alone (`"Jane Doe"`) or an object. Anything else,
+/// or no name, is no person, so a mistake there never takes the site's articles down.
+fn person<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Person>, D::Error> {
+    let p = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(name) => Person { name, ..Person::default() },
+        v @ serde_json::Value::Object(_) => match serde_json::from_value::<Person>(v) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let name = p.name.trim().to_owned();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let keep = |s: String| if address(s.trim()) { s.trim().to_owned() } else { String::new() };
+    let description = match p.description {
+        d @ (serde_json::Value::String(_) | serde_json::Value::Object(_)) => d,
+        _ => serde_json::Value::Null,
+    };
+    Ok(Some(Person {
+        name,
+        url: keep(p.url),
+        description,
+        image: keep(p.image),
+        same_as: p.same_as.into_iter().map(|s| s.trim().to_owned()).filter(|s| address(s) && !s.starts_with('/')).collect(),
+    }))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -175,6 +253,14 @@ impl Manifest {
             }
             ok
         });
+        // a key of another shape would only be refused by the engines
+        if let Some(k) = m.index_now_key.take() {
+            if crate::indexnow::valid_key(&k) {
+                m.index_now_key = Some(k);
+            } else {
+                eprintln!("warning: {}: indexNowKey is not 8–128 letters, digits and dashes, IndexNow is off", m.id);
+            }
+        }
         Ok(m)
     }
 
@@ -431,6 +517,29 @@ mod tests {
                 .as_bytes(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn people_are_read_kindly() {
+        let with = |people: &str| {
+            Manifest::parse(format!(r#"{{ "id": "x", "name": "X", "origin": "https://x.com", "defaultLang": "en", "languages": [{{"code":"en"}},{{"code":"ru"}}], {people} }}"#).as_bytes())
+                .unwrap()
+        };
+        // a name alone; an object with what may be shown kept and the rest dropped
+        let m = with(r#""author": "Jane Doe", "reviewer": { "name": "John", "url": "javascript:x", "image": "//cdn.x/a.png", "sameAs": ["http://a.b", "ftp://c"], "description": 3 }"#);
+        assert_eq!(m.author, Some(Person { name: "Jane Doe".into(), ..Person::default() }));
+        assert_eq!(m.reviewer, Some(Person { name: "John".into(), same_as: vec!["http://a.b".into()], ..Person::default() }));
+        // no one: none named, no name, another shape; the site is read all the same
+        for people in [r#""author": null"#, r#""author": { "name": "" }"#, r#""author": 1, "reviewer": [1]"#, r#""author": { "name": "J", "sameAs": "x" }"#] {
+            let m = with(people);
+            assert!(m.author.is_none() && m.reviewer.is_none(), "{people}");
+        }
+        // who they are: in the page's language, else the site's, else not said; one text is for every language
+        let m = with(r#""author": { "name": "J", "description": { "en": "Writes.", "ru": " " } }"#);
+        let p = m.author.unwrap();
+        assert_eq!((p.description("ru", "en"), p.description("de", "en"), p.description("de", "fr")), (Some("Writes."), Some("Writes."), None));
+        let p = with(r#""author": { "name": "J", "description": " Пишет. " }"#).author.unwrap();
+        assert_eq!(p.description("en", "en"), Some("Пишет."));
     }
 
     #[test]
