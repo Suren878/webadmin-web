@@ -36,7 +36,8 @@
 		return v >= 1000 ? `${(v / 1000).toFixed(1).replace('.', ',')} с` : `${Math.round(v)} мс`;
 	}
 	const grade = (m, v) => (v == null ? '' : v <= m.good ? 'good' : v <= m.poor ? 'ni' : 'poor');
-	const GRADE = { good: 'хорошо', ni: 'можно лучше', poor: 'медленно' };
+	// the same words for every metric: «медленно» says nothing of the layout's shifts
+	const GRADE = { good: 'хорошо', ni: 'можно лучше', poor: 'плохо' };
 </script>
 
 <section class="panel">
@@ -62,7 +63,7 @@
 						<span class="m-name">{m.name} <span class="faint">{m.id.toUpperCase()}</span></span>
 						<span class="m-val num">{show(m.id, v?.p75)}</span>
 						{#if v}
-							<span class="m-bar" title="Хорошо {pct(v.good)} · можно лучше {pct(1 - v.good - v.poor)} · медленно {pct(v.poor)}">
+							<span class="m-bar" title="Хорошо {pct(v.good)} · можно лучше {pct(1 - v.good - v.poor)} · плохо {pct(v.poor)}">
 								<span class="g" style:width="{v.good * 100}%"></span><span class="n" style:width="{(1 - v.good - v.poor) * 100}%"></span><span class="p" style:width="{v.poor * 100}%"></span>
 							</span>
 							<span class="m-grade">{GRADE[grade(m, v.p75)]}</span>
@@ -83,7 +84,7 @@
 				</BarRow>
 			{/each}
 			{#if pages.length > LIMIT}
-				<button class="more" onclick={() => (all = !all)}>{all ? 'Свернуть' : `Показать все ${pages.length}`}</button>
+				<button class="more" onclick={() => (all = !all)}>{all ? 'Свернуть' : pages.length >= 40 ? `Показать первые ${pages.length}` : `Показать все ${pages.length}`}</button>
 			{/if}
 			<p class="hint foot">Как оценивает Google: 75% загрузок быстрее этого значения. Хорошо — загрузка до 2,5 с, отклик до 200 мс, сдвиги до 0,1. Фильтры по странице, языку и устройству учитываются, остальные — нет.</p>
 		{/if}

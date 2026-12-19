@@ -118,16 +118,18 @@ export async function loadLive() {
 				const v = await api(`/s/${s.serverId}/stats?${p}`, { quiet: true });
 				app.live[s.key] = v.live?.visitors ?? 0;
 			} catch {
-				/* the server does not answer: no badge */
+				// the server does not answer: no badge, not the last number it gave
+				delete app.live[s.key];
 			}
 		})
 	);
 }
 
 /**
- * The languages of a site that some articles are not translated into, the most missing first:
- * a language just added lacks every article.
- * @returns {{ code: string, name: string, missing: number }[]}
+ * The languages of a site that some articles have no up-to-date text in, the most first: a
+ * language just added lacks every article. `missing` is what `lacking=<code>` lists: articles
+ * without the text (`absent`) and with one older than the original (`stale`).
+ * @returns {{ code: string, name: string, missing: number, absent: number, stale: number }[]}
  */
 export function untranslated(site) {
 	const langs = site?.raw?.langs ?? {};
@@ -135,7 +137,12 @@ export function untranslated(site) {
 	const total = langs[m?.defaultLang]?.present ?? 0;
 	return (m?.languages ?? [])
 		.filter((l) => l.code !== m.defaultLang)
-		.map((l) => ({ code: l.code, name: l.name || l.code, missing: Math.max(0, total - (langs[l.code]?.present ?? 0)) }))
+		.map((l) => {
+			const present = Math.min(total, langs[l.code]?.present ?? 0);
+			// a server from before `fresh` counts every text as up to date
+			const fresh = Math.min(present, langs[l.code]?.fresh ?? present);
+			return { code: l.code, name: l.name || l.code, missing: total - fresh, absent: total - present, stale: present - fresh };
+		})
 		.filter((l) => l.missing > 0)
 		.sort((a, b) => b.missing - a.missing || a.code.localeCompare(b.code));
 }

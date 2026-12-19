@@ -126,6 +126,7 @@
 		{/each}
 	</section>
 	{#if report.capped}<div class="note">Проверены первые {num(report.urls)} адресов — у сайта их больше.</div>{/if}
+	{#if report.timedOut}<div class="note">Проверка не уложилась во время (страницы — 40 минут, внешние ссылки — 10): часть из них не проверена.</div>{/if}
 
 	<section class="panel list">
 		{#each issues as g (g.code)}

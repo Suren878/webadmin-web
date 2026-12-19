@@ -75,9 +75,14 @@ pub fn today() -> i64 {
 
 pub struct Store {
     conn: Mutex<Connection>,
-    /// for reports, so that they neither wait for a load nor hold it up (WAL lets both be)
-    read: Option<Mutex<Connection>>,
+    /// for reports, so that they neither wait for a load nor hold it up (WAL lets both be); a
+    /// few, so that one long report (a year of a big site) does not hold up the others
+    read: Vec<Mutex<Connection>>,
+    next_read: std::sync::atomic::AtomicUsize,
 }
+
+/// How many reports may read at once.
+const READERS: usize = 4;
 
 impl Store {
     pub fn open(path: &FsPath) -> Result<Self, String> {
@@ -91,9 +96,11 @@ impl Store {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         let mut store = Self::init(conn).map_err(|e| e.to_string())?;
-        let read = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| e.to_string())?;
-        read.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
-        store.read = Some(Mutex::new(read));
+        for _ in 0..READERS {
+            let read = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| e.to_string())?;
+            read.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
+            store.read.push(Mutex::new(read));
+        }
         Ok(store)
     }
 
@@ -109,19 +116,28 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         // columns added after the first release
         let _ = conn.execute("ALTER TABLE sites ADD COLUMN final INTEGER", []);
-        Ok(Self { conn: Mutex::new(conn), read: None })
+        Ok(Self { conn: Mutex::new(conn), read: Vec::new(), next_read: Default::default() })
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> rusqlite::Result<R> {
         f(&mut lock(&self.conn))
     }
 
-    /// Reading only (reports): on its own connection where there is one.
+    /// Reading only (reports): on a connection of their own where there are some, a free one
+    /// if one is free, else waiting for one in turn.
     pub fn read<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> rusqlite::Result<R> {
-        match &self.read {
-            Some(r) => f(&mut lock(r)),
-            None => self.with(f),
+        if self.read.is_empty() {
+            return self.with(f);
         }
+        for r in &self.read {
+            match r.try_lock() {
+                Ok(mut c) => return f(&mut c),
+                Err(std::sync::TryLockError::Poisoned(e)) => return f(&mut e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        let i = self.next_read.fetch_add(1, Ordering::Relaxed) % self.read.len();
+        f(&mut lock(&self.read[i]))
     }
 
     pub fn checkpoint(&self) {
@@ -487,7 +503,7 @@ async fn origin_of(st: &Shared, server: i64, site: &str) -> Result<String, Respo
 pub fn set_property_row(c: &Connection, site: &str, property: &str, origin: &str) -> rusqlite::Result<()> {
     let same = c.query_row("SELECT property FROM sites WHERE site = ?1", [site], |r| r.get::<_, String>(0)).optional()?.is_some_and(|p| p == property);
     if !same {
-        for t in ["pages", "queries", "inspected", "index_status", "sites"] {
+        for t in ["pages", "queries", "site_days", "site_rows", "inspected", "index_status", "sites"] {
             c.execute(&format!("DELETE FROM {t} WHERE site = ?1"), [site])?;
         }
     }
@@ -498,7 +514,7 @@ pub fn set_property_row(c: &Connection, site: &str, property: &str, origin: &str
 /// Everything of a server's sites (the server was removed from the admin).
 pub fn forget_server(c: &Connection, server: i64) -> rusqlite::Result<()> {
     let like = format!("{server}/%");
-    for t in ["pages", "queries", "inspected", "index_status", "sites"] {
+    for t in ["pages", "queries", "site_days", "site_rows", "inspected", "index_status", "sites"] {
         c.execute(&format!("DELETE FROM {t} WHERE site LIKE ?1"), [&like])?;
     }
     Ok(())
@@ -587,31 +603,41 @@ pub struct Params {
     pub q: Option<String>,
     #[serde(default)]
     pub parts: Option<String>,
+    /// the site's event that counts as the goal, for the funnel of «Что улучшить» (the site's own
+    /// when none is given)
+    #[serde(default)]
+    pub goal: Option<String>,
 }
 
 impl Params {
     fn cache_key(&self, what: &str, site: &str) -> String {
         format!(
-            "{what}|{site}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-            self.status, self.offset, self.days, self.lang, self.country, self.device, self.route, self.path, self.q, self.parts
+            "{what}|{site}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.status, self.offset, self.days, self.lang, self.country, self.device, self.route, self.path, self.q, self.parts, self.goal
         )
     }
 }
 
-/// Runs a report off the async threads, with the site's row and the cache.
-/// The funnel of the last 28 days by page and language, from the site's server (none when it
-/// does not answer or counts no visits).
-async fn funnel_of(st: &Shared, server: i64, site: &str) -> report::Funnel {
-    let Ok(s) = crate::servers::find(st, server).await else { return report::Funnel::default() };
-    let to = crate::util::now_secs();
-    let site_q = percent_encoding::utf8_percent_encode(site, percent_encoding::NON_ALPHANUMERIC);
-    let path = format!("stats?site={site_q}&from={}&to={to}&parts=funnel&limit=300", to - 28 * 86_400);
+/// The site's funnel by page and language from its server, for the days of the report (`from`
+/// to `to`, both included) and the visits search brought, to `goal` (the site's own when none).
+/// An empty one when the site counts no visits; an error when its server does not answer.
+async fn funnel_of(st: &Shared, server: i64, site: &str, (from, to): (i64, i64), goal: Option<&str>) -> Result<report::Funnel, String> {
+    let s = crate::servers::find(st, server).await.map_err(|_| "сервер сайта не найден".to_owned())?;
+    let enc = |x: &str| percent_encoding::utf8_percent_encode(x, percent_encoding::NON_ALPHANUMERIC).to_string();
+    // the site server's `to` is the first second left out
+    let mut path = format!("stats?site={}&from={}&to={}&parts=funnel&channel=search&limit=300", enc(site), from * 86_400, (to + 1) * 86_400);
+    // an event's id: lower-case letters, digits and `_` (`site-server/README.md`)
+    if let Some(g) = goal.filter(|g| !g.is_empty() && g.len() <= 64 && g.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')) {
+        path.push_str(&format!("&goal={g}"));
+    }
     match crate::servers::call(st, &s, axum::http::Method::GET, &path, "", None).await {
-        Ok((axum::http::StatusCode::OK, _, body)) => serde_json::from_slice::<Value>(&body).map(|v| report::Funnel::of(&v)).unwrap_or_default(),
-        _ => report::Funnel::default(),
+        Ok((axum::http::StatusCode::OK, _, body)) => serde_json::from_slice::<Value>(&body).map(|v| report::Funnel::of(&v)).map_err(|_| "сервер сайта ответил непонятно".to_owned()),
+        Ok((code, _, _)) => Err(format!("сервер сайта ответил {}", code.as_u16())),
+        Err(_) => Err("сервер сайта не отвечает".to_owned()),
     }
 }
 
+/// Runs a report off the async threads, with the site's row and the cache.
 async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Params) -> Response {
     let key = key_of(server, site);
     let mut ck = p.cache_key(what, &key);
@@ -620,16 +646,31 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
     if what == "index" {
         ck.push_str(&format!("|{}", now_secs() / 30));
     }
+    // the site's visits (its funnel) change without Search Console's data changing
+    if what == "opportunities" {
+        ck.push_str(&format!("|{}", now_secs() / 600));
+    }
     if let Some(v) = st.gsc.cached(&ck) {
         return json_ok(&*v);
     }
     // what the last SEO check read on each page (titles), for the reports that show it
     let meta = if matches!(what, "opportunities" | "page") { crate::seo::page_meta(st, server, site).await } else { HashMap::new() };
     let changes = if matches!(what, "changes" | "page") { crate::seo::changes(st, server, site).await } else { Vec::new() };
-    // the site's own funnel by page, for what to do with pages that search sends people to
-    let funnel = if what == "opportunities" { funnel_of(st, server, site).await } else { report::Funnel::default() };
-    let st2 = st.clone();
     let generation = st.gsc.generation();
+    // the site's own funnel by page, for what to do with pages that search sends people to: on
+    // the report's days; one the site's server did not give is said, and the report not kept
+    let (mut funnel, mut funnel_error) = (report::Funnel::default(), None);
+    if what == "opportunities" {
+        let (st2, key2, days) = (st.clone(), key.clone(), p.days.unwrap_or(28));
+        let days = blocking(move || st2.gsc.store.read(|c| read_site(c, &key2)?.map_or(Ok(None), |row| report::period(c, &row, days)))).await;
+        if let Ok(Ok(Some(days))) = days {
+            match funnel_of(st, server, site, days, p.goal.as_deref()).await {
+                Ok(f) => funnel = f,
+                Err(e) => funnel_error = Some(e),
+            }
+        }
+    }
+    let st2 = st.clone();
     let res = blocking(move || {
         st2.gsc.store.read(|c| {
             let Some(row) = read_site(c, &key)? else { return Ok(None) };
@@ -647,9 +688,12 @@ async fn reply(st: &Shared, server: i64, site: &str, what: &'static str, p: Para
     match res {
         Ok(Ok(Some((mut v, row)))) => {
             v["site"] = site_json(st, &row);
+            if let Some(e) = &funnel_error {
+                v["funnelError"] = json!(e);
+            }
             let v = Arc::new(v);
             // Progress changes during both Search Analytics and URL Inspection.
-            if st.gsc.running(&key_of(server, site)).is_none() && st.gsc.running(&format!("{server}/{site}#index")).is_none() {
+            if funnel_error.is_none() && st.gsc.running(&key_of(server, site)).is_none() && st.gsc.running(&format!("{server}/{site}#index")).is_none() {
                 st.gsc.keep(ck, generation, v.clone());
             }
             json_ok(&*v)
@@ -703,28 +747,30 @@ pub async fn changes(State(st): State<Shared>, Path((server, site)): Path<(i64, 
     reply(&st, server, &site, "changes", Params::default()).await
 }
 
-/// Loads new days, checks indexing and walks the sites, every quarter of an hour.
+/// The work that comes back by itself, each kind on its own, so that one slow kind (a site
+/// that takes an hour to walk, Google answering slowly) never holds up the others: Search
+/// Console's new days and indexing every quarter of an hour (new sites once an hour), the SEO
+/// walks due once an hour, the AI helper's round once an hour.
 pub fn start(st: Shared) {
+    every(st.clone(), "search console: the round", Duration::from_secs(20), Duration::from_secs(15 * 60), |st, tick| async move { sync::round(&st, tick % 4 == 0).await });
+    every(st.clone(), "seo: the daily walks", Duration::from_secs(60), Duration::from_secs(3600), |st, _| async move { crate::seo::auto(&st).await });
+    every(st, "ai: the hourly round", Duration::from_secs(90), Duration::from_secs(3600), |st, _| async move { crate::ai::hourly(&st).await });
+}
+
+/// Runs `job` after `first`, then `pause` after each run ends (its runs never overlap); each run
+/// in a task of its own, so that one that fails (a panic) is told of and the next still comes.
+fn every<F, Fut>(st: Shared, what: &'static str, first: Duration, pause: Duration, job: F)
+where
+    F: Fn(Shared, u64) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        // every quarter of an hour what is due; new sites and the daily walks once an hour
+        tokio::time::sleep(first).await;
         for tick in 0u64.. {
-            let hourly = tick % 4 == 0;
-            let st2 = st.clone();
-            if let Err(e) = tokio::spawn(async move { sync::round(&st2, hourly).await }).await {
-                eprintln!("search console: the round failed: {e}");
+            if let Err(e) = tokio::spawn(job(st.clone(), tick)).await {
+                eprintln!("{what} failed: {e}");
             }
-            if hourly {
-                let st2 = st.clone();
-                if let Err(e) = tokio::spawn(async move { crate::seo::auto(&st2).await }).await {
-                    eprintln!("seo: the daily walks failed: {e}");
-                }
-                let st2 = st.clone();
-                if let Err(e) = tokio::spawn(async move { crate::ai::hourly(&st2).await }).await {
-                    eprintln!("ai: the hourly round failed: {e}");
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            tokio::time::sleep(pause).await;
         }
     });
 }
@@ -751,6 +797,32 @@ mod tests {
         assert_eq!(r.split("/compress-pdf/"), ("en".into(), "/compress-pdf/".into()));
         assert_eq!(r.split("/en/x/"), ("en".into(), "/en/x/".into()));
         assert_eq!(r.url("/a/"), "https://x.com/a/");
+    }
+
+    #[test]
+    fn reports_read_side_by_side() {
+        let dir = std::env::temp_dir().join(format!("webadmin-readers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir.join("search.sqlite")).unwrap();
+        store.with(|c| c.execute("INSERT INTO site_days (site, day, clicks, impressions, pos) VALUES ('1/a', 1, 2, 3, 4.0)", [])).unwrap();
+        let count = |c: &mut Connection| c.query_row("SELECT COUNT(*) FROM site_days", [], |r| r.get::<_, i64>(0));
+        // a report reading while others read: each on a connection of its own (with one, the
+        // second would wait for the first for ever)
+        let n = store.read(|_| store.read(|_| store.read(|_| store.read(|c| count(c))))).unwrap();
+        assert_eq!(n, 1);
+        // all of them busy: the next one waits for one of them
+        std::thread::scope(|s| {
+            let held = store.read.iter().map(|r| r.lock().unwrap()).collect::<Vec<_>>();
+            let waiting = s.spawn(|| store.read(|c| count(c)).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            drop(held);
+            assert_eq!(waiting.join().unwrap(), 1);
+        });
+        // a reader cannot write
+        assert!(store.read(|c| c.execute("DELETE FROM site_days", [])).is_err());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

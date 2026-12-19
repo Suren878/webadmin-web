@@ -78,7 +78,8 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Columns added to a table after databases with it were made (`CREATE TABLE IF NOT EXISTS`
-/// leaves an older table as it is): the AI helper's kinds of tasks.
+/// leaves an older table as it is): the AI helper's kinds of tasks; and the rule of one task of a
+/// site at work at a time, which the database keeps (`ai::plan`).
 fn add_columns(c: &Connection) -> rusqlite::Result<()> {
     let cols: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('ai_jobs')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     if !cols.iter().any(|n| n == "kind") {
@@ -87,7 +88,14 @@ fn add_columns(c: &Connection) -> rusqlite::Result<()> {
     if !cols.iter().any(|n| n == "target") {
         c.execute_batch("ALTER TABLE ai_jobs ADD COLUMN target INTEGER")?;
     }
-    Ok(())
+    // Before the rule two plans running at once could each put a task of a site into work: all
+    // but the first of those end as failed (a model's answer was all they waited for).
+    c.execute_batch(
+        "UPDATE ai_jobs SET state = 'failed', note = 'другое задание этого сайта уже было в работе', taken = NULL
+          WHERE state IN ('write', 'review', 'ready', 'applying')
+            AND id NOT IN (SELECT MIN(id) FROM ai_jobs WHERE state IN ('write', 'review', 'ready', 'applying') GROUP BY server, site);
+         CREATE UNIQUE INDEX IF NOT EXISTS ai_jobs_at_work ON ai_jobs (server, site) WHERE state IN ('write', 'review', 'ready', 'applying');",
+    )
 }
 
 #[cfg(test)]
@@ -107,6 +115,35 @@ mod tests {
         let db = super::Db::init(c).unwrap();
         let row: (String, Option<i64>) = db.with(|c| c.query_row("SELECT kind, target FROM ai_jobs", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
         assert_eq!(row, ("edit".into(), None));
+        db.with(|c| super::add_columns(c)).unwrap();
+    }
+
+    #[test]
+    fn one_task_of_a_site_at_work_is_kept_by_the_database() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE ai_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, article INTEGER NOT NULL, lang TEXT NOT NULL, path TEXT NOT NULL,
+               input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
+               created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT, kind TEXT NOT NULL DEFAULT 'edit', target INTEGER);
+             INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES
+               (1, 'pdf', 7, 'en', '/a/', '{}', '{}', 'write', 1), (1, 'pdf', 8, 'en', '/b/', '{}', '{}', 'ready', 1), (1, 'pdf', 9, 'en', '/c/', '{}', '{}', 'applied', 1),
+               (1, 'tag', 7, 'en', '/a/', '{}', '{}', 'review', 1);",
+        )
+        .unwrap();
+        // two plans that ran at once, from before the rule: the second is failed, the rest stays
+        let db = super::Db::init(c).unwrap();
+        db.with(|c| {
+            let states: Vec<String> = c.prepare("SELECT state FROM ai_jobs ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            assert_eq!(states, ["write", "failed", "applied", "review"]);
+            let second = c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 10, 'en', '/d/', '{}', '{}', 'write', 2)", []);
+            assert!(matches!(second, Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation));
+            // a task watched, or ended, is not at work
+            c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 10, 'en', '/d/', '{}', '{}', 'applied', 2)", [])?;
+            c.execute("UPDATE ai_jobs SET state = 'applying' WHERE id = 1", [])?;
+            assert!(c.execute("UPDATE ai_jobs SET state = 'ready' WHERE id = 5", []).is_err());
+            Ok(())
+        })
+        .unwrap();
         db.with(|c| super::add_columns(c)).unwrap();
     }
 

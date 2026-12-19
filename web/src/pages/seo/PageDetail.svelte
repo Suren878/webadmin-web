@@ -18,7 +18,7 @@
 	const KPI = [
 		{ id: 'clicks', label: 'Клики', fmt: (v) => num(Math.round(v)) },
 		{ id: 'impressions', label: 'Показы', fmt: (v) => num(Math.round(v)) },
-		{ id: 'ctr', label: 'CTR', fmt: share },
+		{ id: 'ctr', label: 'CTR', fmt: share, points: true },
 		{ id: 'position', label: 'Средняя позиция', fmt: position, inverse: true }
 	];
 	const LABELS = { clicks: 'Клики', impressions: 'Показы', ctr: 'CTR', position: 'Позиция' };
@@ -52,7 +52,7 @@
 			{#if data.previous?.impressions}
 				{@const pc = k.id === 'position' ? posChange(data.totals.position, data.previous.position) : null}
 				<span class="k-delta">
-					{#if pc}<span class="pc {pc.cls}" title="Изменение в местах">{pc.text}</span>{:else}<Delta cur={data.totals[k.id]} prev={data.previous[k.id]} inverse={k.inverse} />{/if}
+					{#if pc}<span class="pc {pc.cls}" title="Изменение в местах">{pc.text}</span>{:else}<Delta cur={data.totals[k.id]} prev={data.previous[k.id]} inverse={k.inverse} points={k.points} />{/if}
 					<span class="faint">было {k.fmt(data.previous[k.id])}</span>
 				</span>
 			{/if}

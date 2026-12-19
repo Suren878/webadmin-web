@@ -35,7 +35,7 @@
 		}
 	}
 	async function newToken() {
-		if (s.hasToken && !confirm('Старый ключ перестанет работать: запускателю нужно будет дать новый. Продолжить?')) return;
+		if (s.hasToken && !confirm('Старый ключ перестанет работать: программе ai-runner нужно будет дать новый. Продолжить?')) return;
 		busy = 'token';
 		try {
 			token = (await api('/ai/token', { method: 'POST' })).token;
@@ -80,7 +80,7 @@
 	<div class="panel-body">
 		<p class="muted small">
 			Сам улучшает статьи сайтов и сам проверяет, что из этого вышло: берёт только страницы, которые поиск показывает, но которые отстают от своего места в выдаче; правку пишет одна модель и
-			проверяет другая; через две–четыре недели правка, от которой стало хуже, откатывается сама. Модели запускает «запускатель» на компьютере, где установлены Claude Code, Codex или Gemini.
+			проверяет другая; через две–четыре недели правка, от которой стало хуже, откатывается сама. Модели запускает программа ai-runner на компьютере, где установлены Claude Code, Codex или Gemini.
 		</p>
 		{#if s}
 			<label class="check row">
@@ -90,7 +90,7 @@
 
 			<div class="line">
 				<div class="grow">
-					<div class="strong">Ключ запускателя</div>
+					<div class="strong">Ключ ai-runner</div>
 					<div class="faint small">
 						{#if !s.hasToken}Ключа ещё нет{:else if seen == null}Запускатель с этим ключом ещё не приходил{:else}Запускатель приходил {seen < 2 ? 'только что' : seen < 120 ? `${seen} мин назад` : `${Math.round(seen / 60)} ч назад`}{s.engines.length ? ` · модели: ${s.engines.join(', ')}` : ''}{/if}
 					</div>
@@ -99,7 +99,7 @@
 			</div>
 			{#if token}
 				<div class="fresh">
-					<div class="small">Ключ показан один раз. Положите эти две строки в файл настроек запускателя (<code>/etc/webadmin/ai-runner.env</code>):</div>
+					<div class="small">Ключ показан один раз. Положите эти две строки в файл настроек ai-runner (<code>/etc/webadmin/ai-runner.env</code>):</div>
 					<pre>{env}</pre>
 					<button class="btn small primary" onclick={() => copy(env)}><Icon d={I.copy} size={14} />Копировать</button>
 				</div>
@@ -107,17 +107,17 @@
 
 			<div class="line wrap">
 				<div class="grow">
-					<div class="strong">Порт запускателя</div>
-					<div class="faint small">Необязательно. Если админка может достать запускатель по сети, она сама будит его раз в час; иначе он приходит сам по своему таймеру.</div>
+					<div class="strong">Адрес ai-runner</div>
+					<div class="faint small">Необязательно. Если админка может достучаться до ai-runner по сети, она сама будит его раз в час; иначе он приходит сам по своему таймеру.</div>
 				</div>
 				<div class="port">
-					<input class="input" placeholder="http://10.0.0.5:8788" bind:value={runner} onchange={() => save({ runner })} aria-label="Адрес запускателя" />
+					<input class="input" placeholder="http://10.0.0.5:8788" bind:value={runner} onchange={() => save({ runner })} aria-label="Адрес ai-runner" />
 					<button class="btn small" disabled={busy === 'check' || !runner.trim()} onclick={check}>{busy === 'check' ? 'Проверяю…' : 'Проверить'}</button>
 				</div>
 			</div>
 			{#if port}
 				<div class="result" class:ok={port.open}>
-					{#if port.open}Порт открыт, запускатель отвечает{port.engines?.length ? `. Модели на нём: ${port.engines.join(', ')}` : '. Но ни claude, ни codex, ни gemini на нём не найдены'}{:else}Порт закрыт: {port.why}{/if}
+					{#if port.open}Порт открыт, ai-runner отвечает{port.engines?.length ? `. Модели на нём: ${port.engines.join(', ')}` : '. Но ни claude, ни codex, ни gemini на нём не найдены'}{:else}Порт закрыт: {port.why}{/if}
 				</div>
 			{/if}
 		{/if}

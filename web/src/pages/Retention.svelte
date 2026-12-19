@@ -191,7 +191,7 @@
 						<tbody>
 							<tr class="avg">
 								<td>В среднем</td>
-								<td class="r num">{num(cohorts.reduce((n, c) => n + c.size, 0))}</td>
+								<td class="r num" title="Людей во всех когортах вместе">всего {num(cohorts.reduce((n, c) => n + c.size, 0))}</td>
 								{#each average as a, k (k)}<td class="r num">{a == null ? '' : pct(a, a < 0.1 && a > 0 ? 1 : 0)}</td>{/each}
 							</tr>
 							{#each cohorts as c (c.t)}

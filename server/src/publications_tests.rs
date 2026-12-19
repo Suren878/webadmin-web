@@ -73,13 +73,15 @@ impl Site {
         assert_eq!((method, path.as_str()), (Method::POST, "/admin/api/articles/9/status"));
         let body: Value = serde_json::from_slice(&to_bytes(req.into_body(), LIMIT).await.unwrap()).unwrap();
         self.writes.lock().unwrap().push(body.clone());
-        if let Some(f) = self.during.lock().unwrap().take() {
-            f();
-        }
+        // the answer to this change is taken before what happens during it, which may plan the
+        // answer to the next one
         let planned = {
             let mut answers = self.answers.lock().unwrap();
             (!answers.is_empty()).then(|| answers.remove(0))
         };
+        if let Some(f) = self.during.lock().unwrap().take() {
+            f();
+        }
         if let Some(code) = planned {
             return code.into_response();
         }
@@ -119,6 +121,7 @@ async fn release_queue_schedules_the_checked_version_on_the_site() {
         gsc: gsc::Gsc::new(gsc::Store::memory(), "http://127.0.0.1:9"),
         web_dir: dir.join("web"),
         updates: update::Updates::new(dir.join("update"), String::new()),
+        ai: crate::ai::Runs::default(),
     });
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listen.local_addr().unwrap();
@@ -299,29 +302,50 @@ async fn release_queue_schedules_the_checked_version_on_the_site() {
     assert_eq!(cms.status(), "draft");
     assert_eq!(cms.writes().last().unwrap(), &json!({"status":"draft","from":"scheduled"}));
     assert_eq!(call(&st, "", None, S::OK).await["total"], 0);
+    // and the site does not take it back: the person is told the article still goes out, and when
+    let (path, during, answers) = (queue_path.clone(), editorial::read(&queue_path, LIMIT).unwrap(), cms.answers.clone());
+    *cms.during.lock().unwrap() = Some(Box::new(move || {
+        let mut moved = during;
+        moved["revision"] = json!(10);
+        editorial::replace(&path, &moved).unwrap();
+        // what the site answers the taking back
+        answers.lock().unwrap().push(S::SERVICE_UNAVAILABLE);
+    }));
+    raced["revision"] = json!(9);
+    let told = call(&st, "", Some(&raced), S::BAD_GATEWAY).await;
+    let why = told["error"].as_str().unwrap();
+    assert!(why.contains("статья 9") && why.contains("выйдет") && why.contains(&crate::util::rfc3339(raced["at"].as_i64().unwrap())[..10]), "{why}");
+    assert_eq!((cms.status(), cms.writes().last().unwrap().clone()), (json!("scheduled"), json!({"status":"draft","from":"scheduled"})));
+    assert_eq!(call(&st, "", None, S::OK).await["total"], 0);
+    {
+        // taken off the schedule by hand
+        let mut v = cms.article.lock().unwrap();
+        v["article"]["status"] = json!("draft");
+        v["article"].as_object_mut().unwrap().remove("publish_at");
+    }
 
     // the site is down: no new date, and no cancel of one it may still publish
     let mut last = add.clone();
-    last["revision"] = json!(9);
+    last["revision"] = json!(10);
     call(&st, "", Some(&last), S::OK).await;
     site.abort();
     let _ = site.await;
     let mut late = add.clone();
-    late["revision"] = json!(10);
+    late["revision"] = json!(11);
     late["article"] = json!(10);
     call(&st, "", Some(&late), S::BAD_GATEWAY).await;
-    call(&st, "", Some(&cancel(10)), S::BAD_GATEWAY).await;
+    call(&st, "", Some(&cancel(11)), S::BAD_GATEWAY).await;
     assert_eq!(call(&st, "", None, S::OK).await["total"], 1);
     let mut saved = editorial::read(&queue_path, LIMIT).unwrap();
     saved["site"] = json!("elsewhere");
     editorial::replace(&queue_path, &saved).unwrap();
-    call(&st, "", Some(&cancel(10)), S::INTERNAL_SERVER_ERROR).await;
+    call(&st, "", Some(&cancel(11)), S::INTERNAL_SERVER_ERROR).await;
     assert_eq!(editorial::read(&queue_path, LIMIT).unwrap(), saved);
     saved["site"] = json!("news");
     editorial::replace(&queue_path, &saved).unwrap();
     // a server removed from the admin has nothing left to cancel
     st.db.with(|c| c.execute("DELETE FROM servers WHERE id = 1", [])).unwrap();
-    call(&st, "", Some(&cancel(10)), S::OK).await;
+    call(&st, "", Some(&cancel(11)), S::OK).await;
     assert_eq!(editorial::read(&queue_path, LIMIT).unwrap()["items"], json!([]));
     assert_eq!(fs::read_to_string(root.join("1-news.state.json")).unwrap(), "untouched");
     assert_eq!(fs::read_to_string(plan).unwrap(), active.to_string());

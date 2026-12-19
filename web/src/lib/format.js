@@ -28,15 +28,23 @@ export function durShort(s) {
 	return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${ss}`;
 }
 
-/** The change from `prev` to `cur`: text and whether it is good. `inverse`: less is better. */
-export function delta(cur, prev, inverse = false) {
-	if (cur == null || prev == null || prev === 0) return null;
-	const d = (cur - prev) / prev;
+/**
+ * The change from `prev` to `cur`: text and whether it is good. `inverse`: less is better.
+ * `points`: the two are shares (0.42 for 42%), and the change is their difference in percentage
+ * points («+3,5 п.п.»), not how many percent one is of the other.
+ */
+export function delta(cur, prev, inverse = false, points = false) {
+	if (cur == null || prev == null || (!points && prev === 0)) return null;
+	const d = points ? cur - prev : (cur - prev) / prev;
 	if (!isFinite(d)) return null;
+	const a = Math.abs(d * 100);
+	const shown = a >= 10 ? String(Math.round(a)) : a.toFixed(1).replace('.', ',');
+	const unit = points ? ' п.п.' : '%';
+	// a change too small to show is no change: «0%», not «−0,0%»
+	if (shown === '0,0') return { text: `0${unit}`, good: 'flat' };
 	const up = d > 0;
-	const text = `${up ? '+' : '−'}${Math.abs(d * 100) >= 10 ? Math.round(Math.abs(d * 100)) : Math.abs(d * 100).toFixed(1).replace('.', ',')}%`;
-	const good = Math.abs(d) < 0.005 ? 'flat' : up !== inverse ? 'up' : 'down';
-	return { text, good };
+	const good = !points && Math.abs(d) < 0.005 ? 'flat' : up !== inverse ? 'up' : 'down';
+	return { text: `${up ? '+' : '−'}${shown}${unit}`, good };
 }
 
 /** «1 статья», «2 статьи», «5 статей» */
@@ -109,5 +117,5 @@ export function langName(code) {
 }
 
 export const DEVICE = { desktop: 'Компьютер', phone: 'Телефон', tablet: 'Планшет' };
-export const CHANNEL = { direct: 'Прямые заходы', search: 'Поиск', social: 'Соцсети', ai: 'ИИ-ассистенты', email: 'Почта', referral: 'Ссылки с сайтов' };
+export const CHANNEL = { direct: 'Прямые заходы', search: 'Поиск', paid: 'Реклама', social: 'Соцсети', ai: 'ИИ-ассистенты', email: 'Почта', referral: 'Ссылки с сайтов' };
 export const EVENT = { file: 'Выбрали файл', tool_run: 'Запустили инструмент', download: 'Скачали файл', language: 'Сменили язык', outbound: 'Перешли на другой сайт' };

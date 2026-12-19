@@ -75,7 +75,10 @@ fn aggregate(facts: &[Fact], body: &Value) -> Vec<Value> {
     let (from, to) = (body["startDate"].as_str().and_then(super::day_of).unwrap(), body["endDate"].as_str().and_then(super::day_of).unwrap());
     let dims: Vec<String> = body["dimensions"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_owned()).collect();
     let mut groups: Vec<(Vec<String>, f64, f64, f64)> = Vec::new();
-    for f in facts.iter().filter(|f| f.day >= from && f.day <= to) {
+    // Without pages Google counts by property: a search that showed two of the site's pages is one
+    // impression (here the German page of "how to compress pdf", shown below the English one).
+    let by_property = !dims.iter().any(|d| d == "page");
+    for f in facts.iter().filter(|f| f.day >= from && f.day <= to && !(by_property && f.query == "how to compress pdf" && f.page.contains("/de/"))) {
         let key: Vec<String> = dims
             .iter()
             .map(|d| match d.as_str() {
@@ -208,11 +211,31 @@ async fn google(public_key: Vec<u8>) -> SocketAddr {
 }
 
 /// The stand-in site server: a site in English and German with four tools and an article.
+/// What the stand-in site server was asked for its visits (`stats?…`), and whether it is down.
+static STATS_ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static STATS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn site_server() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ok = |h: &HeaderMap| h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(format!("Bearer {SITE_KEY}").as_str());
     let app = Router::new()
+        .route(
+            "/admin/api/stats",
+            get(move |h: HeaderMap, uri: axum::http::Uri| async move {
+                if !ok(&h) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                STATS_ASKED.lock().unwrap().push(uri.query().unwrap_or("").to_owned());
+                if STATS_DOWN.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let goal = if uri.query().unwrap_or("").contains("goal=tool_run") { "tool_run" } else { "download" };
+                Json(json!({ "goal": goal, "funnel": { "steps": ["file", "tool_run", "download"], "seen": [true, true, true], "total": [1000, 500, 400, 300],
+                    "pageLang": [{ "key": "/split/", "lang": "en", "n": [40, 30, 25, 20] }, { "key": "/compress/", "lang": "en", "n": [100, 10, 8, 5] }] } }))
+                .into_response()
+            }),
+        )
         .route(
             "/admin/api/sites",
             get(move |h: HeaderMap| async move {
@@ -276,6 +299,7 @@ async fn from_google_to_what_to_do() {
         gsc: Gsc::new(Store::memory(), &format!("http://{g}")),
         web_dir: std::env::temp_dir(),
         updates: crate::update::Updates::new(std::env::temp_dir().join("webadmin-gsc-test-update"), String::new()),
+        ai: crate::ai::Runs::default(),
     });
     st.db
         .with(|c| {
@@ -319,6 +343,16 @@ async fn from_google_to_what_to_do() {
     assert_eq!(r["totals"]["clicks"], 28 * 29);
     assert_eq!(r["previous"]["clicks"], 28 * 54);
     assert_eq!(r["series"].as_array().unwrap().len(), 28);
+    // the site's impressions as Search Console counts them: the search that showed two pages
+    // once (589 a day by page, 581 by property); its pages still each count theirs
+    assert_eq!((&r["totals"]["impressions"], &r["totalsBy"], &r["cutDays"]), (&json!(28 * 581), &json!("property"), &json!([])));
+    assert_eq!(r["series"][0]["impressions"], 581);
+    let by_page: i64 = r["pages"].as_array().unwrap().iter().map(|p| p["impressions"].as_i64().unwrap()).sum();
+    assert_eq!(by_page, 28 * 589);
+    let us = |r: &Value| r["countries"].as_array().unwrap().iter().find(|c| c["country"] == "US").unwrap()["impressions"].clone();
+    assert_eq!(us(&r), json!(28 * (100 + 200 + 10 + 12 + 25 + 2)));
+    let desktop = st.gsc.store.with(|c| report::report(c, &row, &Params { days: Some(28), device: Some("desktop".into()), ..Default::default() })).unwrap();
+    assert_eq!((&desktop["totals"]["impressions"], &desktop["totalsBy"]), (&json!(28 * (581 - 40)), &json!("property")));
     let compress = r["pages"].as_array().unwrap().iter().find(|p| p["route"] == "/compress/").unwrap();
     assert_eq!(compress["title"], "Compress PDF");
     assert_eq!(compress["langs"].as_array().unwrap().len(), 2);
@@ -326,7 +360,7 @@ async fn from_google_to_what_to_do() {
     assert!(r["queries"].as_array().unwrap().iter().any(|q| q["query"] == "merge pdf" && q["prev"]["clicks"] == 28 * 30));
     // a language only
     let de = st.gsc.store.with(|c| report::report(c, &row, &Params { days: Some(28), lang: Some("de".into()), ..Default::default() })).unwrap();
-    assert_eq!(de["totals"]["impressions"], 28 * (8 + 12));
+    assert_eq!((&de["totals"]["impressions"], &de["totalsBy"]), (&json!(28 * (8 + 12)), &json!("page")));
 
     // what to do
     // with the site's own funnel: pages that save well but are skipped in search, and pages that
@@ -344,6 +378,40 @@ async fn from_google_to_what_to_do() {
     assert_eq!(o["funnel"]["conversion"], 0.3);
     let without = st.gsc.store.with(|c| report::opportunities(c, &row, &p, &Default::default(), &report::Funnel::default())).unwrap();
     assert!(without["snippet"].as_array().unwrap().is_empty() && without["content"].as_array().unwrap().is_empty() && without["funnel"].is_null());
+    // through the admin: the site server is asked about the report's days, the visits from
+    // search and the goal the person chose
+    let ask = |days: i64, goal: Option<&str>| {
+        let (st, goal) = (st.clone(), goal.map(str::to_owned));
+        async move {
+            let res = super::opportunities(axum::extract::State(st), Path((1, "demo".to_owned())), axum::extract::Query(Params { days: Some(days), goal, ..Default::default() })).await;
+            serde_json::from_slice::<Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        }
+    };
+    let via = ask(28, None).await;
+    let asked = STATS_ASKED.lock().unwrap().pop().unwrap();
+    let last = row.final_day.unwrap();
+    assert!(asked.contains("channel=search") && !asked.contains("goal="), "{asked}");
+    assert!(asked.contains(&format!("from={}&to={}", (last - 27) * 86_400, (last + 1) * 86_400)), "the report's 28 days: {asked}");
+    assert_eq!((&via["funnel"]["goal"], &via["funnel"]["conversion"], &via["funnel"]["channel"], &via["funnelError"]), (&json!("download"), &json!(0.3), &json!("search"), &Value::Null));
+    assert_eq!((&via["range"]["from"], &via["range"]["to"]), (&json!(date_of(last - 27)), &json!(date_of(last))));
+    let via = ask(7, Some("tool_run")).await;
+    let asked = STATS_ASKED.lock().unwrap().pop().unwrap();
+    assert!(asked.contains("goal=tool_run") && asked.contains(&format!("from={}&", (last - 6) * 86_400)), "{asked}");
+    assert_eq!((&via["funnel"]["goal"], &via["funnel"]["conversion"]), (&json!("tool_run"), &json!(0.4)));
+    // the site server down: said so, and not kept (asked again next time)
+    STATS_DOWN.store(true, Ordering::SeqCst);
+    let via = ask(14, None).await;
+    assert!(via["funnel"].is_null() && via["funnelError"].as_str().is_some_and(|e| e.contains("503")), "{via}");
+    assert!(via["striking"].as_array().is_some_and(|s| !s.is_empty()), "the rest of the report stays");
+    STATS_DOWN.store(false, Ordering::SeqCst);
+    let via = ask(14, None).await;
+    assert_eq!((&via["funnelError"], &via["funnel"]["conversion"]), (&Value::Null, &json!(0.3)));
+    // a whole report is kept for a while (its funnel with it); a goal of another form is not sent
+    let before = STATS_ASKED.lock().unwrap().len();
+    assert_eq!(ask(14, None).await, via);
+    assert_eq!(STATS_ASKED.lock().unwrap().len(), before);
+    ask(14, Some("x&channel=direct")).await;
+    assert!(!STATS_ASKED.lock().unwrap().pop().unwrap().contains("goal="));
     let striking = o["striking"].as_array().unwrap();
     assert!(striking.iter().any(|s| s["query"] == "compress pdf" && s["route"] == "/compress/"), "{striking:?}");
     let low = o["lowCtr"].as_array().unwrap();
@@ -419,12 +487,20 @@ async fn from_google_to_what_to_do() {
     assert_eq!(inspected("/merge/").map(|x| x.1).as_deref(), Some("PASS"));
     st.gsc.store.with(|c| c.execute("UPDATE sites SET property = 'sc-domain:demo.test' WHERE site = '1/demo'", [])).unwrap();
 
-    // a second round loads only the last days again
+    // a second round loads only the last days again, and the site's own rows of the days loaded
+    // before they were kept (a database of an older admin): until then the report adds up pages
+    let site_days = || st.gsc.store.with(|c| c.query_row("SELECT COUNT(*) FROM site_days WHERE site = '1/demo'", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(site_days(), 486);
+    st.gsc.store.with(|c| c.execute_batch("DELETE FROM site_days WHERE day < (SELECT MAX(day) - 40 FROM site_days); DELETE FROM site_rows WHERE day < (SELECT MAX(day) - 40 FROM site_rows);")).unwrap();
+    let old = st.gsc.store.with(|c| report::report(c, &row, &p)).unwrap();
+    assert_eq!((&old["totals"]["impressions"], &old["totalsBy"]), (&json!(28 * 589), &json!("page")));
     sync::load(&st, "1/demo").await;
     let row2 = st.gsc.store.with(|c| read_site(c, "1/demo")).unwrap().unwrap();
-    assert_eq!((row2.first, row2.last), (row.first, row.last));
+    assert_eq!((row2.first, row2.last, row2.error.as_deref()), (row.first, row.last, None));
+    assert_eq!(site_days(), 486);
     let r2 = st.gsc.store.with(|c| report::report(c, &row2, &p)).unwrap();
     assert_eq!(r2["totals"], r["totals"]);
+    assert_eq!(r2["countries"], r["countries"]);
 
     // reports end at Google's last final day
     st.gsc.store.with(|c| c.execute("UPDATE sites SET final = ?1 WHERE site = '1/demo'", [today() - 3])).unwrap();
@@ -454,4 +530,124 @@ async fn from_google_to_what_to_do() {
     assert!(st.gsc.store.with(|c| read_site(c, "1/demo")).unwrap().is_none());
     let left: i64 = st.gsc.store.with(|c| c.query_row("SELECT COUNT(*) FROM pages WHERE site = '1/demo'", [], |r| r.get(0))).unwrap();
     assert_eq!(left, 0, "its data is gone");
+}
+
+/// A stand-in Google that lags: the days from `incomplete` on are still being counted (half their
+/// clicks so far), and it says so (`firstIncompleteDate`). One day has more searches than Google
+/// gives rows of a day. While `paused`, its search data waits (`waiting` counts who waits).
+#[derive(Clone, Default)]
+struct Lagging {
+    incomplete: Arc<std::sync::atomic::AtomicI64>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    waiting: Arc<AtomicUsize>,
+}
+
+const MANY: [&str; 15] = ["q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q12", "q13", "q14", "q15"];
+
+impl Lagging {
+    fn facts(&self) -> Vec<Fact> {
+        let (last, incomplete) = (today() - 1, self.incomplete.load(Ordering::Relaxed));
+        let mut out = Vec::new();
+        for d in (last - 9)..=last {
+            let f = |query, clicks| Fact { day: d, query, page: "https://lag.test/a/", country: "usa", device: "DESKTOP", clicks, impressions: 50.0, position: 4.0 };
+            out.push(f("lag query", if d >= incomplete { 1.0 } else { 3.0 }));
+            if d == last - 8 {
+                out.extend(MANY.iter().map(|q| Fact { impressions: 1.0, ..f(q, 0.0) }));
+            }
+        }
+        out
+    }
+
+    async fn serve(self) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/token", post(|| async { Json(json!({ "access_token": "token-1", "expires_in": 3600 })) })).route(
+            "/webmasters/v3/sites/{prop}/searchAnalytics/query",
+            post(move |h: HeaderMap, Json(body): Json<Value>| {
+                let me = self.clone();
+                async move {
+                    if !bearer(&h) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if me.paused.load(Ordering::Relaxed) {
+                        me.waiting.fetch_add(1, Ordering::Relaxed);
+                        while me.paused.load(Ordering::Relaxed) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }
+                    let rows = aggregate(&me.facts(), &body);
+                    let incomplete = me.incomplete.load(Ordering::Relaxed);
+                    let mut v = json!({ "rows": rows });
+                    if body["dimensions"] == json!(["date"]) && incomplete < today() {
+                        v["metadata"] = json!({ "firstIncompleteDate": date_of(incomplete) });
+                    }
+                    Json(v).into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+}
+
+#[tokio::test]
+async fn days_loaded_before_they_were_final_are_loaded_again() {
+    let google = Lagging::default();
+    let last = today() - 1;
+    // Google is six days behind
+    google.incomplete.store(last - 5, Ordering::Relaxed);
+    let g = google.clone().serve().await;
+    let st: Shared = Arc::new(AppState {
+        db: db::Db::memory(),
+        auth: auth::Auth::new(None),
+        http: crate::http_client(),
+        seo: seo::Runs::default(),
+        gsc: Gsc::new(Store::memory(), &format!("http://{g}")),
+        web_dir: std::env::temp_dir(),
+        updates: crate::update::Updates::new(std::env::temp_dir().join("webadmin-gsc-lag-test-update"), String::new()),
+        ai: crate::ai::Runs::default(),
+    });
+    st.db.with(|c| c.execute("INSERT INTO google (id, key, email, added) VALUES (1, ?1, 'reader', '')", [key_json(&format!("http://127.0.0.1:{}/token", g.port()))])).unwrap();
+    st.gsc.store.with(|c| super::set_property_row(c, "1/lag", "sc-domain:lag.test", "https://lag.test")).unwrap();
+    let clicks = |day: i64| st.gsc.store.with(|c| c.query_row("SELECT clicks FROM pages WHERE site = '1/lag' AND day = ?1", [day], |r| r.get::<_, i64>(0))).unwrap();
+    let site_clicks = |day: i64| st.gsc.store.with(|c| c.query_row("SELECT clicks FROM site_days WHERE site = '1/lag' AND day = ?1", [day], |r| r.get::<_, i64>(0))).unwrap();
+
+    sync::load(&st, "1/lag").await;
+    let row = st.gsc.store.with(|c| read_site(c, "1/lag")).unwrap().unwrap();
+    assert_eq!((row.last, row.final_day, row.error.as_deref()), (Some(last), Some(last - 6), None));
+    assert_eq!((clicks(last - 6), clicks(last - 5), clicks(last)), (3, 1, 1));
+
+    // Google has caught up: the days it was counting are loaded again, the ones before the last
+    // four too
+    google.incomplete.store(today(), Ordering::Relaxed);
+    sync::load(&st, "1/lag").await;
+    let row = st.gsc.store.with(|c| read_site(c, "1/lag")).unwrap().unwrap();
+    assert_eq!((row.last, row.final_day, row.error.as_deref()), (Some(last), Some(last), None));
+    for d in (last - 9)..=last {
+        assert_eq!((clicks(d), site_clicks(d)), (3, 3), "{}", date_of(d));
+    }
+    let p = Params { days: Some(10), ..Default::default() };
+    let r = st.gsc.store.with(|c| report::report(c, &row, &p)).unwrap();
+    assert_eq!((&r["totals"]["clicks"], &r["totalsBy"]), (&json!(30), &json!("property")));
+    // the day with more searches than Google gives rows of: its pages and searches lack some
+    assert_eq!(r["cutDays"], json!([date_of(last - 8)]));
+    let queries: i64 = st.gsc.store.with(|c| c.query_row("SELECT COUNT(*) FROM queries WHERE site = '1/lag' AND day = ?1", [last - 8], |r| r.get(0))).unwrap();
+    assert_eq!(queries, 12);
+
+    // the site is moved to another property while a load waits for Google: the load writes
+    // nothing of the old one into it
+    google.paused.store(true, Ordering::Relaxed);
+    st.gsc.store.with(|c| c.execute("UPDATE sites SET synced = NULL", [])).unwrap();
+    let st2 = st.clone();
+    let loading = tokio::spawn(async move { sync::load(&st2, "1/lag").await });
+    while google.waiting.load(Ordering::Relaxed) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    st.gsc.store.with(|c| super::set_property_row(c, "1/lag", "https://lag.test/", "https://lag.test")).unwrap();
+    google.paused.store(false, Ordering::Relaxed);
+    loading.await.unwrap();
+    let row = st.gsc.store.with(|c| read_site(c, "1/lag")).unwrap().unwrap();
+    assert_eq!((row.property.as_str(), row.first, row.last, row.final_day, row.synced, row.error), ("https://lag.test/", None, None, None, None, None));
+    let left: i64 = st.gsc.store.with(|c| c.query_row("SELECT (SELECT COUNT(*) FROM pages WHERE site = '1/lag') + (SELECT COUNT(*) FROM site_days WHERE site = '1/lag')", [], |r| r.get(0))).unwrap();
+    assert_eq!(left, 0);
 }

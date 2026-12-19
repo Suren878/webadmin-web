@@ -34,6 +34,13 @@ const MAX_PAGES: usize = 3000;
 const MAX_EXTERNAL: usize = 300;
 const PARALLEL: usize = 6;
 const MAX_ITEMS: usize = 500;
+/// How long a walk reads the site's pages, and then the links to other sites: what is left after
+/// that is left out (the report says so, `timedOut`), so that one slow site does not hold up the
+/// others' walks for hours.
+const PAGES_FOR: Duration = Duration::from_secs(40 * 60);
+const EXTERNAL_FOR: Duration = Duration::from_secs(10 * 60);
+/// The most a walk may take in all, whatever it waits for: then it is given up, nothing saved.
+const WALK_FOR: Duration = Duration::from_secs(90 * 60);
 
 /// Walks in progress, by `(server, site)`.
 #[derive(Default)]
@@ -47,6 +54,37 @@ pub struct Progress {
     pub done: usize,
     pub found: usize,
     pub stage: &'static str,
+}
+
+/// A walk shown as running for as long as it lives, however it ends (a panic, a deadline).
+struct Running {
+    st: Shared,
+    key: (i64, String),
+}
+
+impl Running {
+    /// `None` when a walk of the site is running already.
+    fn start(st: &Shared, key: (i64, String)) -> Option<Self> {
+        let mut running = st.seo.running.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains_key(&key) {
+            return None;
+        }
+        running.insert(key.clone(), Progress { started: now_rfc3339(), done: 0, found: 0, stage: "начало" });
+        Some(Self { st: st.clone(), key })
+    }
+}
+
+/// A walk of the site shown as running, as `start` holds it (a test of what ends one).
+#[cfg(test)]
+pub fn hold_running(st: &Shared, server: i64, site: &str) -> Option<impl Drop + Send + 'static> {
+    Running::start(st, (server, site.to_owned()))
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.st.seo.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.st.gsc.changed();
+    }
 }
 
 impl Runs {
@@ -693,13 +731,18 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
         queue.push_back(format!("{}{p}", w.site.origin));
     }
 
-    // every page, and every page they link to
+    // every page, and every page they link to, until the time for pages is up
     let mut queued: HashSet<String> = HashSet::new();
     queue.retain(|u| queued.insert(u.clone()));
     let mut set: JoinSet<(String, Fetched)> = JoinSet::new();
     let mut own_of: HashMap<String, String> = HashMap::new();
+    let mut timed_out = false;
     loop {
-        while set.len() < PARALLEL && w.results.len() + set.len() < MAX_PAGES {
+        if !timed_out && started.elapsed() >= PAGES_FOR {
+            // what is being read is waited for (each read has its own timeout), nothing more is
+            timed_out = true;
+        }
+        while !timed_out && set.len() < PARALLEL && w.results.len() + set.len() < MAX_PAGES {
             let Some(own) = queue.pop_front() else { break };
             let url = w.fetch_url(&own);
             own_of.insert(url.clone(), own);
@@ -755,8 +798,13 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
     let mut set: JoinSet<(String, Fetched)> = JoinSet::new();
     let mut it = w.externals.keys().take(MAX_EXTERNAL).cloned().collect::<Vec<_>>().into_iter();
     let outside = external_client();
+    let links_from = Instant::now();
     loop {
         while set.len() < 4 {
+            if links_from.elapsed() >= EXTERNAL_FOR {
+                timed_out |= it.len() > 0;
+                break;
+            }
             let Some(u) = it.next() else { break };
             set.spawn(fetch(outside.clone(), u, false));
         }
@@ -824,7 +872,7 @@ async fn walk(st: &Shared, key: &(i64, String), server: &servers::Server, site: 
         "finished": now_rfc3339(), "seconds": started.elapsed().as_secs(),
         "pages": ms.len(), "urls": w.results.len(), "sitemap": w.in_sitemap.len(), "external": ext_results.len(),
         "averageMs": if ms.is_empty() { 0 } else { ms.iter().sum::<u64>() / ms.len() as u64 },
-        "capped": capped, "counts": counts, "issues": list,
+        "capped": capped, "timedOut": timed_out, "counts": counts, "issues": list,
         "langs": langs.iter().map(|(l, n)| json!({ "lang": l, "pages": n })).collect::<Vec<_>>(),
         "slowest": slow.iter().take(10).map(|(u, f)| json!({ "url": u, "ms": f.ms, "bytes": f.bytes })).collect::<Vec<_>>(),
         "meta": meta,
@@ -1140,36 +1188,33 @@ fn save(c: &rusqlite::Connection, server: i64, site: &str, mut report: Value) ->
     Ok(())
 }
 
-/// Starts a check of a site in the background (one at a time per site).
-pub async fn start(st: &Shared, server: i64, site: &str) -> Result<(), Response> {
+/// Starts a check of a site in the background (one at a time per site); its handle, to wait for
+/// it. It is shown as running until it ends, however it ends (`Running`), and it ends by
+/// `WALK_FOR` at the latest.
+pub async fn start(st: &Shared, server: i64, site: &str) -> Result<tokio::task::JoinHandle<()>, Response> {
     let s = servers::find(st, server).await?;
     let target = site_of(st, &s, site).await?;
     let key = (server, site.to_owned());
-    {
-        let mut running = st.seo.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.contains_key(&key) {
-            return Err(error(StatusCode::CONFLICT, "проверка этого сайта уже идёт"));
-        }
-        running.insert(key.clone(), Progress { started: now_rfc3339(), done: 0, found: 0, stage: "начало" });
-    }
+    let Some(running) = Running::start(st, key.clone()) else { return Err(error(StatusCode::CONFLICT, "проверка этого сайта уже идёт")) };
     let st2 = st.clone();
-    tokio::spawn(async move {
-        let report = walk(&st2, &key, &s, target).await;
+    Ok(tokio::spawn(async move {
+        let _running = running;
+        let Ok(report) = tokio::time::timeout(WALK_FOR, walk(&st2, &key, &s, target)).await else {
+            eprintln!("seo: the walk of {key:?} took longer than {} minutes and was given up", WALK_FOR.as_secs() / 60);
+            return;
+        };
         let (st3, k2) = (st2.clone(), key.clone());
         let saved = blocking(move || st3.db.with(|c| save(c, k2.0, &k2.1, report))).await;
         if !matches!(saved, Ok(Ok(_))) {
             eprintln!("seo: could not save the report of {key:?}");
         }
-        st2.seo.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        st2.gsc.changed();
-    });
-    Ok(())
+    }))
 }
 
 /// `POST /api/seo/{server}/{site}/run` — starts a check (one at a time per site).
 pub async fn run(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>) -> Response {
     match start(&st, server, &site).await {
-        Ok(()) => json_ok(&json!({ "started": true })),
+        Ok(_) => json_ok(&json!({ "started": true })),
         Err(r) => r,
     }
 }
@@ -1197,11 +1242,11 @@ pub async fn auto(st: &Shared) {
             if done.get(&(s.id, id.to_owned())).is_some_and(|f| *f > day_ago) {
                 continue;
             }
-            if start(st, s.id, id).await.is_ok() {
-                // one walk at a time: wait for it
-                while st.seo.get(&(s.id, id.to_owned())).is_some() {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+            // one walk at a time: wait for it (it ends by `WALK_FOR`, whatever happens in it)
+            if let Ok(walk) = start(st, s.id, id).await
+                && let Err(e) = walk.await
+            {
+                eprintln!("seo: the walk of {}/{id} failed: {e}", s.id);
             }
         }
     }

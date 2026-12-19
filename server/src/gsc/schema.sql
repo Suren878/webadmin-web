@@ -37,6 +37,25 @@ CREATE TABLE IF NOT EXISTS queries (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS queries_by_page ON queries (site, page, day);
 
+-- The whole site by day as Search Console counts it, by property: a search counts once however
+-- many of the site's pages it showed, so its clicks, impressions and position are the ones Search
+-- Console shows (the rows by page add up to more impressions). `cut`: Google gave no more rows of
+-- the day than its limit, so the day's rows by page and by search lack some. A day loaded before
+-- these were kept has no row (the next load adds it).
+CREATE TABLE IF NOT EXISTS site_days (
+    site TEXT NOT NULL, day INTEGER NOT NULL,
+    clicks INTEGER NOT NULL, impressions INTEGER NOT NULL, pos REAL NOT NULL,
+    cut INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (site, day)
+) WITHOUT ROWID;
+
+-- The same by country and device.
+CREATE TABLE IF NOT EXISTS site_rows (
+    site TEXT NOT NULL, day INTEGER NOT NULL, country TEXT NOT NULL, device TEXT NOT NULL,
+    clicks INTEGER NOT NULL, impressions INTEGER NOT NULL, pos REAL NOT NULL,
+    PRIMARY KEY (site, day, country, device)
+) WITHOUT ROWID;
+
 -- Google's own word on each page (URL Inspection), checked again after a week.
 CREATE TABLE IF NOT EXISTS inspected (
     site TEXT NOT NULL, page TEXT NOT NULL, checked INTEGER NOT NULL,

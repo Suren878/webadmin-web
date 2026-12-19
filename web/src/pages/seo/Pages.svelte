@@ -1,6 +1,6 @@
 <script>
 	// Pages in Google: each page with its language versions, against the period before, next to
-	// what the site's own counter saw come from search (visits, target actions). Languages,
+	// what the site's own counter saw come from search (visitors, target actions). Languages,
 	// countries and devices below narrow the whole tab.
 	import Chevron from '../../components/Chevron.svelte';
 	import { slide } from 'svelte/transition';
@@ -8,26 +8,29 @@
 	import { num, country, flag, langName, DEVICE } from '../../lib/format.js';
 	import { position, share } from '../../lib/seo.js';
 	import { setQuery } from '../../lib/router.svelte.js';
+	import { goalOf, actionName } from '../../lib/actions.js';
 	import Delta from '../../components/Delta.svelte';
 	import BarRow from '../../components/BarRow.svelte';
 	import Icon, { I } from '../../components/Icon.svelte';
 
-	/** @type {{ data: any, visits: any }} */
-	let { data, visits } = $props();
+	/** @type {{ site: any, data: any, visits: any }} */
+	let { site, data, visits } = $props();
 
 	let open = $state(/** @type {Record<string, boolean>} */ ({}));
 	let shown = $state(60);
 
-	/** the counter's numbers of a route (and a language): visits from search, target actions */
+	/** the counter's numbers of a route (and a language): visitors from search, target actions */
 	const own = $derived.by(() => {
 		const m = new Map();
 		for (const p of visits?.pages ?? []) {
-			m.set(p.page, { visits: p.visits ?? p.visitors, goals: p.goals ?? 0 });
-			for (const l of p.langs ?? []) m.set(p.page + '|' + l.lang, { visits: l.visits ?? l.visitors, goals: l.goals ?? 0 });
+			m.set(p.page, { visitors: p.visitors, goals: p.goals ?? 0 });
+			for (const l of p.langs ?? []) m.set(p.page + '|' + l.lang, { visitors: l.visitors, goals: l.goals ?? 0 });
 		}
 		return m;
 	});
 	const counted = $derived(!!visits);
+	/** the column of the counter's numbers, in full */
+	const countedTitle = $derived(visits ? `По счётчику сайта: посетители из поиска · целевые действия («${actionName(site, goalOf(site, visits), visits).toLowerCase()}»)` : '');
 	const GSC_DEVICE = { desktop: DEVICE.desktop, mobile: DEVICE.phone, tablet: DEVICE.tablet };
 	const detail = (path) => setQuery({ page: path }, { replace: false });
 	const maxOf = (list, k) => Math.max(1, ...(list ?? []).map((x) => x[k] ?? 0));
@@ -38,7 +41,7 @@
 	<div class="table">
 		<div class="row head" class:counted>
 			<span>Страница</span><span>Клики</span><span>Показы</span><span>CTR</span><span>Позиция</span>
-			{#if counted}<span title="Визиты из поиска и целевые действия по счётчику сайта">Визиты · действия</span>{/if}
+			{#if counted}<span title={countedTitle}>Посетители · цель</span>{/if}
 		</div>
 		{#each (data.pages ?? []).slice(0, shown) as p (p.route)}
 			{@const single = p.langs.length === 1}
@@ -60,7 +63,7 @@
 				<span class="num" data-l="Показы">{num(p.impressions)}</span>
 				<span class="num" data-l="CTR">{share(p.ctr)}</span>
 				<span class="num" data-l="Позиция"><span class="pos">{position(p.position)}</span></span>
-				{#if counted}<span class="num faint" data-l="Визиты · действия">{o ? `${num(o.visits)} · ${num(o.goals)}` : '—'}</span>{/if}
+				{#if counted}<span class="num faint" data-l="Посетители · цель" title={countedTitle}>{o ? `${num(o.visitors)} · ${num(o.goals)}` : '—'}</span>{/if}
 			</div>
 			{#if open[p.route] && !single}
 				<div class="langs-box" transition:slide={opening()}>
@@ -72,7 +75,7 @@
 						<span class="num" data-l="Показы">{num(l.impressions)}</span>
 						<span class="num" data-l="CTR">{share(l.ctr)}</span>
 						<span class="num" data-l="Позиция"><span class="pos">{position(l.position)}</span></span>
-						{#if counted}<span class="num faint" data-l="Визиты · действия">{ol ? `${num(ol.visits)} · ${num(ol.goals)}` : '—'}</span>{/if}
+						{#if counted}<span class="num faint" data-l="Посетители · цель" title={countedTitle}>{ol ? `${num(ol.visitors)} · ${num(ol.goals)}` : '—'}</span>{/if}
 					</button>
 				{/each}
 				</div>
@@ -91,7 +94,7 @@
 		<div class="panel-head"><h2>Языки</h2><span class="faint small">клики</span></div>
 		<div class="panel-body">
 			{#each data.langs ?? [] as l (l.lang)}
-				<BarRow frac={l.impressions / maxOf(data.langs, 'impressions')} values={[num(l.clicks)]} onclick={() => setQuery({ lang: l.lang }, { replace: false })}>
+				<BarRow frac={l.clicks / maxOf(data.langs, 'clicks')} values={[num(l.clicks)]} onclick={() => setQuery({ lang: l.lang }, { replace: false })}>
 					{#snippet label()}<span class="lang">{l.lang || '—'}</span><span class="ellipsis">{langName(l.lang)}</span>{/snippet}
 				</BarRow>
 			{:else}<div class="empty">Нет данных</div>{/each}
@@ -101,7 +104,7 @@
 		<div class="panel-head"><h2>Страны</h2><span class="faint small">клики</span></div>
 		<div class="panel-body">
 			{#each (data.countries ?? []).slice(0, 15) as c (c.country)}
-				<BarRow frac={c.impressions / maxOf(data.countries, 'impressions')} values={[num(c.clicks)]} onclick={() => c.country && setQuery({ country: c.country }, { replace: false })}>
+				<BarRow frac={c.clicks / maxOf(data.countries, 'clicks')} values={[num(c.clicks)]} onclick={() => c.country && setQuery({ country: c.country }, { replace: false })}>
 					{#snippet label()}<span>{flag(c.country)}</span><span class="ellipsis">{c.country ? country(c.country) : 'Неизвестно'}</span>{/snippet}
 				</BarRow>
 			{:else}<div class="empty">Нет данных</div>{/each}
@@ -111,7 +114,7 @@
 		<div class="panel-head"><h2>Устройства</h2><span class="faint small">клики</span></div>
 		<div class="panel-body">
 			{#each data.devices ?? [] as d (d.device)}
-				<BarRow frac={d.impressions / maxOf(data.devices, 'impressions')} values={[num(d.clicks)]} onclick={() => setQuery({ device: d.device }, { replace: false })}>
+				<BarRow frac={d.clicks / maxOf(data.devices, 'clicks')} values={[num(d.clicks)]} onclick={() => setQuery({ device: d.device }, { replace: false })}>
 					{#snippet label()}<span class="ellipsis">{GSC_DEVICE[d.device] ?? d.device}</span><span class="faint small">поз. {position(d.position)}</span>{/snippet}
 				</BarRow>
 			{:else}<div class="empty">Нет данных</div>{/each}

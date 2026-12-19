@@ -25,8 +25,12 @@ use crate::{Shared, servers, util::now_secs};
 const KEEP_DAYS: i64 = 486;
 /// Days loaded again each time: Google's newest data is not final.
 const REFRESH_DAYS: i64 = 4;
-/// Rows per request (Google's most).
-const PAGE_ROWS: usize = 25_000;
+/// Rows per request (Google's most), and the most rows Google gives of one day (a test asks
+/// for fewer, to see both).
+const PAGE_ROWS: usize = if cfg!(test) { 6 } else { 25_000 };
+const DAY_ROWS: usize = if cfg!(test) { 12 } else { 50_000 };
+/// Rows of the request by date: one a day of what Google keeps.
+const DATES_ROWS: usize = 25_000;
 /// Pages asked about again after a week.
 pub(super) const INSPECT_AGAIN: i64 = 7 * 86_400;
 /// Google allows 2,000 URL inspections a day per property.
@@ -101,8 +105,13 @@ pub fn path_of(url: &str, host: &str) -> String {
 
 type Rows = HashMap<(String, String, String), (i64, i64, f64)>;
 
-/// One kind of rows of one day, page after page.
-async fn day_rows(g: &Google, property: &str, day: i64, dims: [&str; 3], host: &str) -> Result<Rows, super::google::GErr> {
+/// The whole site's numbers of a day, as Search Console counts them by property: clicks,
+/// impressions, position times impressions.
+type Total = (i64, i64, f64);
+
+/// One kind of rows of one day, page after page (two or three dimensions; the key of two has an
+/// empty third), and whether Google cut them at the most rows it gives of a day.
+async fn day_rows(g: &Google, property: &str, day: i64, dims: &[&str], host: &str) -> Result<(Rows, bool), super::google::GErr> {
     let date = date_of(day);
     let mut out: Rows = HashMap::new();
     let mut start = 0usize;
@@ -122,55 +131,102 @@ async fn day_rows(g: &Google, property: &str, day: i64, dims: [&str; 3], host: &
                 }
             }
             let (clicks, impressions, position) = (r["clicks"].as_f64().unwrap_or(0.0), r["impressions"].as_f64().unwrap_or(0.0), r["position"].as_f64().unwrap_or(0.0));
-            let e = out.entry((key[0].clone(), key[1].clone(), key[2].clone())).or_insert((0, 0, 0.0));
+            let [a, b, c] = key;
+            let e = out.entry((a, b, c)).or_insert((0, 0, 0.0));
             e.0 += clicks as i64;
             e.1 += impressions as i64;
             e.2 += position * impressions;
         }
-        // Google gives at most 50 000 rows of a day
-        if n < PAGE_ROWS || start + n >= 50_000 {
-            return Ok(out);
+        // Google gives at most `DAY_ROWS` rows of a day: a full page there means some are left out
+        if n < PAGE_ROWS || start + n >= DAY_ROWS {
+            return Ok((out, n == PAGE_ROWS));
         }
         start += n;
     }
 }
 
-fn write_day(c: &mut rusqlite::Connection, site: &str, property: &str, day: i64, pages: &Rows, queries: &Rows) -> rusqlite::Result<bool> {
+/// What a load got of one day.
+#[derive(Default)]
+struct Day {
+    /// by page, country and device; by search, page and country (none for a day whose site
+    /// rows only are loaded, `site_only`)
+    pages: Rows,
+    queries: Rows,
+    /// the whole site by country and device (`site_rows`), and in all (`site_days`)
+    site: Rows,
+    total: Total,
+    /// the page rows were cut at Google's most rows of a day
+    cut: bool,
+    site_only: bool,
+}
+
+/// Whether the site is still that property: a load of a site turned off or moved to another
+/// property meanwhile writes nothing more.
+fn still(c: &Connection, site: &str, property: &str) -> bool {
+    c.query_row("SELECT property FROM sites WHERE site = ?1", [site], |r| r.get::<_, String>(0)).ok().as_deref() == Some(property)
+}
+
+fn write_day(c: &mut rusqlite::Connection, site: &str, property: &str, day: i64, d: &Day) -> rusqlite::Result<bool> {
     let tx = c.transaction()?;
     // the site was turned off or moved to another property meanwhile: this load is over
-    let now: Option<String> = tx.query_row("SELECT property FROM sites WHERE site = ?1", [site], |r| r.get(0)).ok();
-    if now.as_deref() != Some(property) {
+    if !still(&tx, site, property) {
         return Ok(false);
     }
-    tx.execute("DELETE FROM pages WHERE site = ?1 AND day = ?2", params![site, day])?;
-    tx.execute("DELETE FROM queries WHERE site = ?1 AND day = ?2", params![site, day])?;
+    if !d.site_only {
+        tx.execute("DELETE FROM pages WHERE site = ?1 AND day = ?2", params![site, day])?;
+        tx.execute("DELETE FROM queries WHERE site = ?1 AND day = ?2", params![site, day])?;
+    }
+    tx.execute("DELETE FROM site_rows WHERE site = ?1 AND day = ?2", params![site, day])?;
     {
         let mut ins = tx.prepare("INSERT INTO pages (site, day, page, country, device, clicks, impressions, pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
-        for ((page, country, device), (cl, im, pos)) in pages {
+        for ((page, country, device), (cl, im, pos)) in &d.pages {
             ins.execute(params![site, day, page, country, device, cl, im, pos])?;
         }
         let mut ins = tx.prepare("INSERT INTO queries (site, day, query, page, country, clicks, impressions, pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
-        for ((query, page, country), (cl, im, pos)) in queries {
+        for ((query, page, country), (cl, im, pos)) in &d.queries {
             ins.execute(params![site, day, query, page, country, cl, im, pos])?;
         }
+        let mut ins = tx.prepare("INSERT INTO site_rows (site, day, country, device, clicks, impressions, pos) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+        for ((country, device, _), (cl, im, pos)) in &d.site {
+            ins.execute(params![site, day, country, device, cl, im, pos])?;
+        }
     }
+    let (cl, im, pos) = d.total;
+    // a day whose site rows only were loaded keeps what was known of its page rows
+    tx.execute(
+        "INSERT INTO site_days (site, day, clicks, impressions, pos, cut) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (site, day) DO UPDATE SET clicks = ?3, impressions = ?4, pos = ?5, cut = CASE WHEN ?7 THEN cut ELSE ?6 END",
+        params![site, day, cl, im, pos, d.cut, d.site_only],
+    )?;
     tx.commit()?;
     Ok(true)
+}
+
+/// How far a site's days are loaded (`[first, last]`, Google's data final up to `final`), only
+/// while it is still `property` (a load of a property switched off meanwhile changes nothing).
+fn save_range(c: &Connection, site: &str, property: &str, first: Option<i64>, last: Option<i64>, final_day: Option<i64>) -> rusqlite::Result<usize> {
+    c.execute("UPDATE sites SET first = ?3, last = ?4, final = ?5 WHERE site = ?1 AND property = ?2", params![site, property, first, last, final_day])
+}
+
+/// When a load of `property` ended, and how.
+fn save_synced(c: &Connection, site: &str, property: &str, at: i64, error: Option<&str>) -> rusqlite::Result<usize> {
+    c.execute("UPDATE sites SET synced = ?3, error = ?4 WHERE site = ?1 AND property = ?2", params![site, property, at, error])
 }
 
 /// Loads a site's new days (and, the first times, its past), its sitemaps and what it has.
 pub async fn load(st: &Shared, site: &str) {
     let Some(_job) = Job::start(st, site, "Загружаю данные Google") else { return };
-    let error = load_inner(st, site).await.err();
     let s = site.to_owned();
-    let e2 = error.clone();
-    let _ = store(st, move |c| c.execute("UPDATE sites SET synced = ?2, error = ?3 WHERE site = ?1", params![s, now_secs(), e2])).await;
+    let Ok(Some(property)) = store(st, move |c| Ok(read_site(c, &s)?.map(|r| r.property))).await else { return };
+    let error = load_inner(st, site, &property).await.err();
+    let (s, e2) = (site.to_owned(), error.clone());
+    let _ = store(st, move |c| save_synced(c, &s, &property, now_secs(), e2.as_deref())).await;
     if let Some(e) = &error {
         eprintln!("search console: {site}: {e}");
     }
 }
 
-async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
+async fn load_inner(st: &Shared, site: &str, property: &str) -> Result<(), String> {
     let g = st.gsc.google(st).await.ok_or("Google Search Console не подключён")?;
     // A site server outage must not interrupt Search Analytics. The index report
     // shows the failed refresh separately, together with the last complete inventory.
@@ -179,66 +235,99 @@ async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
     }
     let s = site.to_owned();
     let row = store(st, move |c| read_site(c, &s)).await?.ok_or("сайт не подключён к Search Console")?;
+    if row.property != property {
+        return Ok(());
+    }
     let host = host_of(&row.origin);
     let end = today() - 1;
     let oldest = end - KEEP_DAYS + 1;
-    // the days that have any data at all, in one request; and where Google's final data ends
+    // the whole site by day (at most `KEEP_DAYS` rows), in one request: which days have any data
+    // at all, their totals as Search Console counts them, and where Google's final data ends
     let by_date = g
-        .query_full(&row.property, &json!({ "startDate": date_of(oldest), "endDate": date_of(end), "dimensions": ["date"], "type": "web", "dataState": "all", "rowLimit": PAGE_ROWS }))
+        .query_full(&row.property, &json!({ "startDate": date_of(oldest), "endDate": date_of(end), "dimensions": ["date"], "type": "web", "dataState": "all", "rowLimit": DATES_ROWS }))
         .await
         .map_err(|e| e.message)?;
-    let with_data: BTreeSet<i64> = by_date["rows"].as_array().into_iter().flatten().filter_map(|r| r["keys"][0].as_str().and_then(day_of)).collect();
-    let final_day = by_date["metadata"]["firstIncompleteDate"].as_str().and_then(day_of).map(|d| d - 1);
+    let totals: HashMap<i64, Total> = by_date["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let day = r["keys"][0].as_str().and_then(day_of)?;
+            let (cl, im, pos) = (r["clicks"].as_f64().unwrap_or(0.0), r["impressions"].as_f64().unwrap_or(0.0), r["position"].as_f64().unwrap_or(0.0));
+            Some((day, (cl as i64, im as i64, pos * im)))
+        })
+        .collect();
+    // Google names its first day still being counted; without one, every day is final
+    let final_day = by_date["metadata"]["firstIncompleteDate"].as_str().and_then(day_of).map_or(end, |d| d - 1);
     // The loaded days are one unbroken range [first, last]. The first time it grows down from
     // yesterday; later the recent days are loaded again oldest first (the range reaches each
-    // one as it is in), then the past grows down as before.
+    // one as it is in), then the past grows down as before. The recent days are the last
+    // `REFRESH_DAYS`, and every day after Google's final data as it was at the last load: when
+    // Google lags, a day loaded before it was final must be loaded again once it is.
     let fresh = row.last.is_none();
-    let recent_from = row.last.map_or(oldest, |l| (l - REFRESH_DAYS + 1).max(oldest).min(end));
-    let mut days: Vec<(i64, bool)> = Vec::new();
+    let recent_from = row.last.map_or(oldest, |l| (l - REFRESH_DAYS + 1).min(row.final_day.map_or(i64::MAX, |f| f + 1)).max(oldest).min(end));
+    // (day, grows the range down, the site's rows only)
+    let mut days: Vec<(i64, bool, bool)> = Vec::new();
     if fresh {
-        days.extend((oldest..=end).rev().map(|d| (d, true)));
+        days.extend((oldest..=end).rev().map(|d| (d, true, false)));
     } else {
-        days.extend((recent_from..=end).map(|d| (d, false)));
+        days.extend((recent_from..=end).map(|d| (d, false, false)));
         if let Some(first) = row.first {
-            days.extend((oldest..first.min(recent_from)).rev().map(|d| (d, true)));
+            days.extend((oldest..first.min(recent_from)).rev().map(|d| (d, true, false)));
+            // days loaded before the site's own rows were kept: those rows only
+            let s = site.to_owned();
+            let have: BTreeSet<i64> = store(st, move |c| {
+                let mut q = c.prepare("SELECT day FROM site_days WHERE site = ?1")?;
+                q.query_map([s], |r| r.get(0))?.collect()
+            })
+            .await?;
+            days.extend((first.max(oldest)..recent_from).filter(|d| !have.contains(d)).map(|d| (d, false, true)));
         }
     }
     let total = days.len();
     st.gsc.step(site, |p| p.total = total);
     let property = row.property.clone();
-    let mut results = stream::iter(days.into_iter().map(|(day, down)| {
-        let (g, property, host, has) = (g.clone(), property.clone(), host.clone(), with_data.contains(&day));
+    let mut results = stream::iter(days.into_iter().map(|(day, down, site_only)| {
+        let (g, property, host, total) = (g.clone(), property.clone(), host.clone(), totals.get(&day).copied());
         async move {
-            if !has {
-                return (day, down, Ok((Rows::new(), Rows::new())));
-            }
-            let pages = day_rows(&g, &property, day, ["page", "country", "device"], &host).await;
-            let queries = match &pages {
-                Ok(_) => day_rows(&g, &property, day, ["query", "page", "country"], &host).await,
-                Err(e) => Err(e.clone()),
+            let Some(total) = total else {
+                return (day, down, Ok(Day { site_only, ..Day::default() }));
             };
-            (day, down, pages.and_then(|p| queries.map(|q| (p, q))))
+            let loaded = async {
+                let (site, _) = day_rows(&g, &property, day, &["country", "device"], &host).await?;
+                if site_only {
+                    return Ok(Day { site, total, site_only, ..Day::default() });
+                }
+                let (pages, cut_pages) = day_rows(&g, &property, day, &["page", "country", "device"], &host).await?;
+                let (queries, cut_queries) = day_rows(&g, &property, day, &["query", "page", "country"], &host).await?;
+                Ok::<_, super::google::GErr>(Day { pages, queries, site, total, cut: cut_pages || cut_queries, site_only })
+            };
+            (day, down, loaded.await)
         }
     }))
     .buffered(4);
     let (mut first, mut last) = (row.first, row.last);
     let (mut done, mut since_bump) = (0usize, 0usize);
     while let Some((day, down, res)) = results.next().await {
-        let (pages, queries) = res.map_err(|e| e.message)?;
-        let (s, p) = (site.to_owned(), property.clone());
-        if !store(st, move |c| write_day(c, &s, &p, day, &pages, &queries)).await? {
+        let d = res.map_err(|e| e.message)?;
+        let (s, p, site_only) = (site.to_owned(), property.clone(), d.site_only);
+        if !store(st, move |c| write_day(c, &s, &p, day, &d)).await? {
             return Ok(());
         }
-        if down {
-            first = Some(day);
-            last = last.or(Some(end));
-        } else {
-            last = Some(last.map_or(day, |l| l.max(day)));
-            first = Some(first.map_or(day, |f| f.min(day)));
+        if !site_only {
+            if down {
+                first = Some(day);
+                last = last.or(Some(end));
+            } else {
+                last = Some(last.map_or(day, |l| l.max(day)));
+                first = Some(first.map_or(day, |f| f.min(day)));
+            }
+            // final as far as the days are loaded as Google has them now: the recent days come
+            // oldest first, so up to this one; the days down from the range, all of them
+            let upto = if down { last.unwrap_or(day) } else { day };
+            let (s, p, fd) = (site.to_owned(), property.clone(), final_day.min(upto));
+            let _ = store(st, move |c| save_range(c, &s, &p, first, last, Some(fd))).await;
         }
-        let s = site.to_owned();
-        let fd = final_day.map(|f| f.min(last.unwrap_or(f)));
-        let _ = store(st, move |c| c.execute("UPDATE sites SET first = ?2, last = ?3, final = ?4 WHERE site = ?1", params![s, first, last, fd])).await;
         done += 1;
         since_bump += 1;
         st.gsc.step(site, |p| p.done = done);
@@ -247,8 +336,6 @@ async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
             st.gsc.changed();
         }
     }
-    let (s, fd) = (site.to_owned(), final_day.map(|f| f.min(last.unwrap_or(f))));
-    let _ = store(st, move |c| c.execute("UPDATE sites SET final = ?2 WHERE site = ?1", params![s, fd])).await;
     // sitemaps as Google read them
     if let Ok(maps) = g.sitemaps(&row.property).await {
         let list: Vec<Value> = maps
@@ -262,8 +349,8 @@ async fn load_inner(st: &Shared, site: &str) -> Result<(), String> {
                 })
             })
             .collect();
-        let (s, text) = (site.to_owned(), json!(list).to_string());
-        let _ = store(st, move |c| c.execute("UPDATE sites SET sitemaps = ?2 WHERE site = ?1", params![s, text])).await;
+        let (s, p, text) = (site.to_owned(), row.property.clone(), json!(list).to_string());
+        let _ = store(st, move |c| c.execute("UPDATE sites SET sitemaps = ?3 WHERE site = ?1 AND property = ?2", params![s, p, text])).await;
     }
     Ok(())
 }
@@ -319,11 +406,13 @@ async fn run_inspection(st: &Shared, site: &str, paths: Option<&[String]>, limit
         let property = row.property.clone();
         let _ = store(st, move |c| give_back(c, &property, day, unused)).await;
     }
-    let s = site.to_owned();
+    let (s, p) = (site.to_owned(), row.property.clone());
     let error = result.as_ref().err().cloned();
+    // not for a property switched off meanwhile (its site's rows are gone, or another's)
     store(st, move |c| c.execute(
-        "INSERT INTO index_status (site, inspection_error) VALUES (?1, ?2) ON CONFLICT(site) DO UPDATE SET inspection_error = ?2",
-        params![s, error],
+        "INSERT INTO index_status (site, inspection_error) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM sites WHERE site = ?1 AND property = ?3)
+         ON CONFLICT(site) DO UPDATE SET inspection_error = ?2",
+        params![s, error, p],
     )).await?;
     result
 }
@@ -389,12 +478,13 @@ async fn inspect_inner(st: &Shared, row: &SiteRow, key: &str, due: Vec<String>, 
         };
         let v = |k: &str| r[k].as_str().unwrap_or("").to_owned();
         let verdict = if v("coverageState") == INSPECTION_ERROR { "ERROR".to_owned() } else { v("verdict") };
-        let vals = (site.to_owned(), path, verdict, v("coverageState"), v("lastCrawlTime"), v("googleCanonical"), v("userCanonical"), v("robotsTxtState"), v("pageFetchState"));
+        let vals = (site.to_owned(), path, verdict, v("coverageState"), v("lastCrawlTime"), v("googleCanonical"), v("userCanonical"), v("robotsTxtState"), v("pageFetchState"), row.property.clone());
         store(st, move |c| {
-            let (site, path, verdict, coverage, crawled, gc, uc, robots, fetch) = vals;
+            let (site, path, verdict, coverage, crawled, gc, uc, robots, fetch, property) = vals;
             c.execute(
-                "INSERT OR REPLACE INTO inspected (site, page, checked, verdict, coverage, crawled, google_canonical, user_canonical, robots, fetch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![site, path, now_secs(), verdict, coverage, crawled, gc, uc, robots, fetch],
+                "INSERT OR REPLACE INTO inspected (site, page, checked, verdict, coverage, crawled, google_canonical, user_canonical, robots, fetch)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 WHERE EXISTS (SELECT 1 FROM sites WHERE site = ?1 AND property = ?11)",
+                params![site, path, now_secs(), verdict, coverage, crawled, gc, uc, robots, fetch, property],
             )
         })
         .await?;

@@ -12,7 +12,6 @@
 	import Overview from './pages/Overview.svelte';
 	import Traffic from './pages/Traffic.svelte';
 	import Articles from './pages/Articles.svelte';
-	import Article from './pages/Article.svelte';
 	import Seo from './pages/Seo.svelte';
 	import Retention from './pages/Retention.svelte';
 	import SeoPart from './pages/SeoPart.svelte';
@@ -136,7 +135,14 @@
 			{:else if site && section === 'traffic'}
 				{#key site.key}<Traffic {site} />{/key}
 			{:else if site && section === 'articles' && parts[3]}
-				{#key route.path}<Article {site} id={parts[3]} />{/key}
+				<!-- the editor (with the SEO checks and Markdown) loads when an article is opened -->
+				{#await import('./pages/Article.svelte')}
+					<div class="boot"><span class="spinner"></span></div>
+				{:then {default: Article}}
+					{#key route.path}<Article {site} id={parts[3]} />{/key}
+				{:catch}
+					<div class="error-box">Не удалось загрузить редактор статьи. Обновите страницу.</div>
+				{/await}
 			{:else if site && section === 'articles'}
 				{#key site.key}<Articles {site} />{/key}
 			{:else if site && section === 'seo'}

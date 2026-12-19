@@ -18,11 +18,14 @@
 	const sites = $derived(allSites());
 	let day = $state(/** @type {Record<string, any>} */ ({}));
 	let month = $state(/** @type {Record<string, any>} */ ({}));
-	/** Google's last 28 days of each connected site */
+	/** Google's last 28 days of each connected site, or `{ error }` */
 	let google = $state(/** @type {Record<string, any>} */ ({}));
+	/** Search Console's state has been asked for (it may not have answered) */
+	let gscAsked = $state(false);
 
 	async function loadGoogle() {
 		await loadGsc();
+		gscAsked = true;
 		await Promise.all(
 			(app.gsc?.sites ?? [])
 				.filter((g) => g.last)
@@ -30,11 +33,29 @@
 					const [server, id] = [g.site.slice(0, g.site.indexOf('/')), g.site.slice(g.site.indexOf('/') + 1)];
 					try {
 						google[g.site] = await api(`/gsc/${server}/${encodeURIComponent(id)}?days=28&parts=summary`, { quiet: true });
-					} catch {
-						/* no data: no cell */
+					} catch (e) {
+						google[g.site] = { error: e.message };
 					}
 				})
 		);
+	}
+
+	/**
+	 * Google's cell of a site: its numbers, still loading, no answer (why), no data yet, or not
+	 * connected at all.
+	 * @returns {{ state: 'data' | 'loading' | 'error' | 'empty' | 'none', v?: any, why?: string }}
+	 */
+	function googleOf(s) {
+		if (!app.gsc) return gscAsked ? { state: 'error', why: 'Админка не ответила, подключён ли Search Console' } : { state: 'loading' };
+		const g = app.gsc.sites?.find((x) => x.site === s.key);
+		if (!g) return { state: 'none' };
+		const v = google[s.key];
+		if (v?.totals) return { state: 'data', v };
+		if (v?.error) return { state: 'error', why: v.error };
+		if (v) return { state: 'empty' };
+		// the first load from Google: no numbers until it ends
+		if (!g.last && g.error) return { state: 'error', why: g.error };
+		return { state: 'loading', why: g.last ? '' : 'Первая загрузка данных из Google ещё идёт' };
 	}
 
 
@@ -83,6 +104,10 @@
 
 	const seoOf = (s) => (app.seo ?? []).find((r) => String(r.server) === String(s.serverId) && r.site === s.id);
 	const sum = (which, field) => sites.reduce((n, s) => n + ((which === 'day' ? day : month)[s.key]?.totals?.[field] ?? 0), 0);
+	/** the last 24 hours of every site have come (or failed): until then the sum is not a sum */
+	const dayIn = $derived(sites.every((s) => day[s.key]));
+	/** the sites whose last 24 hours did not come: the sum is without them */
+	const dayFailed = $derived(sites.filter((s) => day[s.key]?.error).length);
 	/** the goal of a site's numbers, in words */
 	const goalWord = (s) => actionName(s, goalOf(s, month[s.key] ?? day[s.key]), month[s.key] ?? day[s.key]).toLowerCase();
 </script>
@@ -92,10 +117,16 @@
 		<h1>Обзор</h1>
 		{#if sites.length > 1}
 			<div class="all muted">
-				Все проекты за 24 часа: <b class="num">{num(sum('day', 'visitors'))}</b>
-				{plural(sum('day', 'visitors'), 'посетитель', 'посетителя', 'посетителей')},
-				<b class="num">{num(sum('day', 'goals'))}</b>
-				{plural(sum('day', 'goals'), 'целевое действие', 'целевых действия', 'целевых действий')}
+				Все проекты за 24 часа:
+				{#if !dayIn}
+					<span class="skeleton total"></span>
+				{:else}
+					<b class="num">{num(sum('day', 'visitors'))}</b>
+					{plural(sum('day', 'visitors'), 'посетитель', 'посетителя', 'посетителей')},
+					<b class="num">{num(sum('day', 'goals'))}</b>
+					{plural(sum('day', 'goals'), 'целевое действие', 'целевых действия', 'целевых действий')}
+					{#if dayFailed}<span class="faint" title="Их серверы не ответили: в сумму они не вошли">(без {dayFailed} {plural(dayFailed, 'недоступного', 'недоступных', 'недоступных')})</span>{/if}
+				{/if}
 			</div>
 		{/if}
 	</header>
@@ -130,6 +161,7 @@
 				{@const d = day[s.key]}
 				{@const m = month[s.key]}
 				{@const check = seoOf(s)}
+				{@const gs = googleOf(s)}
 				<a class="row site" href={to(`/traffic/${s.key}?period=30d`)}>
 					<span class="name">
 						<b class="ellipsis">{s.name}</b>
@@ -138,7 +170,7 @@
 						</span>
 					</span>
 					<span class="r now" title="Посетители за последние 5 минут{(m?.live?.countries ?? []).filter((c) => c.country).map((c) => `\n${country(c.country)}: ${c.visitors}`).join('')}">
-						{#if (app.live[s.key] ?? m?.live?.visitors)}<span class="dot live"></span><b class="num">{app.live[s.key] ?? m.live.visitors}</b>{:else}<span class="faint nobody">—</span>{/if}
+						{#if !d?.error && (app.live[s.key] ?? m?.live?.visitors)}<span class="dot live"></span><b class="num">{app.live[s.key] ?? m.live.visitors}</b>{:else}<span class="faint nobody">—</span>{/if}
 					</span>
 					<span class="r cell" data-label="24 часа">
 						{#if !d}<span class="skeleton bar"></span>
@@ -166,13 +198,19 @@
 							{/if}
 						{/if}
 					</span>
-					<span class="r cell" class:none={!google[s.key]?.totals} data-label="Google, 28 дней">
-						{#if google[s.key]?.totals}
-							{@const g = google[s.key]}
+					<span class="r cell" class:none={gs.state === 'none'} data-label="Google, 28 дней">
+						{#if gs.state === 'data'}
+							{@const g = gs.v}
 							<span class="main" title="Клики из поиска Google"><b class="num"><Num value={g.totals.clicks} format={(v) => num(Math.round(v))} /></b> <Delta cur={g.totals.clicks} prev={g.previous?.clicks} title="к предыдущим 28 дням" /></span>
 							<span class="sub">{plural(g.totals.clicks, 'клик', 'клика', 'кликов')} · поз. {position(g.totals.position)} · CTR {share(g.totals.ctr)}</span>
+						{:else if gs.state === 'loading'}
+							<span class="skeleton bar" title={gs.why}></span>
+						{:else if gs.state === 'error'}
+							<span class="faint small" title={gs.why}>нет связи</span>
+						{:else if gs.state === 'empty'}
+							<span class="faint small" title="В Search Console пока нет данных по этому сайту">нет данных</span>
 						{:else}
-							<span class="faint small nobody" title="Search Console не подключён">—</span>
+							<span class="faint small nobody" title="Сайт не связан с ресурсом Search Console">не подключён</span>
 						{/if}
 					</span>
 					<span class="spark">{#if m?.series}<Spark values={m.series.map((p) => p.visitors)} width={110} height={30} />{/if}</span>
@@ -180,8 +218,9 @@
 			{/each}
 		</div>
 		<p class="foot faint">
-			Посетители и целевые действия — по счётчику сайтов; целевое действие по умолчанию — «скачали файл», у каждого проекта оно меняется на его странице
-			посещаемости. Google — клики из поиска по данным Search Console (они приходят с задержкой в 2–3 дня). Изменение — к такому же периоду перед ним.
+			Посетители и целевые действия — по счётчику сайтов. Целевое действие — то, что сайт назвал своей целью (наведите на число). Сменить его можно на странице
+			посещаемости — выбор запоминается в этом браузере. Google — клики из поиска по данным Search Console (они приходят с задержкой в 2–3 дня). Изменение — к такому
+			же периоду перед ним.
 		</p>
 	{/if}
 </div>
@@ -189,6 +228,12 @@
 <style>
 	.all {
 		font-size: 13px;
+	}
+	.total {
+		display: inline-block;
+		width: 220px;
+		height: 14px;
+		vertical-align: middle;
 	}
 	.list {
 		padding: 4px 0;

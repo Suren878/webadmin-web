@@ -1,6 +1,7 @@
 //! Whether people come back and do the target action again (`parts=retention`, asked for by
 //! name). Only numbered visitors count: those whose browser keeps their random number, so their
-//! later visits are known to be theirs.
+//! later visits are known to be theirs. Safari erases it after 7 days without a visit: a Safari
+//! or iOS reader who comes back later is a new visitor, so the cohorts undercount them.
 //!
 //! - **Cohorts**: the visitors whose first visit was in the period (and passes the filters),
 //!   grouped by the day, week or month of that visit, and followed until now: of each group, how
@@ -296,6 +297,7 @@ mod tests {
             goal: "download".into(),
             steps: Vec::new(),
             cohort: Unit::Week,
+            prev_from: None,
         };
         let now = w0 + 24 * day;
         let s = Scope::new(&c, &q, q.from, q.to, None).unwrap();
@@ -326,8 +328,8 @@ mod tests {
         assert_eq!(p["unnumbered"], 1);
 
         // a filter narrows the cohorts by their first visit: only those who came from Google
-        let refs = vec!["google.com".to_owned()];
-        let s = Scope::new(&c, &q, q.from, q.to, Some(&refs)).unwrap();
+        let refs = r#"[["google.com", "", ""]]"#;
+        let s = Scope::new(&c, &q, q.from, q.to, Some(refs)).unwrap();
         let v = report(&c, &s, Unit::Week, now).unwrap();
         let sizes: Vec<i64> = v["cohorts"].as_array().unwrap().iter().map(|c| c["size"].as_i64().unwrap()).collect();
         assert_eq!(sizes, [1, 1]);

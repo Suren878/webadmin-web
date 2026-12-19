@@ -3,8 +3,9 @@
 //
 //   <script defer src="/api/e.js"></script>
 //
-// It counts page views (also in single-page apps), time on the page, scroll depth, links that
-// lead away and how fast the page was (Core Web Vitals). Actions are sent with
+// It counts page views (also in single-page apps, and a page brought back by the browser's Back
+// button), time on the page, scroll depth, links that lead away and how fast the page was (Core
+// Web Vitals). A page the browser prerendered is counted when it is shown, if it is. Actions are sent with
 // `siteStats.event('download', 'compress')` or, without any script, by an attribute:
 // `<button data-event="download" data-event-detail="compress">`. A page that may call before
 // the script arrives keeps a queue: `(window.siteStats ||= { q: [] }).q.push([name, detail])`
@@ -16,8 +17,9 @@
 // Events carry only what happened and which tool: never file names, sizes or contents.
 //
 // To tell new visitors from returning ones, the browser keeps a random number in local storage
-// (`_v`), replaced after 13 months; the server stores only its hash and counts with it, it is
-// never joined with anything else. Without storage, visitors are counted anew each day.
+// (`_v`), replaced after 13 months (Safari erases it sooner: after 7 days without a visit); the
+// server stores only its hash and counts with it, it is never joined with anything else. Without
+// storage, visitors are counted anew each day.
 // Opening any page with `#no-stats` stops counting this browser (`#stats` counts it again).
 (() => {
 'use strict';
@@ -200,6 +202,12 @@ function listen() {
 		sendVitals();
 		leave();
 	});
+	// the page brought back from the back/forward cache: a page view again (in the same page load)
+	window.addEventListener('pageshow', (e) => {
+		if (!e.persisted) return;
+		page = null;
+		trackPageview();
+	});
 	let ticking = false;
 	window.addEventListener(
 		'scroll',
@@ -252,6 +260,9 @@ function trackPageview() {
 		if (document.referrer) data.r = document.referrer;
 		const q = utm();
 		if (q) data.q = q;
+	} else {
+		// not a new page load: the server keeps it in the visit the page was opened in
+		data.c = 1;
 	}
 	send(data);
 	page = { u, since: document.visibilityState === 'visible' ? performance.now() : null, active: 0, scroll: 0, sent: 0 };
@@ -269,8 +280,18 @@ function trackEvent(name, detail = '') {
 	send({ t: 'e', u: location.pathname, n: String(name), d: String(detail ?? '').slice(0, 100) });
 }
 
+/**
+ * Runs `fn` now, or when a page the browser prerendered (before the reader asked for it) is
+ * shown; never, if it is not.
+ * @param {() => void} fn
+ */
+function shown(fn) {
+	if (/** @type {any} */ (document).prerendering) document.addEventListener('prerenderingchange', fn, { once: true });
+	else fn();
+}
+
 // Pages that change the address without loading (single-page apps): a page view after each.
-const later = () => setTimeout(trackPageview, 0);
+const later = () => setTimeout(() => shown(trackPageview), 0);
 for (const m of ['pushState', 'replaceState']) {
 	const was = history[m];
 	history[m] = function () {
@@ -283,7 +304,12 @@ window.addEventListener('popstate', later);
 
 // What the page asked for before this script arrived, then the page view itself.
 const waiting = window.siteStats?.q ?? [];
-window.siteStats = { event: trackEvent, page: trackPageview };
-trackPageview();
-for (const [name, detail] of waiting) trackEvent(name, detail);
+window.siteStats = {
+	event: (/** @type {string} */ name, /** @type {string} */ detail) => shown(() => trackEvent(name, detail)),
+	page: () => shown(trackPageview)
+};
+shown(() => {
+	trackPageview();
+	for (const [name, detail] of waiting) trackEvent(name, detail);
+});
 })();

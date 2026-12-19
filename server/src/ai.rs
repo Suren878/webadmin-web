@@ -38,7 +38,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicI64, Ordering},
+    future::Future,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -78,7 +83,69 @@ const RELATED_MIN: f64 = 0.75;
 /// Pages of 200 of a site's article list read at most when looking for related articles.
 const LIST_PAGES: usize = 10;
 /// The states of a task being worked on or watched.
-const ACTIVE: [&str; 4] = ["write", "review", "ready", "applied"];
+const ACTIVE: [&str; 5] = ["write", "review", "ready", "applying", "applied"];
+/// The states of a site's one task at work (`plan`; the database keeps it to one, the index
+/// `ai_jobs_at_work`).
+const AT_WORK: [&str; 4] = ["write", "review", "ready", "applying"];
+/// Days without new Search Console data after which a watched edit says since when it has none.
+const NO_DATA_DAYS: i64 = 7;
+/// How long the runner's request for a task waits for a round it started (it gives up after two
+/// minutes; the round goes on without it).
+const ROUND_WAIT: Duration = Duration::from_secs(30);
+
+/// The helper's work in this admin: its round (one at a time, and when the last one began) and
+/// the sites a task is being planned for.
+#[derive(Default)]
+pub struct Runs {
+    round: AtomicBool,
+    ticked: AtomicI64,
+    planning: Mutex<HashSet<(i64, String)>>,
+}
+
+/// The round held for as long as it runs, however it ends (a panic too).
+struct InRound(Shared);
+
+impl InRound {
+    fn take(st: &Shared) -> Option<Self> {
+        st.ai.round.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok().then(|| Self(st.clone()))
+    }
+}
+
+impl Drop for InRound {
+    fn drop(&mut self) {
+        self.0.ai.round.store(false, Ordering::Release);
+    }
+}
+
+/// A site being planned (`plan`), held as long as the planning runs, however it ends.
+struct Planning(Shared, (i64, String));
+
+impl Planning {
+    fn take(st: &Shared, server: i64, site: &str) -> Option<Self> {
+        let key = (server, site.to_owned());
+        st.ai.planning.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()).then(|| Self(st.clone(), key))
+    }
+}
+
+impl Drop for Planning {
+    fn drop(&mut self) {
+        self.0.ai.planning.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+/// Work that changes a site or the tasks, run to its end even when the request that asked for it
+/// is gone (a runner that stopped waiting, a page closed): a task is not stopped by dropping its
+/// handle, as a request's future is.
+async fn whole<T: Send + 'static>(f: impl Future<Output = Result<T, String>> + Send + 'static) -> Result<T, String> {
+    tokio::spawn(f).await.unwrap_or_else(|e| Err(format!("внутренняя ошибка: {e}")))
+}
+
+/// Whether a database error is a broken unique rule (another task of the site at work).
+fn taken_already(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::ConstraintViolation)
+}
+
+const BUSY: &str = "одно задание этого сайта уже в работе";
 
 // ---------------------------------------------------------------- texts
 
@@ -135,16 +202,20 @@ fn json_in(output: &str) -> Option<Value> {
     serde_json::from_str(output.get(a..=b)?).ok()
 }
 
-/// Where a Markdown text links to: `[a](url)`, the definitions of `[a][1]` (`[1]: url`) and
-/// autolinks (`<https://…>`, `<a@b.c>`): the site server makes a link of each.
-fn links(md: &str) -> Vec<&str> {
-    let inline = md.split("](").skip(1).filter_map(|rest| rest.split([')', ' ']).next());
-    let defined = md.lines().filter_map(|l| {
-        let (_, rest) = l.trim_start().strip_prefix('[')?.split_once("]:")?;
-        rest.split_whitespace().next().map(|u| u.trim_start_matches('<').trim_end_matches('>'))
-    });
-    let auto = md.split('<').skip(1).filter_map(|rest| rest.split('>').next()).filter(|u| !u.is_empty() && (u.contains(':') || u.contains('@')) && !u.contains(char::is_whitespace));
-    inline.chain(defined).chain(auto).collect()
+/// Where a Markdown text links to, read as the site server reads it (pulldown-cmark with the
+/// options of `site-server/src/markdown.rs`): every link and image it makes, however written —
+/// `[a](url)`, a reference `[a][1]` with its `[1]: url` wherever CommonMark takes one (in a quote,
+/// in a list, the address on the next line), an autolink (`<https://…>`, `<a@b.c>`). What the site
+/// server makes no link of (code, a definition nobody uses, raw HTML) is none here either.
+fn links(md: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let options = Options::ENABLE_TABLES | Options::ENABLE_HEADING_ATTRIBUTES | Options::ENABLE_STRIKETHROUGH;
+    Parser::new_ext(md, options)
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => Some(dest_url.trim().to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn marks<'a>(md: &'a str, open: &str, close: char) -> Vec<&'a str> {
@@ -189,12 +260,13 @@ pub fn validate(before: &Text, after: &Text, searches: &[String]) -> Result<(), 
     if let Some(lost) = marks(&before.body, "{#", '}').into_iter().find(|id| !ids.contains(id)) {
         return Err(format!("пропал адрес заголовка {{#{lost}}}: на него могут вести ссылки"));
     }
-    let old = links(&before.body);
+    // what the text linked to before: its body, lead and answers
+    let old: HashSet<String> = before.faq.iter().map(|x| x.a.as_str()).chain([before.body.as_str(), before.lead.as_str()]).flat_map(links).collect();
     // `/\\host` is `//host` to a browser
-    let known = |l: &str| old.contains(&l) || (l.starts_with('/') && !l.starts_with("//") && !l.starts_with("/\\")) || l.starts_with('#');
+    let known = |l: &str| old.contains(l) || (l.starts_with('/') && !l.starts_with("//") && !l.starts_with("/\\")) || l.starts_with('#');
     let texts = after.faq.iter().map(|x| x.a.as_str()).chain([after.body.as_str(), after.lead.as_str()]);
     for text in texts {
-        if let Some(l) = links(text).into_iter().find(|l| !known(l) && !before.faq.iter().any(|x| links(&x.a).contains(l))) {
+        if let Some(l) = links(text).into_iter().find(|l| !known(l)) {
             return Err(format!("новая ссылка на другой сайт: {l}"));
         }
     }
@@ -245,7 +317,7 @@ impl Target {
 /// Whether a text links to the target anywhere: its body, lead or answers.
 fn links_to(t: &Text, target: &Target) -> bool {
     let texts = t.faq.iter().map(|x| x.a.as_str()).chain([t.body.as_str(), t.lead.as_str()]);
-    texts.flat_map(links).any(|l| target.is(l))
+    texts.flat_map(links).any(|l| target.is(&l))
 }
 
 /// Where two texts differ: how many bytes they share at the start and at the end (the two never
@@ -773,6 +845,16 @@ async fn set(st: &Shared, id: i64, state: &'static str, note: String) -> Result<
     db(st, move |c| c.execute("UPDATE ai_jobs SET state = ?2, note = ?3, taken = NULL WHERE id = ?1", params![id, state, note]).map(|_| ())).await
 }
 
+/// `set`, only while the task is in one of the states `was` (something else may have moved it
+/// on meanwhile: a person, another request). Whether it was.
+async fn set_if(st: &Shared, id: i64, was: &'static [&'static str], state: &'static str, note: String) -> Result<bool, String> {
+    db(st, move |c| {
+        let list = was.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+        c.execute(&format!("UPDATE ai_jobs SET state = ?2, note = ?3, taken = NULL WHERE id = ?1 AND state IN ({list})"), params![id, state, note]).map(|n| n > 0)
+    })
+    .await
+}
+
 // ---------------------------------------------------------------- the sites
 
 async fn site_call(st: &Shared, server: i64, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -845,24 +927,42 @@ async fn text_now(st: &Shared, j: &Job) -> Result<(Text, bool), String> {
     text_and_date(st, j).await.map(|(t, since)| (t, since.is_some()))
 }
 
+/// The article's text on the site right now, whether it is published, and how many texts it has
+/// had saved (a save conditional on it is refused once someone saved in between).
+async fn text_read(st: &Shared, j: &Job) -> Result<(Text, bool, Option<i64>), String> {
+    let v = site_call(st, j.server, Method::GET, &format!("articles/{}", j.article), None).await?;
+    let text = Text::of(&v["texts"][&j.lang]).ok_or("у статьи нет текста на основном языке")?;
+    Ok((text, v["article"]["status"] == "published", v["revisions"].as_i64()))
+}
+
 /// Puts an edit on the site, or takes back one still watched. The translations made from the
 /// text before stay current (`keepTranslations`): an edit may be taken back in two weeks, and
 /// the site's other languages are translated again only once it is kept (`translate_kept`).
 /// Taking back a kept edit is an ordinary save: its translations may be of the edit by then.
-async fn save_text(st: &Shared, j: &Job, text: &Text) -> Result<(), String> {
+/// `revisions`: what was read before (the site refuses the save if a person saved since; an
+/// older site server ignores it).
+async fn save_text(st: &Shared, j: &Job, text: &Text, revisions: Option<i64>) -> Result<(), String> {
     let watched = j.state != "kept";
-    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(json!({ "text": text, "keepTranslations": watched }))).await.map(|_| ())
+    let mut body = json!({ "text": text, "keepTranslations": watched });
+    if let Some(n) = revisions {
+        body["revisions"] = json!(n);
+    }
+    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(body)).await.map(|_| ())
 }
 
 /// A kept edit is the article's text now: saved once more as an ordinary edit, the
 /// translations are marked as behind it and `site-translate` brings them up. Not when someone
 /// has changed the article since (their save did that already).
 async fn translate_kept(st: &Shared, j: &Job) -> Result<(), String> {
-    let (now_text, _) = text_now(st, j).await?;
+    let (now_text, _, revisions) = text_read(st, j).await?;
     if Some(&now_text) != j.after.as_ref() {
         return Ok(());
     }
-    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(json!({ "text": now_text }))).await.map(|_| ())
+    let mut body = json!({ "text": now_text });
+    if let Some(n) = revisions {
+        body["revisions"] = json!(n);
+    }
+    site_call(st, j.server, Method::POST, &format!("articles/{}/texts/{}", j.article, j.lang), Some(body)).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------- planning
@@ -885,8 +985,10 @@ fn unsettled(past: &[Past], article: i64, now: i64) -> bool {
 
 /// Puts the next task of a site into work, if the rules let one in: a link to a new article
 /// first (it matters most while the article is new), else an edit. `Ok(Err(why))`: nothing to
-/// do, with the reason.
+/// do, with the reason. One planning of a site at a time; and the database takes one task of a
+/// site at work at most, whoever plans (the round, a person, two admins on one database).
 pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, String>, String> {
+    let Some(_planning) = Planning::take(st, server, site) else { return Ok(Err("задание этого сайта уже подбирается".into())) };
     let now = now_secs();
     let site2 = site.to_owned();
     let past: Vec<Past> = db(st, move |c| {
@@ -894,8 +996,8 @@ pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, St
         q.query_map(params![server, site2], |r| Ok(Past { article: r.get(0)?, kind: r.get(1)?, state: r.get(2)?, created: r.get(3)?, target: r.get(4)? }))?.collect()
     })
     .await?;
-    if past.iter().any(|p| matches!(p.state.as_str(), "write" | "review" | "ready")) {
-        return Ok(Err("одно задание этого сайта уже в работе".into()));
+    if past.iter().any(|p| AT_WORK.contains(&p.state.as_str())) {
+        return Ok(Err(BUSY.into()));
     }
     let watched = |kind: &str| past.iter().filter(|p| p.kind == kind && p.state == "applied").count() as i64;
     let (watched, linked) = (watched("edit"), watched("link"));
@@ -964,14 +1066,17 @@ pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, St
         j.input = json!({ "candidate": cand, "lessons": lessons, "origin": origin, "url": format!("{origin}{}", cand.path), "lang": lang });
         j.before = before;
         let id = db(st, move |c| {
-            c.execute(
+            match c.execute(
                 "INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'write', ?8, 'edit')",
                 params![j.server, j.site, j.article, j.lang, j.path, j.input.to_string(), json!(j.before).to_string(), now],
-            )?;
-            Ok(c.last_insert_rowid())
+            ) {
+                Ok(_) => Ok(Some(c.last_insert_rowid())),
+                Err(e) if taken_already(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
         })
         .await?;
-        return Ok(Ok(id));
+        return Ok(id.ok_or_else(|| BUSY.to_owned()));
     }
     with_links(if total == 0 { "нет статей, которые поиск показывает достаточно часто и которые открывают реже, чем положено на их месте".into() } else { format!("все подходящие статьи ({total}) сейчас отдыхают после правок, недавно менялись или опубликованы меньше четырёх недель назад") })
 }
@@ -981,11 +1086,13 @@ pub async fn plan(st: &Shared, server: i64, site: &str) -> Result<Result<i64, St
 /// one waiting longest first. Its `LINKS_PER_ARTICLE` closest older articles are its places: one
 /// that already links there fills its place, as does one with a task for it (a refused one too:
 /// a link is not tried twice); one that is busy keeps its place until it is free, rather than
-/// giving it to a farther article. `Err(None)`: no new article waits for a link;
-/// `Err(Some(why))`: some do, but none can get one now.
+/// giving it to a farther article. A place is only for an article out for `QUIET_DAYS` at least:
+/// the page that gets the link is the one measured, and a young page's clicks grow by themselves.
+/// `Err(None)`: no new article waits for a link; `Err(Some(why))`: some do, but none can get one now.
 async fn plan_link(st: &Shared, server: i64, site: &str, lang: &str, origin: &str, past: &[Past], changed: &[String]) -> Result<i64, Option<String>> {
     let now = now_secs();
     let (from, until) = (crate::util::rfc3339(now - NEW_UNTIL_DAYS * 86_400), crate::util::rfc3339(now - NEW_FROM_DAYS * 86_400));
+    let settled = crate::util::rfc3339(now - QUIET_DAYS * 86_400);
     let is_new = |a: &Listed| a.published.as_deref().is_some_and(|p| p >= from.as_str() && p <= until.as_str()) && a.address(lang).is_some();
     // the newest first: a site with no new article is told by its first page
     if !published(st, server, site, false).await.map_err(|_| None)?.iter().any(is_new) {
@@ -1005,9 +1112,9 @@ async fn plan_link(st: &Shared, server: i64, site: &str, lang: &str, origin: &st
                 break;
             }
             let Some(src) = all.iter().find(|a| a.id == id) else { continue };
-            // an older article, out in the language
+            // an older article, out in the language, and for long enough to be measured
             let Some((path, url)) = src.address(lang) else { continue };
-            if tried.contains(&id) || src.published >= t.published {
+            if tried.contains(&id) || src.published >= t.published || src.published.as_deref().is_none_or(|p| p > settled.as_str()) {
                 continue;
             }
             if unsettled(past, id, now) || changed.contains(&path) {
@@ -1031,14 +1138,18 @@ async fn plan_link(st: &Shared, server: i64, site: &str, lang: &str, origin: &st
             let input = json!({ "kind": "link", "target": target, "origin": origin, "url": url, "lang": lang, "score": score });
             let (site, lang, before, tid) = (site.to_owned(), lang.to_owned(), json!(before).to_string(), t.id);
             return db(st, move |c| {
-                c.execute(
+                match c.execute(
                     "INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created, kind, target) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'write', ?8, 'link', ?9)",
                     params![server, site, id, lang, path, input.to_string(), before, now, tid],
-                )?;
-                Ok(c.last_insert_rowid())
+                ) {
+                    Ok(_) => Ok(Some(c.last_insert_rowid())),
+                    Err(e) if taken_already(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
             })
             .await
-            .map_err(Some);
+            .map_err(Some)?
+            .ok_or_else(|| Some(BUSY.to_owned()));
         }
     }
     Err(waits.then(|| "новые статьи ждут ссылок, пока близкие к ним статьи заняты другими опытами".to_owned()))
@@ -1046,34 +1157,105 @@ async fn plan_link(st: &Shared, server: i64, site: &str, lang: &str, origin: &st
 
 // ---------------------------------------------------------------- applying and judging
 
-/// Puts a checked edit on the site: only over the very text it was written for.
+/// Puts a checked edit on the site: only over the very text it was written for. The task is
+/// `applying` from before the site is asked until its answer is known; one the admin left so
+/// (it stopped in between) is settled by the next round (`settle`).
 async fn apply(st: &Shared, id: i64) -> Result<(), String> {
+    let now = now_secs();
+    let claimed = db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'applying', applied = ?2, taken = NULL WHERE id = ?1 AND state = 'ready'", params![id, now])).await?;
+    if claimed == 0 {
+        return Err("с этим заданием так уже нельзя".into());
+    }
     let j = job(st, id).await?;
-    let Some(after) = &j.after else { return Err("у задания нет правки".into()) };
-    let (now_text, published) = text_now(st, &j).await?;
+    put_on(st, &j).await
+}
+
+/// An `applying` task back to `ready`: nothing was changed on the site.
+async fn unclaim(st: &Shared, id: i64) {
+    let _ = db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'ready', applied = NULL WHERE id = ?1 AND state = 'applying'", [id])).await;
+}
+
+/// An `applying` task is on the site (`at`: since when, if not since it was claimed).
+async fn applied(st: &Shared, id: i64, at: Option<i64>) -> Result<(), String> {
+    db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'applied', applied = COALESCE(?2, applied), taken = NULL WHERE id = ?1 AND state = 'applying'", params![id, at]).map(|_| ())).await
+}
+
+/// The site's part of `apply`, for a task that is `applying`.
+async fn put_on(st: &Shared, j: &Job) -> Result<(), String> {
+    let id = j.id;
+    let Some(after) = &j.after else {
+        set_if(st, id, &["applying"], "rejected", "у задания нет правки".into()).await?;
+        return Err("у задания нет правки".into());
+    };
+    let (now_text, published, revisions) = match text_read(st, j).await {
+        Ok(x) => x,
+        Err(e) => {
+            unclaim(st, id).await;
+            return Err(e);
+        }
+    };
     if now_text != j.before || !published {
-        set(st, id, "rejected", "пока правка готовилась, статью изменили или сняли с публикации".into()).await?;
+        set_if(st, id, &["applying"], "rejected", "пока правка готовилась, статью изменили или сняли с публикации".into()).await?;
         return Err("статья изменилась: правка не применена".into());
     }
     // a link leads only to an article that is out, at the address it had
     if j.kind == "link" {
         let t: Target = serde_json::from_value(j.input["target"].clone()).unwrap_or_default();
-        let out = fetch(st, j.server, t.id).await?.is_some_and(|v| v["article"]["status"] == "published" && v["article"]["slug"] == t.slug.as_str());
+        let out = match fetch(st, j.server, t.id).await {
+            Ok(v) => v.is_some_and(|v| v["article"]["status"] == "published" && v["article"]["slug"] == t.slug.as_str()),
+            Err(e) => {
+                unclaim(st, id).await;
+                return Err(e);
+            }
+        };
         if !out {
-            set(st, id, "rejected", "новую статью сняли с публикации, удалили или сменили её адрес".into()).await?;
+            set_if(st, id, &["applying"], "rejected", "новую статью сняли с публикации, удалили или сменили её адрес".into()).await?;
             return Err("новой статьи нет на сайте: ссылка не поставлена".into());
         }
     }
-    save_text(st, &j, after).await?;
-    let now = now_secs();
-    db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'applied', applied = ?2, taken = NULL WHERE id = ?1", params![id, now]).map(|_| ())).await
+    if let Err(e) = save_text(st, j, after, revisions).await {
+        // the save may have been made and its answer lost: the site's text tells
+        return match text_now(st, j).await {
+            Ok((t, _)) if t == *after => applied(st, id, Some(now_secs())).await,
+            Ok((t, _)) if t == j.before => {
+                unclaim(st, id).await;
+                Err(e)
+            }
+            Ok(_) => {
+                set_if(st, id, &["applying"], "rejected", "пока правка применялась, статью изменили".into()).await?;
+                Err(e)
+            }
+            // left `applying`: the next round looks again
+            Err(_) => Err(e),
+        };
+    }
+    applied(st, id, Some(now_secs())).await
+}
+
+/// Tasks left `applying` (the admin stopped while a site was asked): the site's text says how it
+/// ended. The edit is there: applied. The text it was written for is: put on now. Something
+/// else: the article was changed meanwhile. A site out of reach is asked again at the next round.
+async fn settle(st: &Shared) {
+    let Ok(list) = db(st, |c| c.prepare(&format!("SELECT {JOB_COLS} FROM ai_jobs WHERE state = 'applying'"))?.query_map([], job_of)?.collect::<rusqlite::Result<Vec<_>>>()).await else { return };
+    for j in &list {
+        let r = match text_now(st, j).await {
+            Ok((t, true)) if Some(&t) == j.after.as_ref() => applied(st, j.id, None).await,
+            Ok((t, true)) if t == j.before => put_on(st, j).await,
+            Ok(_) => set_if(st, j.id, &["applying"], "rejected", "пока правка применялась, статью изменили или сняли с публикации".into()).await.map(|_| ()),
+            Err(_) if gone(st, j).await => set_if(st, j.id, &["applying"], "rejected", "статьи больше нет на сайте".into()).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            eprintln!("ai: the edit {} being applied is not settled yet: {e}", j.id);
+        }
+    }
 }
 
 /// Puts back the text from before the edit (when nobody has changed the article since).
 async fn take_back(st: &Shared, id: i64, why: &str) -> Result<(), String> {
     let j = job(st, id).await?;
-    let now_text = match text_now(st, &j).await {
-        Ok((t, _)) => t,
+    let (now_text, revisions) = match text_read(st, &j).await {
+        Ok((t, _, n)) => (t, n),
         // the article or its server is no more: nothing to put back, and the job must not stay
         // watched for ever (it would hold a place of the site's WATCH_MAX); its clicks fell with
         // the article, so the helper learns nothing from it
@@ -1084,7 +1266,8 @@ async fn take_back(st: &Shared, id: i64, why: &str) -> Result<(), String> {
         Err(e) => return Err(e),
     };
     let note = if Some(&now_text) == j.after.as_ref() {
-        save_text(st, &j, &j.before).await?;
+        // refused when a person saved after the text was read: theirs stays
+        save_text(st, &j, &j.before, revisions).await?;
         why.to_owned()
     } else {
         format!("{why}; статью с тех пор правили, поэтому текст оставлен как есть")
@@ -1093,9 +1276,12 @@ async fn take_back(st: &Shared, id: i64, why: &str) -> Result<(), String> {
 }
 
 /// Looks at every edit being watched: takes back the ones that did worse, keeps the ones that
-/// stood four weeks.
+/// stood four weeks. Whether the helper takes new work or not: what is on a site is watched to
+/// its end. An edit whose site has no new Search Console data (not connected any more, Google's
+/// data stopped) cannot be judged: it says since when (`noDataSince` of its effect).
 pub async fn judge(st: &Shared) {
     let Ok(list) = db(st, |c| c.prepare(&format!("SELECT {JOB_COLS} FROM ai_jobs WHERE state = 'applied'"))?.query_map([], job_of)?.collect::<rusqlite::Result<Vec<_>>>()).await else { return };
+    let today = gsc::today();
     for j in &list {
         let Some(applied) = j.applied else { continue };
         let (path, day) = (j.path.clone(), applied / 86_400);
@@ -1104,9 +1290,26 @@ pub async fn judge(st: &Shared) {
         let target = |o: &Job| o.input["target"]["path"].as_str().filter(|p| !p.is_empty()).map(str::to_owned);
         let mut others: Vec<String> = list.iter().filter(|o| o.id != j.id && o.server == j.server && o.site == j.site).flat_map(|o| [Some(o.path.clone()), target(o)]).flatten().collect();
         others.extend(target(j));
-        let Some(effect) = gsc::for_ai(st, j.server, &j.site, move |c, row| report::ai_effect(c, row, &path, day, &others)).await else { continue };
+        let id = j.id;
+        let Some(mut effect) = gsc::for_ai(st, j.server, &j.site, move |c, row| report::ai_effect(c, row, &path, day, &others)).await else {
+            // no data of the site at all: what was measured stays, with since when nothing is
+            let since = gsc::date_of(day);
+            let _ = db(st, move |c| {
+                c.execute(
+                    "UPDATE ai_jobs SET effect = json_set(COALESCE(effect, '{}'), '$.noDataSince', MAX(COALESCE(date(json_extract(effect, '$.through'), '+1 day'), ?2), ?2)) WHERE id = ?1",
+                    params![id, since],
+                )
+                .map(|_| ())
+            })
+            .await;
+            continue;
+        };
+        let through = effect["through"].as_str().and_then(gsc::day_of);
+        if through.is_none_or(|t| today - t > NO_DATA_DAYS) {
+            effect["noDataSince"] = json!(gsc::date_of(through.map_or(day, |t| (t + 1).max(day))));
+        }
         let verdict = effect["verdict"].as_str().unwrap_or("early").to_owned();
-        let (id, e2, v2) = (j.id, effect.to_string(), verdict.clone());
+        let (e2, v2) = (effect.to_string(), verdict.clone());
         let _ = db(st, move |c| c.execute("UPDATE ai_jobs SET effect = ?2, verdict = ?3 WHERE id = ?1", params![id, e2, v2]).map(|_| ())).await;
         if verdict == "worse" {
             if let Err(e) = take_back(st, j.id, "страница стала получать меньше переходов, чем остальной сайт за те же дни: правка отменена").await {
@@ -1126,22 +1329,34 @@ pub async fn judge(st: &Shared) {
     }
 }
 
-static TICKED: AtomicI64 = AtomicI64::new(0);
-
-/// The round, at most once in ten minutes.
-pub async fn tick(st: &Shared) {
-    let now = now_secs();
-    if now - TICKED.swap(now, Ordering::Relaxed) >= 600 {
-        round(st).await;
-    }
+/// The round held as if one ran (a test of what waits for it).
+#[cfg(test)]
+pub fn hold_round(st: &Shared) -> Option<impl Drop + Send + 'static> {
+    InRound::take(st)
 }
 
-/// The helper's round: judges what is watched and plans a task for every site that can take one.
+/// Starts the round in the background when the last one began ten minutes ago or more: never
+/// inside a request, which is dropped when its caller stops waiting. The handle, to wait for it.
+fn kick(st: &Shared) -> Option<tokio::task::JoinHandle<()>> {
+    let now = now_secs();
+    let last = st.ai.ticked.load(Ordering::Acquire);
+    if now - last < 600 || st.ai.ticked.compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return None;
+    }
+    let st = st.clone();
+    Some(tokio::spawn(async move { round(&st).await }))
+}
+
+/// The helper's round: settles what was being applied and judges what is watched (always: an
+/// edit on a site is watched to its end), and, when the helper is on, plans a task for every
+/// site that can take one. One round at a time.
 pub async fn round(st: &Shared) {
+    let Some(_round) = InRound::take(st) else { return };
+    settle(st).await;
+    judge(st).await;
     if !db(st, |c| settings(c).map(|s| s.enabled)).await.unwrap_or(false) {
         return;
     }
-    judge(st).await;
     let st2 = st.clone();
     let list = blocking(move || st2.db.with(|c| servers::all(c)).unwrap_or_default()).await.unwrap_or_default();
     for s in list {
@@ -1154,14 +1369,13 @@ pub async fn round(st: &Shared) {
     }
 }
 
-/// Once an hour: the round, and a knock on the runner's door when it has one.
+/// Once an hour: the round, and a knock on the runner's door when the helper has one and is on.
 pub async fn hourly(st: &Shared) {
-    let Ok((enabled, runner)) = db(st, |c| settings(c).map(|s| (s.enabled, s.runner))).await else { return };
-    if !enabled {
-        return;
+    if let Some(r) = kick(st) {
+        let _ = r.await;
     }
-    tick(st).await;
-    if !runner.is_empty() {
+    let Ok((enabled, runner)) = db(st, |c| settings(c).map(|s| (s.enabled, s.runner))).await else { return };
+    if enabled && !runner.is_empty() {
         let _ = st.http.post(format!("{runner}/wake")).timeout(std::time::Duration::from_secs(10)).send().await;
     }
 }
@@ -1190,7 +1404,11 @@ pub async fn next(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> 
     let input: NextIn = serde_json::from_slice(&body).unwrap_or_default();
     let (now, engines) = (now_secs(), input.engines.iter().map(|e| e.chars().filter(char::is_ascii_alphanumeric).take(20).collect::<String>()).filter(|e| !e.is_empty()).take(8).collect::<Vec<_>>().join(","));
     let _ = db(&st, move |c| c.execute("UPDATE ai SET seen = ?1, engines = ?2 WHERE id = 1", params![now, engines]).map(|_| ())).await;
-    tick(&st).await;
+    // a round due now may have a task for the runner: waited for a while, never as long as the
+    // runner waits (the round goes on without the request)
+    if let Some(r) = kick(&st) {
+        let _ = tokio::time::timeout(ROUND_WAIT, r).await;
+    }
     let taken = db(&st, move |c| {
         let j = c.query_row(&format!("SELECT {JOB_COLS} FROM ai_jobs WHERE state IN ('write', 'review') AND (taken IS NULL OR taken < ?1) ORDER BY id LIMIT 1"), [now - 1800], job_of).optional()?;
         if let Some(j) = &j {
@@ -1242,7 +1460,8 @@ pub async fn done(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> 
         return error(StatusCode::UNAUTHORIZED, "неверный ключ или помощник выключен");
     }
     let Ok(input) = serde_json::from_slice::<DoneIn>(&body) else { return error(StatusCode::BAD_REQUEST, "непонятный запрос") };
-    match take_answer(&st, input).await {
+    // to its end, even when the runner stops waiting: an edit put on the site is recorded so
+    match whole(async move { take_answer(&st, input).await }).await {
         Ok(state) => json_ok(&json!({ "state": state })),
         Err(e) => error(StatusCode::CONFLICT, &e),
     }
@@ -1254,7 +1473,10 @@ async fn take_answer(st: &Shared, input: DoneIn) -> Result<String, String> {
         return Err("это задание уже не ждёт ответа".into());
     }
     let engine: String = input.engine.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
-    let refuse = |state: &'static str, note: String| async move { set(st, j.id, state, note).await.map(|_| state.to_owned()) };
+    let stage: &'static [&'static str] = if j.state == "write" { &["write"] } else { &["review"] };
+    let refuse = |state: &'static str, note: String| async move {
+        if set_if(st, j.id, stage, state, note).await? { Ok(state.to_owned()) } else { Err("это задание уже не ждёт ответа".to_owned()) }
+    };
     if !input.error.is_empty() || input.output.trim().is_empty() {
         let why: String = input.error.chars().take(300).collect();
         return refuse("failed", format!("модель не ответила: {}", if why.is_empty() { "пустой ответ" } else { &why })).await;
@@ -1274,9 +1496,7 @@ async fn take_answer(st: &Shared, input: DoneIn) -> Result<String, String> {
         }
         let hypothesis: String = answer["hypothesis"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(500).collect();
         let hypothesis = if hypothesis.trim().is_empty() { format!("ссылка на новую статью «{}»", target.title) } else { hypothesis };
-        let (id, a) = (j.id, json!(after).to_string());
-        db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'review', after = ?2, hypothesis = ?3, note = ?3, engine = ?4, taken = NULL WHERE id = ?1", params![id, a, hypothesis, engine]).map(|_| ())).await?;
-        return Ok("review".into());
+        return to_review(st, j.id, &after, hypothesis, engine).await;
     }
     if j.state == "write" {
         let Ok(p) = serde_json::from_value::<Proposal>(answer) else { return refuse("failed", "модель ответила не в том виде, что просили".into()).await };
@@ -1294,9 +1514,7 @@ async fn take_answer(st: &Shared, input: DoneIn) -> Result<String, String> {
             return refuse("rejected", format!("правка нарушает правило: {why}")).await;
         }
         let hypothesis: String = p.hypothesis.chars().filter(|c| !c.is_control()).take(500).collect();
-        let (id, a) = (j.id, json!(after).to_string());
-        db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'review', after = ?2, hypothesis = ?3, note = ?3, engine = ?4, taken = NULL WHERE id = ?1", params![id, a, hypothesis, engine]).map(|_| ())).await?;
-        return Ok("review".into());
+        return to_review(st, j.id, &after, hypothesis, engine).await;
     }
     // the second reader's word
     if answer["ok"] != true {
@@ -1304,16 +1522,29 @@ async fn take_answer(st: &Shared, input: DoneIn) -> Result<String, String> {
         return refuse("rejected", format!("второй читатель против: {}", if why.is_empty() { "без объяснения" } else { &why })).await;
     }
     let id = j.id;
-    let auto = db(st, move |c| {
-        c.execute("UPDATE ai_jobs SET state = 'ready', reviewer = ?2, note = hypothesis, taken = NULL WHERE id = ?1", params![id, engine])?;
-        settings(c).map(|s| s.auto)
+    let (moved, auto) = db(st, move |c| {
+        let n = c.execute("UPDATE ai_jobs SET state = 'ready', reviewer = ?2, note = hypothesis, taken = NULL WHERE id = ?1 AND state = 'review'", params![id, engine])?;
+        Ok((n > 0, settings(c)?.auto))
     })
     .await?;
+    if !moved {
+        return Err("это задание уже не ждёт ответа".into());
+    }
     if auto {
         apply(st, id).await?;
         return Ok("applied".into());
     }
     Ok("ready".into())
+}
+
+/// The writer's edit, through the rules, goes to the second reader.
+async fn to_review(st: &Shared, id: i64, after: &Text, hypothesis: String, engine: String) -> Result<String, String> {
+    let a = json!(after).to_string();
+    let moved = db(st, move |c| c.execute("UPDATE ai_jobs SET state = 'review', after = ?2, hypothesis = ?3, note = ?3, engine = ?4, taken = NULL WHERE id = ?1 AND state = 'write'", params![id, a, hypothesis, engine])).await?;
+    if moved == 0 {
+        return Err("это задание уже не ждёт ответа".into());
+    }
+    Ok("review".into())
 }
 
 // ---------------------------------------------------------------- the admin's side
@@ -1427,11 +1658,14 @@ pub async fn jobs(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
             };
             let t = &input["target"];
             let target = (kind == "link").then(|| json!({ "id": t["id"], "title": t["title"], "path": t["path"] }));
+            let (state, effect) = (r.get::<_, String>(6)?, j(14)?);
+            // a watched edit that cannot be judged: Search Console has had nothing since that day
+            let no_data = if state == "applied" { effect["noDataSince"].clone() } else { Value::Null };
             Ok(json!({ "id": r.get::<_, i64>(0)?, "kind": kind, "target": target, "article": r.get::<_, i64>(1)?, "path": r.get::<_, String>(2)?, "why": input["candidate"]["why"],
                        "numbers": { "impressions": input["candidate"]["impressions"], "clicks": input["candidate"]["clicks"], "position": input["candidate"]["position"] },
-                       "changes": changes, "state": r.get::<_, String>(6)?, "note": r.get::<_, String>(7)?, "hypothesis": r.get::<_, String>(8)?,
+                       "changes": changes, "state": state, "note": r.get::<_, String>(7)?, "hypothesis": r.get::<_, String>(8)?,
                        "engine": r.get::<_, String>(9)?, "reviewer": r.get::<_, String>(10)?, "created": r.get::<_, i64>(11)?, "applied": r.get::<_, Option<i64>>(12)?,
-                       "verdict": r.get::<_, String>(13)?, "effect": j(14)? }))
+                       "verdict": r.get::<_, String>(13)?, "effect": effect, "noDataSince": no_data }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
     })
@@ -1450,7 +1684,9 @@ pub async fn jobs(State(st): State<Shared>, Path((server, site)): Path<(i64, Str
 
 /// `POST /api/ai/plan/{server}/{site}`: put the next task into work now (`kind`: `edit` or `link`).
 pub async fn plan_now(State(st): State<Shared>, Path((server, site)): Path<(i64, String)>) -> Response {
-    match plan(&st, server, &site).await {
+    let st2 = st.clone();
+    let planned = whole(async move { plan(&st2, server, &site).await }).await;
+    match planned {
         Ok(Ok(id)) => json_ok(&json!({ "planned": true, "id": id, "kind": job(&st, id).await.map(|j| j.kind).unwrap_or_default() })),
         Ok(Err(why)) => json_ok(&json!({ "planned": false, "why": why })),
         Err(e) => error(StatusCode::BAD_GATEWAY, &e),
@@ -1464,12 +1700,19 @@ pub async fn act(State(st): State<Shared>, Path((id, what)): Path<(i64, String)>
         Ok(j) => j.state,
         Err(e) => return error(StatusCode::NOT_FOUND, &e),
     };
-    let r = match (what.as_str(), state.as_str()) {
-        ("apply", "ready") => apply(&st, id).await,
-        ("reject", "write" | "review" | "ready") => set(&st, id, "rejected", "отклонено человеком".into()).await,
-        ("undo", "applied" | "kept") => take_back(&st, id, "отменено человеком").await,
-        _ => Err("с этим заданием так уже нельзя".into()),
-    };
+    let nope = || Err("с этим заданием так уже нельзя".to_owned());
+    // to its end, even when the page stops waiting: a site is changed and the task says so
+    let r = whole(async move {
+        match (what.as_str(), state.as_str()) {
+            ("apply", "ready") => apply(&st, id).await,
+            ("reject", "write" | "review" | "ready") => {
+                if set_if(&st, id, &["write", "review", "ready"], "rejected", "отклонено человеком".into()).await? { Ok(()) } else { nope() }
+            }
+            ("undo", "applied" | "kept") => take_back(&st, id, "отменено человеком").await,
+            _ => nope(),
+        }
+    })
+    .await;
     reply(r.map(|()| json!({ "ok": true })))
 }
 
@@ -1510,6 +1753,22 @@ mod tests {
         assert!(with(&|a| a.body += "\n\n[best][1]\n\n[1]: https://spam.example/ \"t\"").unwrap_err().contains("spam.example"));
         assert!(with(&|a| a.body += "\n\nSee <https://spam.example/>.").unwrap_err().contains("spam.example"));
         assert!(with(&|a| a.body += "\n\n[x](/\\spam.example)").is_err());
+        // a definition wherever the site server takes one: in a quote, in a list, its address on
+        // the next line; an image from another site too
+        for spam in [
+            "\n\nSee [the guide][x].\n\n> [x]: https://spam.example/\n",
+            "\n\nSee [the guide][y].\n\n[y]:\nhttps://spam.example/\n",
+            "\n\nSee [the guide][z].\n\n- [z]: https://spam.example/\n",
+            "\n\n- See [the guide][w].\n\n  [w]: <https://spam.example/>\n",
+            "\n\n![a chart](https://spam.example/x.png)",
+        ] {
+            assert!(with(&|a| a.body += spam).unwrap_err().contains("spam.example"), "{spam:?}");
+            assert!(with(&|a| a.lead += spam).unwrap_err().contains("spam.example"), "{spam:?}");
+        }
+        // what the site server makes no link of is none: code, a definition nobody uses
+        assert!(with(&|a| a.body += "\n\nWrite `[a](https://spam.example/)` for a link.").is_ok());
+        assert!(with(&|a| a.body += "\n\n    [a](https://spam.example/)\n").is_ok());
+        assert!(with(&|a| a.body += "\n\n[unused]: https://spam.example/\n").is_ok());
         assert!(with(&|a| a.body += "\n\nSmaller files <5 MB and > 1 MB.").is_ok());
         assert!(with(&|a| a.body += "\n\nAlso [split](/split-pdf/) and [the spec](https://example.org/spec).").is_ok());
         assert!(with(&|a| a.faq.clear()).unwrap_err().contains("Is it free?"));
@@ -1555,6 +1814,11 @@ mod tests {
         assert!(with("the most.", "the most, see [the guide](/guides/email/).").unwrap_err().contains("/guides/email/"));
         assert!(with("the most.", "the most, see [the guide](article:email#size).").is_err());
         assert!(with("the most.", "the most, see [guide][1].\n\n[1]: article:email").is_err());
+        // a second link hidden as a definition in a quote or a list, or on the next line
+        for spam in ["\n\n> [s]: https://spam.example/", "\n\n- [s]: https://spam.example/", "\n\n[s]:\nhttps://spam.example/"] {
+            let to = format!("the most, see [mailing](article:email) and [also][s].{spam}");
+            assert!(with("the most.", &to).unwrap_err().contains("spam.example"), "{to:?}");
+        }
         assert!(with("the most.", "the most ![a scan](article:email).").is_err());
         assert!(with("the most.", "the most [](article:email).").unwrap_err().contains("текста"));
         // more than one link, or one taken away for it

@@ -54,6 +54,20 @@ export function actionName(site, id, report) {
 	return text(report?.labels?.[id]) || text(own(site)?.events?.[id]) || EVENT[id] || id;
 }
 
+/** the steps of a site that says nothing: their detail is the tool they happened in */
+const TOOL_STEPS = ['file', 'tool_run', 'download'];
+
+/**
+ * Whether an action's detail is a tool (`word-online`, or `word-online:pdf` with a format): the
+ * funnel's steps are — the site's own, the report's, else the common ones.
+ * @param {any} site @param {string} id @param {any} [report]
+ */
+export function isToolStep(site, id, report) {
+	const s = own(site);
+	const steps = s ? (Array.isArray(s.funnel) ? s.funnel : []) : TOOL_STEPS;
+	return steps.includes(id) || !!report?.funnel?.steps?.includes(id);
+}
+
 /** names of the common steps short enough for a table's column */
 const SHORT = { file: 'Файл', tool_run: 'Запуск', download: 'Скачали' };
 const FUNNEL = { file: 'Выбрали файл', tool_run: 'Запустили', download: 'Скачали' };

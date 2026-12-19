@@ -1,8 +1,8 @@
 <script>
-	// The articles of a site: search, type, status, what lacks a translation. A row opens the editor.
+	// The articles of a site: search, type, status, what lacks an up-to-date translation. A row opens the editor.
 	import { serverApi } from '../lib/api.js';
 	import { route, setQuery, query, go, to } from '../lib/router.svelte.js';
-	import { date, dateTime, ago, num, langName } from '../lib/format.js';
+	import { date, dateTime, ago, num, plural, langName } from '../lib/format.js';
 	import Icon, { I } from '../components/Icon.svelte';
 	import { untranslated } from '../lib/state.svelte.js';
 
@@ -13,7 +13,7 @@
 	const m = $derived(site.manifest);
 	const types = $derived(Object.keys(m?.articles ?? {}));
 	const langs = $derived(m?.languages ?? []);
-	/** languages some articles are not translated into */
+	/** languages some articles have no up-to-date text in: what `lacking=` lists */
 	const lacking = $derived(untranslated(site));
 
 	let data = $state(/** @type {any} */ (null));
@@ -79,8 +79,8 @@
 		{#if langs.length > 1}
 			<select class="select" value={q.get('lacking') ?? ''} onchange={(e) => setQuery({ lacking: e.currentTarget.value || null, page: null })}>
 				<option value="">Переводы: все</option>
-				<option value="*">Нет перевода на какой-нибудь язык</option>
-				{#each langs.filter((l) => l.code !== m.defaultLang) as l (l.code)}<option value={l.code}>Нет перевода: {l.name || langName(l.code)}</option>{/each}
+				<option value="*">Нет актуального перевода на какой-нибудь язык</option>
+				{#each langs.filter((l) => l.code !== m.defaultLang) as l (l.code)}<option value={l.code}>Нет актуального перевода: {l.name || langName(l.code)}</option>{/each}
 			</select>
 		{/if}
 		{#if loading}<span class="spinner"></span>{/if}
@@ -89,9 +89,14 @@
 	{#if lacking.length}
 		<div class="lacking">
 			<Icon d={I.globe} size={15} />
-			<span class="strong">Нет перевода:</span>
+			<span class="strong">Нет актуального перевода:</span>
 			{#each lacking.slice(0, 8) as l (l.code)}
-				<button class="pill warn" class:on={q.get('lacking') === l.code} onclick={() => setQuery({ lacking: q.get('lacking') === l.code ? null : l.code, page: null })} title="Показать статьи без перевода на этот язык">
+				<button
+					class="pill warn"
+					class:on={q.get('lacking') === l.code}
+					onclick={() => setQuery({ lacking: q.get('lacking') === l.code ? null : l.code, page: null })}
+					title="Показать статьи без актуального перевода на этот язык: {l.absent ? `нет перевода — ${num(l.absent)}` : ''}{l.absent && l.stale ? ', ' : ''}{l.stale ? `устарел — ${num(l.stale)}` : ''}"
+				>
 					{langName(l.code) || l.name} · {num(l.missing)}
 				</button>
 			{/each}
@@ -136,9 +141,9 @@
 		</div>
 		{#if pages > 1}
 			<div class="pager">
-				<button class="btn small" disabled={data.page <= 1} onclick={() => setQuery({ page: data.page - 1 })}><Icon d={I.left} size={14} /></button>
-				<span class="muted num">{data.page} из {pages} · {num(data.total)} статей</span>
-				<button class="btn small" disabled={data.page >= pages} onclick={() => setQuery({ page: data.page + 1 })}><Icon d={I.right} size={14} /></button>
+				<button class="btn small" disabled={data.page <= 1} onclick={() => setQuery({ page: data.page - 1 })} aria-label="Предыдущая страница"><Icon d={I.left} size={14} /></button>
+				<span class="muted num">{data.page} из {pages} · {num(data.total)} {plural(data.total, 'статья', 'статьи', 'статей')}</span>
+				<button class="btn small" disabled={data.page >= pages} onclick={() => setQuery({ page: data.page + 1 })} aria-label="Следующая страница"><Icon d={I.right} size={14} /></button>
 			</div>
 		{/if}
 	{:else}

@@ -92,6 +92,20 @@ pub fn normalize_host(raw: &str) -> String {
     h.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// A host of this computer, as in local development: `localhost`, `*.localhost`, `127.0.0.1`,
+/// `[::1]` (normalised, see [`normalize_host`]).
+pub fn is_local_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost")
+}
+
+/// The same site's host: equal once `www.` is taken off both.
+pub fn same_host(a: &str, b: &str) -> bool {
+    fn bare(h: &str) -> &str {
+        h.strip_prefix("www.").unwrap_or(h)
+    }
+    !a.is_empty() && bare(a) == bare(b)
+}
+
 impl AppState {
     /// The site for this request: by `Host`; if that names no site (a proxy that rewrites
     /// `Host`), by `X-Forwarded-Host`; otherwise the first site. `www.` is ignored.
@@ -101,11 +115,16 @@ impl AppState {
     }
 
     pub fn site_index(&self, headers: &HeaderMap) -> usize {
+        self.named_site(headers).unwrap_or(0)
+    }
+
+    /// The site that `Host` (or else `X-Forwarded-Host`) names, without falling back to the first.
+    pub fn named_site(&self, headers: &HeaderMap) -> Option<usize> {
         let named = |name: &str| {
             let value = headers.get(name)?.to_str().ok()?;
             self.find(&normalize_host(value.split(',').next().unwrap_or("")))
         };
-        named(header::HOST.as_str()).or_else(|| named("x-forwarded-host")).unwrap_or(0)
+        named(header::HOST.as_str()).or_else(|| named("x-forwarded-host"))
     }
 
     /// The configured site whose `_site.json` has this `id`, with its manifest.

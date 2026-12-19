@@ -40,8 +40,8 @@
 	const stepName = (id) => actionName(site, id).toLowerCase();
 	/** the site's goal the snippet list measures, in words */
 	const goalName = $derived(data.funnel?.goal ? stepName(data.funnel.goal) : 'цель');
-	/** the page's own funnel on the visits page */
-	const funnelOf = (x) => to(`/traffic/${site.key}?period=30d&page=${encodeURIComponent(x.route)}&lang=${encodeURIComponent(x.lang)}`);
+	/** the page's own funnel on the visits page, its visits from search (as these sections count) */
+	const funnelOf = (x) => to(`/traffic/${site.key}?period=30d&channel=search&page=${encodeURIComponent(x.route)}&lang=${encodeURIComponent(x.lang)}`);
 
 	function jump(id) {
 		document.getElementById('opp-' + id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -61,6 +61,10 @@
 		<button class="btn ghost small more" onclick={() => (more[k] = !more[k])}>{more[k] ? 'Свернуть' : `Ещё ${data[k].length - SHOW}`}</button>
 	{/if}
 {/snippet}
+
+{#if data.funnelError}
+	<div class="note">Сервер сайта не отдал воронку ({data.funnelError}), поэтому разделы о цели «{goalName}» сейчас пустые. Обновите страницу позже.</div>
+{/if}
 
 <section class="panel gain">
 	<div class="gain-main">
@@ -135,7 +139,7 @@
 						{@render where(x)}
 					</span>
 					<span class="num" data-l="Позиция"><span class="pos">{position(x.position)}</span></span>
-					<span class="num" data-l="CTR"><span class="bad">{share(x.ctr)}</span> <span class="faint">из {share(x.expected)}</span></span>
+					<span class="num" data-l="CTR" title="Обычный CTR для такой позиции — {share(x.expected)}"><span class="bad">{share(x.ctr)}</span> <span class="faint vs">обычно {share(x.expected)}</span></span>
 					<span class="num" data-l="Показы">{num(x.impressions)}</span>
 					<span class="num up" data-l="Прирост">+{num(x.gain)}/мес</span>
 				</div>
@@ -173,7 +177,7 @@
 	<section class="panel" id="opp-snippet">
 		<div class="panel-head"><h2>Доходят до цели, но мало кликают</h2><span class="faint small">страница работает, сниппет — нет</span></div>
 		<p class="hint">
-			Кто приходит на эти страницы, доходит до цели «{goalName}» не реже, чем в среднем по сайту ({pct(data.funnel?.conversion ?? 0, 1)} визитов), а в выдаче их открывают реже обычного
+			Кто приходит на эти страницы из поиска, доходит до цели «{goalName}» не реже, чем в среднем по сайту ({pct(data.funnel?.conversion ?? 0, 1)} визитов из поиска), а в выдаче их открывают реже обычного
 			для такой позиции. Лишний клик здесь почти наверняка дойдёт до цели: перепишите title и description под главные запросы — это первые кандидаты на правку сниппета.
 		</p>
 		<div class="rows">
@@ -182,7 +186,7 @@
 				<div class="row">
 					<span class="main">{@render where(x)}</span>
 					<span class="num" data-l="Позиция"><span class="pos">{position(x.position)}</span></span>
-					<span class="num" data-l="CTR"><span class="bad">{share(x.ctr)}</span> <span class="faint">из {share(x.expected)}</span></span>
+					<span class="num" data-l="CTR" title="Обычный CTR для такой позиции — {share(x.expected)}"><span class="bad">{share(x.ctr)}</span> <span class="faint vs">обычно {share(x.expected)}</span></span>
 					<span class="num" data-l="До цели" title="«{goalName}»: из {num(x.visits)} визитов за 28 дней">{pct(x.conversion, 1)}</span>
 					<span class="num up" data-l="Прирост" title="≈ {num(x.goals)} в месяц дойдут до цели «{goalName}»">+{num(x.gain)}/мес</span>
 				</div>
@@ -204,13 +208,13 @@
 			Проверьте, что инструмент виден на первом экране, начало текста отвечает на запрос, а кнопка выбора файла не теряется в тексте.
 		</p>
 		<div class="rows">
-			<div class="row head"><span>Страница</span><span>Клики</span><span>Визиты</span><span>Дошли</span><span>Недобор</span></div>
+			<div class="row head"><span>Страница</span><span title="Клики из поиска за {data.range.days} {plural(data.range.days, 'день', 'дня', 'дней')}">Клики</span><span title="Визиты, начавшиеся на странице, за последние 28 дней">Визиты за 28 дн.</span><span>Дошли</span><span>Недобор</span></div>
 			{#each list('content') as x (x.path)}
 				<div class="row">
 					<span class="main">{@render where(x)}</span>
-					<span class="num" data-l="Клики" title="Клики из поиска за период">{num(x.clicks)}</span>
-					<span class="num" data-l="Визиты" title="Визиты, начавшиеся на странице, за 28 дней">{num(x.visits)}</span>
-					<span class="num" data-l="Дошли"><span class="bad">{pct(x.rate)}</span> <span class="faint">из {pct(x.siteRate)}</span></span>
+					<span class="num" data-l="Клики" title="Клики из поиска за {data.range.days} {plural(data.range.days, 'день', 'дня', 'дней')}">{num(x.clicks)}</span>
+					<span class="num" data-l="Визиты за 28 дн." title="Визиты, начавшиеся на странице, за последние 28 дней">{num(x.visits)}</span>
+					<span class="num" data-l="Дошли"><span class="bad">{pct(x.rate, 1)}</span> <span class="faint vs">по сайту {pct(x.siteRate, 1)}</span></span>
 					<span class="num" data-l="Недобор" title="Столько человек дошли бы до шага, будь страница как сайт в среднем">−{num(x.lost)}</span>
 				</div>
 				<div class="acts inline">
@@ -473,6 +477,11 @@
 	.row > :not(:first-child) {
 		text-align: right;
 		white-space: nowrap;
+	}
+	/* what a number is measured against, under it */
+	.vs {
+		display: block;
+		font-size: 11.5px;
 	}
 	.main {
 		display: flex;

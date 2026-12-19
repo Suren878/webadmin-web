@@ -13,10 +13,22 @@ export const PERIODS = [
 export const tz = () => -new Date().getTimezoneOffset();
 
 /**
+ * The period and the one it is compared with: `prevFrom` is where that one starts (as long as
+ * this one); for a period that runs until now, the same hours of the period before — "today
+ * until 10:00" against yesterday until 10:00, not against yesterday's last ten hours.
  * @param {string} id
- * @returns {{ from: number, to: number, step: 'hour' | 'day' | 'month', live: boolean, compare: string }}
+ * @returns {{ from: number, to: number, step: 'hour' | 'day' | 'month', live: boolean, compare: string, prevFrom?: number }}
  */
 export function range(id, now = new Date()) {
+	const r = period(id, now);
+	if (r.before == null) return r;
+	const { before, ...rest } = r;
+	// never past `from` (a day of 23 hours when the clocks go forward)
+	return { ...rest, prevFrom: Math.min(before, rest.from - (rest.to - rest.from)) };
+}
+
+/** @returns {{ from: number, to: number, step: 'hour' | 'day' | 'month', live: boolean, compare: string, before?: number }} */
+function period(id, now) {
 	const midnight = new Date(now);
 	midnight.setHours(0, 0, 0, 0);
 	const daysBack = (n) => {
@@ -28,21 +40,23 @@ export function range(id, now = new Date()) {
 	const end = s(now) + 60;
 	switch (id) {
 		case 'today':
-			return { from: s(midnight), to: end, step: 'hour', live: true, compare: 'вчера' };
+			return { from: s(midnight), to: end, step: 'hour', live: true, compare: 'вчера', before: s(daysBack(1)) };
 		case 'yesterday':
 			return { from: s(daysBack(1)), to: s(midnight), step: 'hour', live: false, compare: 'позавчера' };
 		case '30d':
-			return { from: s(daysBack(29)), to: end, step: 'day', live: true, compare: 'прошлые 30 дней' };
+			return { from: s(daysBack(29)), to: end, step: 'day', live: true, compare: 'прошлые 30 дней', before: s(daysBack(59)) };
 		case '90d':
-			return { from: s(daysBack(89)), to: end, step: 'day', live: true, compare: 'прошлые 3 месяца' };
+			return { from: s(daysBack(89)), to: end, step: 'day', live: true, compare: 'прошлые 3 месяца', before: s(daysBack(179)) };
 		case '12m': {
 			const d = new Date(midnight);
 			d.setDate(1);
 			d.setMonth(d.getMonth() - 11);
-			return { from: s(d), to: end, step: 'month', live: true, compare: 'прошлый год' };
+			const b = new Date(d);
+			b.setMonth(b.getMonth() - 12);
+			return { from: s(d), to: end, step: 'month', live: true, compare: 'прошлый год', before: s(b) };
 		}
 		default:
-			return { from: s(daysBack(6)), to: end, step: 'day', live: true, compare: 'прошлые 7 дней' };
+			return { from: s(daysBack(6)), to: end, step: 'day', live: true, compare: 'прошлые 7 дней', before: s(daysBack(13)) };
 	}
 }
 

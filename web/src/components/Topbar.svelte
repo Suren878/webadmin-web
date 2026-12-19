@@ -118,22 +118,25 @@
 			if (g?.error) out.push({ id: `gsc:${s.key}:${g.error}`, kind: 'danger', icon: I.search, text: `${s.name}: Search Console не загружается`, sub: g.error, href: '/settings#google' });
 			const drafts = Object.values(s.raw?.articles ?? {}).reduce((n, t) => n + (t.draft ?? 0), 0);
 			if (drafts) out.push({ id: `drafts:${s.key}:${drafts}`, kind: '', icon: I.doc, text: `${s.name}: ${drafts} ${plural(drafts, 'черновик', 'черновика', 'черновиков')}`, sub: 'ждут публикации', href: `/articles/${s.key}?status=draft` });
-			const langs = s.raw?.langs ?? {};
-			const stale = Object.entries(langs).filter(([l]) => l !== s.manifest?.defaultLang).reduce((n, [, c]) => n + Math.max(0, (c.present ?? 0) - (c.fresh ?? 0)), 0);
-			// a language without some of the articles: a new language lacks them all
+			// a language without an up-to-date text of some articles (none, or older than the original):
+			// what the articles' list shows for it; a new language lacks them all
 			const lacking = untranslated(s);
 			if (lacking.length) {
 				const [top, ...rest] = lacking;
+				const why = top.stale
+					? top.absent
+						? `нет перевода: ${top.absent}, устарели: ${top.stale} — оригинал менялся после перевода`
+						: 'оригинал менялся после перевода'
+					: 'этот язык видят посетители, а статей на нём нет';
 				out.push({
-					id: `lacking:${s.key}:${lacking.map((l) => `${l.code}${l.missing}`).join(',')}`,
+					id: `lacking:${s.key}:${lacking.map((l) => `${l.code}${l.absent}-${l.stale}`).join(',')}`,
 					kind: 'warn',
 					icon: I.globe,
-					text: `${s.name}: ${top.missing} ${plural(top.missing, 'статья', 'статьи', 'статей')} без перевода (${langName(top.code).toLowerCase()})`,
-					sub: rest.length ? `и ещё ${rest.length} ${plural(rest.length, 'язык', 'языка', 'языков')} с пропусками` : 'этот язык видят посетители, а статей на нём нет',
+					text: `${s.name}: ${top.missing} ${plural(top.missing, 'статья', 'статьи', 'статей')} без актуального перевода (${langName(top.code).toLowerCase()})`,
+					sub: rest.length ? `и ещё ${rest.length} ${plural(rest.length, 'язык', 'языка', 'языков')} с пропусками` : why,
 					href: `/articles/${s.key}?lacking=${rest.length ? '*' : top.code}`
 				});
 			}
-			if (stale) out.push({ id: `stale:${s.key}:${stale}`, kind: 'warn', icon: I.globe, text: `${s.name}: ${stale} ${plural(stale, 'перевод устарел', 'перевода устарели', 'переводов устарели')}`, sub: 'оригинал менялся после перевода', href: `/articles/${s.key}?lacking=*` });
 		}
 		return out;
 	});

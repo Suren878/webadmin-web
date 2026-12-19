@@ -992,6 +992,14 @@ async fn cache_follows_writes() {
     let body = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" } });
     send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await;
     assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"));
+    // a program's save made on what it read: refused once someone saved in between
+    let read = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{a1}")).auth()).await).await["revisions"].as_i64().unwrap();
+    let late = json!({ "text": { "title": "Late", "description": "d", "h1": "Late H1", "body": "b" }, "revisions": read - 1 });
+    let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), late)).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"), "the person's text stays");
+    let on_time = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" }, "revisions": read });
+    assert_eq!(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), on_time)).await.status(), StatusCode::OK);
 
     // another process (the Node tools) writing: the fingerprint changes, the watcher clears
     let before = f.st.fingerprint();
@@ -1244,6 +1252,95 @@ async fn the_counter_script_is_served() {
     assert!(res.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
     let js = text_of(res).await;
     assert!(js.contains("window.siteStats = {") && js.contains("'/api/e'"));
+    // a page view that is not a new page load says so; a prerendered page is counted when shown,
+    // a page back from the back/forward cache again
+    assert!(js.contains("data.c = 1") && js.contains("'prerenderingchange'") && js.contains("e.persisted"));
+}
+
+/// Only the site's own pages are counted (still answered 204, so a page learns nothing), and a
+/// link from another site of the same server is a link like any other.
+#[tokio::test]
+async fn beacons_of_the_site_itself() {
+    let f = fixture(true);
+    let st = &f.st;
+    let send_from = |host: &'static str, ip: &'static str, extra: &'static [(&'static str, &'static str)], body: Value| async move {
+        let mut h = vec![("user-agent", CHROME), ("x-forwarded-for", ip)];
+        h.extend_from_slice(extra);
+        raw(st, Method::POST, host, "/api/e", &h, &body.to_string()).await.status()
+    };
+    let ok = StatusCode::NO_CONTENT;
+    assert_eq!(send_from("pdfmx.com", "198.51.1.1", &[("origin", "https://pdfmx.com"), ("sec-fetch-site", "same-origin")], json!({ "t": "p", "u": "/", "r": "https://tagwipe.com/x/" })).await, ok);
+    assert_eq!(send_from("pdfmx.com", "198.51.2.1", &[], json!({ "t": "p", "u": "/", "r": "https://www.pdfmx.com/a/" })).await, ok);
+    // not counted
+    assert_eq!(send_from("pdfmx.com", "198.51.3.1", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(send_from("pdfmx.com", "198.51.4.1", &[("origin", "https://tagwipe.com")], json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(send_from("mirror.example", "198.51.5.1", &[], json!({ "t": "p", "u": "/" })).await, ok);
+    // whose pages are still served, as the first site's
+    assert_eq!(text_of(get(st, "mirror.example", "/").await).await, "pdf home");
+    let v = report(st, "parts=totals,sources").await;
+    assert_eq!(v["totals"]["visits"], 2);
+    assert_eq!(find(&v["sources"], "source", "tagwipe.com")["channel"], "referral");
+    assert_eq!(find(&v["sources"], "source", "direct")["visits"], 1, "from the site itself");
+    let n: i64 = st.stats.as_ref().unwrap().with_read(|c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))).unwrap();
+    assert_eq!(n, 2, "nothing counted for tagwipe.com or under the first site");
+}
+
+/// Channels and sources by the referrer and the `utm_*` tags together, in the lists and the
+/// filters alike.
+#[tokio::test]
+async fn utm_tags_sort_visits_into_channels() {
+    let f = fixture(true);
+    let st = &f.st;
+    let go = |ip: &'static str, body: Value| async move { assert_eq!(beacon(st, "pdfmx.com", ip, CHROME, body).await, StatusCode::NO_CONTENT) };
+    // the ChatGPT app sends no referrer, only its tag; Perplexity by its referrer and by its tag
+    go("198.51.1.1", json!({ "t": "p", "u": "/", "q": "utm_source=chatgpt.com" })).await;
+    go("198.51.1.1", json!({ "t": "e", "u": "/", "n": "download" })).await;
+    go("198.51.2.1", json!({ "t": "p", "u": "/", "r": "https://www.perplexity.ai/search" })).await;
+    go("198.51.3.1", json!({ "t": "p", "u": "/", "q": "utm_source=perplexity&utm_medium=referral" })).await;
+    // an ad on Google, a newsletter, a tagged link from a partner, Google's search
+    go("198.51.4.1", json!({ "t": "p", "u": "/", "r": "https://www.google.com/", "q": "utm_source=google&utm_medium=cpc&utm_campaign=spring" })).await;
+    go("198.51.5.1", json!({ "t": "p", "u": "/", "q": "utm_source=newsletter&utm_medium=email" })).await;
+    go("198.51.6.1", json!({ "t": "p", "u": "/", "q": "utm_source=partner_x" })).await;
+    go("198.51.7.1", json!({ "t": "p", "u": "/", "r": "https://www.google.com/" })).await;
+
+    let v = report(st, "parts=totals,sources,funnel").await;
+    let channel = |c: &str| find(&v["channels"], "channel", c)["visits"].as_i64().unwrap();
+    assert_eq!((channel("ai"), channel("paid"), channel("email"), channel("referral"), channel("search")), (3, 1, 1, 1, 1));
+    assert!(v["channels"].as_array().unwrap().iter().all(|c| c["channel"] != "direct"), "{}", v["channels"]);
+    let chatgpt = find(&v["sources"], "source", "ChatGPT");
+    assert_eq!((chatgpt["channel"].as_str(), chatgpt["converted"].as_i64()), (Some("ai"), Some(1)));
+    let perplexity = find(&v["sources"], "source", "Perplexity");
+    assert_eq!((perplexity["visits"].as_i64(), &perplexity["hosts"]), (Some(2), &json!([{ "host": "www.perplexity.ai", "visits": 1 }])));
+    assert_eq!(find(&v["sources"], "source", "Google")["visits"], 1, "the search, not the ad");
+    assert_eq!(find(&v["sources"], "source", "Google / cpc")["channel"], "paid");
+    assert_eq!(find(&v["sources"], "source", "newsletter / email")["channel"], "email");
+    assert_eq!(find(&v["sources"], "source", "partner_x")["channel"], "referral");
+    assert_eq!(find(&v["funnel"]["source"], "key", "ChatGPT")["n"], json!([1, 1, 1, 1]));
+    // the filters sort the same way
+    for (q, visits) in [("channel=ai", 3), ("source=Perplexity", 2), ("channel=paid", 1), ("channel=search", 1), ("source=Google", 1), ("channel=direct", 0)] {
+        assert_eq!(report(st, &format!("parts=totals&{q}")).await["totals"]["visits"], visits, "{q}");
+    }
+    let v = report(st, "parts=totals,sources&channel=ai").await;
+    assert_eq!(v["sources"].as_array().unwrap().len(), 2);
+}
+
+/// A source or channel filter is one parameter of the query however many referrers there are
+/// (SQLite takes at most 32766).
+#[tokio::test]
+async fn a_filter_over_many_referrers() {
+    let f = fixture(true);
+    let st = &f.st;
+    let now = stats::now();
+    let c = rusqlite::Connection::open(f._db.0.join("visits.sqlite")).unwrap();
+    c.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
+         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os)
+         SELECT i, 'pdf', i, {now} - 100, {now} - 100, 1, 0, 0, '/', 'en', '/', 'en', 'spam' || i || '.example', '', '', '', '', 'desktop', 'Chrome', 'Windows' FROM n;"
+    ))
+    .unwrap();
+    let v = report(st, "parts=totals&channel=referral").await;
+    assert_eq!(v["totals"]["visits"], 40_000);
+    assert_eq!(report(st, "parts=totals&source=spam7.example").await["totals"]["visits"], 1);
 }
 
 /// A site that names its own actions in `_site.json` (`stats`): only those are counted, its
@@ -1291,6 +1388,25 @@ async fn a_site_counts_its_own_actions() {
     assert!(v["labels"]["Not An Id"].is_null());
     let names: Vec<&str> = v["events"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"share") && names.contains(&"save_initiated") && !names.contains(&"download"), "{names:?}");
+    // the period before has its funnel too (the visits above are in it here), only when asked for
+    let now = stats::now();
+    let later = |parts: &'static str| async move {
+        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe&from={}&to={}&parts={parts}", now + 60, now + 3720)).auth()).await;
+        json_of(res).await
+    };
+    let v = later("totals,funnel").await;
+    assert_eq!((v["funnel"]["total"].clone(), v["previous"]["funnel"].clone()), (json!([0, 0, 0, 0]), json!([2, 2, 1, 1])));
+    assert!(later("totals").await["previous"]["funnel"].is_null());
+    // another period to compare with: the same hours a day earlier, as "today" asks
+    let at = |prev: i64| async move {
+        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe&from={}&to={}&prevFrom={prev}&parts=totals", now - 60, now + 60)).auth()).await;
+        (res.status(), json_of(res).await)
+    };
+    let (status, v) = at(now - 86_460).await;
+    assert_eq!((status, v["totals"]["visits"].as_i64(), v["previous"]["visits"].as_i64()), (StatusCode::OK, Some(2), Some(0)));
+    let (status, v) = at(now - 180).await;
+    assert_eq!((status, v["previous"]["visits"].as_i64()), (StatusCode::OK, Some(0)), "ends by from: {v}");
+    assert_eq!(at(now - 100).await.0, StatusCode::BAD_REQUEST, "it would overlap");
     // another goal can still be asked for
     let v = ask("tagwipe", "parts=totals&goal=files_selected").await;
     assert_eq!((v["goal"].as_str(), v["totals"]["converted"].as_i64()), (Some("files_selected"), Some(2)));
@@ -1354,6 +1470,8 @@ async fn funnel_paths_speed_and_marks() {
     assert_eq!(fun["steps"], json!(["file", "tool_run", "download"]));
     assert_eq!(fun["seen"], json!([true, true, true]));
     assert_eq!(fun["total"], json!([4, 3, 2, 1]), "a run counts as a file chosen");
+    // the visits where each step's own event fired: C ran the tool without choosing a file
+    assert_eq!(fun["raw"], json!([2, 2, 1]));
     assert_eq!(find(&fun["page"], "key", "/compress-pdf/")["n"], json!([3, 2, 1, 0]));
     assert_eq!(find(&fun["page"], "key", "/")["n"], json!([1, 1, 1, 1]));
     assert_eq!(find(&fun["lang"], "key", "ru")["n"], json!([1, 1, 0, 0]));

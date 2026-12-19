@@ -380,9 +380,20 @@ async fn update(st: Shared, server: i64, site: String, body: Bytes) -> Result<Re
             match queue(&st, server, &site, Some(change), false).await {
                 Ok(q) => Ok(json_ok(&json!({"revision": q.revision}))),
                 Err(r) => {
-                    // the queue changed meanwhile: the site must not publish what it does not list
-                    unschedule(&st, &s, id).await;
-                    Err(r)
+                    // the queue changed meanwhile: the site must not publish what it does not list.
+                    // Taken back, or not scheduled any more (409, 404): the queue's answer. Else
+                    // the person must know the article will still go out, and when.
+                    match unschedule(&st, &s, id).await {
+                        Some(code) if code.is_success() || code == StatusCode::CONFLICT || code == StatusCode::NOT_FOUND => Err(r),
+                        _ => Err(error(
+                            StatusCode::BAD_GATEWAY,
+                            &format!(
+                                "Очередь изменилась, пока статья {id} ставилась в расписание, а снять её с расписания на сервере сайта не удалось: \
+                                 она выйдет {} (UTC). Снимите её с публикации в статье или повторите позже.",
+                                crate::util::rfc3339(at).replace('T', " ").trim_end_matches('Z')
+                            ),
+                        )),
+                    }
                 }
             }
         }

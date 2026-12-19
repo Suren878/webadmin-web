@@ -94,6 +94,7 @@ fn state() -> Shared {
         gsc: gsc::Gsc::new(gsc::Store::memory(), "http://127.0.0.1:9"),
         web_dir: std::env::temp_dir().join("admin-test-no-web"),
         updates: crate::update::Updates::new(test_dir("update"), String::new()),
+        ai: crate::ai::Runs::default(),
     })
 }
 
@@ -361,6 +362,31 @@ async fn seo_walk_finds_the_planted_problems() {
     assert_eq!(v["reports"][0]["site"], "demo");
 }
 
+#[tokio::test]
+async fn a_walk_that_fails_is_not_shown_as_running_for_ever() {
+    let st = state();
+    let addr = site_server().await;
+    let v = json_of(call(&st, Method::POST, "/api/servers", Some(json!({ "url": format!("http://{addr}"), "key": KEY })), true).await).await;
+    let id = v["id"].as_i64().unwrap();
+    let running = || async { json_of(call(&st, Method::GET, &format!("/api/seo/{id}/demo"), None, true).await).await["running"].clone() };
+    // a walk running: shown so, and not started twice
+    let held = seo::hold_running(&st, id, "demo").unwrap();
+    assert!(!running().await.is_null());
+    assert_eq!(call(&st, Method::POST, &format!("/api/seo/{id}/demo/run"), None, true).await.status(), StatusCode::CONFLICT);
+    drop(held);
+    assert!(running().await.is_null());
+    // one whose task panicked ends as well: the next one can start (the daily walks would
+    // otherwise wait for it for ever)
+    let st2 = st.clone();
+    assert!(tokio::spawn(async move { let _walk = seo::hold_running(&st2, id, "demo").unwrap(); panic!("a walk that fails") }).await.is_err());
+    assert!(running().await.is_null());
+    let walk = seo::start(&st, id, "demo").await.unwrap();
+    assert!(!running().await.is_null());
+    walk.await.unwrap();
+    let v = json_of(call(&st, Method::GET, &format!("/api/seo/{id}/demo"), None, true).await).await;
+    assert!(v["running"].is_null() && v["report"]["timedOut"] == false, "{v}");
+}
+
 // ---------------------------------------------------------------- passkeys
 
 use crate::passkey::testkey::Authenticator;
@@ -387,6 +413,7 @@ fn tls_state_under(base: &str) -> Shared {
         gsc: gsc::Gsc::new(gsc::Store::memory(), "http://127.0.0.1:9"),
         web_dir: std::env::temp_dir().join("admin-test-no-web"),
         updates: crate::update::Updates::new(test_dir("update"), String::new()),
+        ai: crate::ai::Runs::default(),
     })
 }
 
@@ -696,37 +723,52 @@ async fn notes_on_the_charts() {
     assert_eq!(call(&st, Method::GET, "/api/marks/9/pdf", None, false).await.status(), StatusCode::UNAUTHORIZED);
 }
 
-/// A site server with one published article, whose text the test can read back.
-async fn article_server() -> (SocketAddr, Arc<std::sync::Mutex<(Value, String)>>) {
+/// The `revisions` each save to [`article_server`] carried.
+type Sent = Arc<std::sync::Mutex<Vec<Option<i64>>>>;
+
+/// A site server with one published article, whose text the test can read back. Like a real
+/// one, it counts the saves (`revisions`) and refuses a save made on an older count (409).
+async fn article_server() -> (SocketAddr, Arc<std::sync::Mutex<(Value, String)>>, Sent) {
     let text = json!({ "title": "Fix a slow PDF online — free", "description": "A slow PDF opens fast again: make it lighter in the browser, nothing is uploaded.",
         "h1": "Fix a slow PDF", "lead": "Drop the file.", "body": format!("## Why {{#why}}\n\n{{{{tool}}}}\n\n{}", "Text. ".repeat(60)), "faq_items": [{ "q": "Is it free?", "a": "Yes." }] });
     let held = Arc::new(std::sync::Mutex::new((text, String::new())));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (h1, h2) = (held.clone(), held.clone());
+    let sent: Sent = Arc::default();
+    let (r1, r2) = (sent.clone(), sent.clone());
+    let saves = move || 3 + r1.lock().unwrap().iter().filter(|r| r.is_some_and(|n| n >= 0)).count() as i64;
+    let saves2 = saves.clone();
     let app = Router::new()
         .route("/admin/api/sites", get(|| async { Json(json!({ "sites": [{ "host": "", "manifest": { "id": "demo" } }] })) }))
-        .route("/admin/api/articles/7", get(move || async move { Json(json!({ "article": { "id": 7, "status": "published", "published": "2026-01-01T00:00:00Z" }, "texts": { "en": h1.lock().unwrap().0 } })) }))
+        .route("/admin/api/articles/7", get(move || async move { Json(json!({ "article": { "id": 7, "status": "published", "published": "2026-01-01T00:00:00Z" }, "texts": { "en": h1.lock().unwrap().0 }, "revisions": saves() })) }))
         // published a week ago: its numbers are not four weeks of anything yet
         .route("/admin/api/articles/8", get(|| async { Json(json!({ "article": { "id": 8, "status": "published", "published": crate::util::rfc3339(crate::util::now_secs() - 7 * 86_400) },
             "texts": { "en": { "title": "A new guide about PDF", "description": "d", "h1": "h", "body": "b" } } })) }))
         .route(
             "/admin/api/articles/7/texts/en",
             axum::routing::post(move |h: HeaderMap, Json(v): Json<Value>| async move {
+                let asked = v["revisions"].as_i64();
+                if asked.is_some_and(|n| n != saves2()) {
+                    // refused: counted apart, so the count stays
+                    r2.lock().unwrap().push(Some(-1));
+                    return (StatusCode::CONFLICT, Json(json!({ "error": "текст статьи сохранили, пока шла правка" }))).into_response();
+                }
+                r2.lock().unwrap().push(asked.or(Some(0)));
                 let mut t = v["text"].clone();
                 t["faq_items"] = t["faq"].take();
                 *h2.lock().unwrap() = (t, h.get("x-admin-user").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned());
-                Json(json!({ "ok": true }))
+                Json(json!({ "ok": true })).into_response()
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (addr, held)
+    (addr, held, sent)
 }
 
 #[tokio::test]
 async fn ai_helper_edits_measures_and_takes_back() {
     let st = state();
-    let (addr, held) = article_server().await;
+    let (addr, held, _) = article_server().await;
     st.db.with(|c| c.execute("INSERT INTO servers (name, url, key, created) VALUES ('Demo', ?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![format!("http://{addr}"), KEY])).unwrap();
     // Google's data: an article shown 40 times a day at the third place and clicked twice, that
     // lost its clicks eighteen days ago; and the rest of the site, steady
@@ -824,6 +866,103 @@ async fn ai_helper_edits_measures_and_takes_back() {
     // a manager sees the edits but does not rule the helper
     let res = call(&st, Method::POST, &format!("/api/ai/job/{id}/undo"), None, true).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "nothing to undo any more");
+}
+
+#[tokio::test]
+async fn ai_helper_rounds_apply_and_watch_whatever_happens() {
+    let st = state();
+    let (addr, held, sent) = article_server().await;
+    st.db.with(|c| c.execute("INSERT INTO servers (name, url, key, created) VALUES ('Demo', ?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![format!("http://{addr}"), KEY])).unwrap();
+    let last = gsc::today() - 1;
+    st.gsc.store.with(|c| {
+        c.execute("INSERT INTO sites (site, property, origin, langs, default_lang, articles, first, last) VALUES ('1/demo', 'sc-domain:demo.test', 'https://demo.test', '[\"en\"]', 'en', '{\"/guides/slow/\": 7}', ?1, ?2)", [last - 59, last])?;
+        for d in (last - 59)..=last {
+            let clicks = if d > last - 18 { 0 } else { 2 };
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/guides/slow/', 'usa', 'DESKTOP', ?2, 40, 120.0)", [d, clicks])?;
+            c.execute("INSERT INTO pages VALUES ('1/demo', ?1, '/', 'usa', 'DESKTOP', 10, 100, 200.0)", [d])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let token = json_of(call(&st, Method::POST, "/api/ai/token", None, true).await).await["token"].as_str().unwrap().to_owned();
+    call(&st, Method::POST, "/api/ai", Some(json!({ "enabled": true })), true).await;
+    let runner = |path: &'static str, body: Value| {
+        let (st, token) = (st.clone(), token.clone());
+        async move { json_of(raw(&st, Method::POST, "localhost", path, &[("authorization", &format!("Bearer {token}")), ("content-type", "application/json")], &body.to_string()).await).await }
+    };
+    let jobs = || async { json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await["jobs"].as_array().unwrap().clone() };
+
+    // a round is never run twice at once: one that finds another running leaves it be; and one
+    // that ended however (a panic too) lets the next one run
+    let running = ai::hold_round(&st).expect("no round yet");
+    ai::round(&st).await;
+    assert!(jobs().await.is_empty());
+    assert!(ai::hold_round(&st).is_none());
+    drop(running);
+    let st2 = st.clone();
+    assert!(tokio::spawn(async move { let _round = ai::hold_round(&st2).unwrap(); panic!("a round that fails") }).await.is_err());
+    // two plans of one site at once put one task into work
+    let (a, b) = tokio::join!(ai::plan(&st, 1, "demo"), ai::plan(&st, 1, "demo"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    let why = a.err().or(b.err()).unwrap();
+    assert!(why.contains("подбирается") || why.contains("уже в работе"), "{why}");
+    assert_eq!(jobs().await.len(), 1);
+    ai::round(&st).await;
+    assert_eq!(jobs().await.len(), 1, "a round now plans nothing more for the site");
+
+    // written and checked; waits for a person
+    let task = runner("/api/ai/runner/next", json!({ "engines": ["claude", "codex"] })).await;
+    let id = task["id"].as_i64().unwrap();
+    let edit = json!({ "hypothesis": "Заголовок", "title": "Fix a slow PDF online: opens fast again" });
+    assert_eq!(runner("/api/ai/runner/done", json!({ "id": id, "stage": "write", "engine": "claude", "output": edit.to_string() })).await["state"], "review");
+    runner("/api/ai/runner/next", json!({})).await;
+    assert_eq!(runner("/api/ai/runner/done", json!({ "id": id, "stage": "review", "engine": "codex", "output": "{\"ok\": true}" })).await["state"], "ready");
+    // the admin stopped while it was being applied, before the site was asked: the next round
+    // puts it on
+    let state_of = |id: i64| st.db.with(|c| c.query_row("SELECT state FROM ai_jobs WHERE id = ?1", [id], |r| r.get::<_, String>(0))).unwrap();
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET state = 'applying', applied = ?2 WHERE id = ?1", rusqlite::params![id, crate::util::now_secs()])).unwrap();
+    assert!(json_of(call(&st, Method::POST, &format!("/api/ai/job/{id}/apply"), None, true).await).await["error"].is_string(), "being applied: not twice");
+    ai::round(&st).await;
+    assert_eq!(state_of(id), "applied");
+    assert_eq!(held.lock().unwrap().0["title"], "Fix a slow PDF online: opens fast again");
+    // saved on the count of saves it read: a person's save in between would have been kept
+    assert_eq!(sent.lock().unwrap().as_slice(), [Some(3)]);
+    // after the site saved it, before the task said so: applied, the site not asked again
+    held.lock().unwrap().1.clear();
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET state = 'applying' WHERE id = ?1", [id])).unwrap();
+    ai::round(&st).await;
+    assert_eq!((state_of(id), held.lock().unwrap().1.as_str()), ("applied".to_owned(), ""));
+    // someone changed the article meanwhile: nothing is put over their text
+    held.lock().unwrap().0["title"] = json!("Fixed by hand");
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET state = 'applying' WHERE id = ?1", [id])).unwrap();
+    ai::round(&st).await;
+    assert_eq!((state_of(id), held.lock().unwrap().0["title"].clone()), ("rejected".to_owned(), json!("Fixed by hand")));
+
+    // watched with the helper switched off: still judged, and taken back when worse
+    held.lock().unwrap().0["title"] = json!("Fix a slow PDF online: opens fast again");
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET state = 'applied', applied = ?2 WHERE id = ?1", rusqlite::params![id, crate::util::now_secs() - 20 * 86_400])).unwrap();
+    call(&st, Method::POST, "/api/ai", Some(json!({ "enabled": false })), true).await;
+    ai::round(&st).await;
+    assert_eq!(state_of(id), "reverted");
+    assert_eq!(held.lock().unwrap().0["title"], "Fix a slow PDF online — free");
+    assert_eq!(sent.lock().unwrap().last(), Some(&Some(4)), "taken back on the count it read");
+
+    // an edit Search Console says nothing more of: since when, for the page to show
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET state = 'applied', applied = ?2, effect = NULL WHERE id = ?1", rusqlite::params![id, (last - 4) * 86_400])).unwrap();
+    ai::judge(&st).await;
+    assert!(jobs().await[0]["noDataSince"].is_null(), "the data is fresh");
+    // Google's data stopped eleven days ago
+    st.gsc.store.with(|c| c.execute("DELETE FROM pages WHERE day > ?1", [last - 10])).unwrap();
+    ai::judge(&st).await;
+    let j = &jobs().await[0];
+    assert_eq!((&j["state"], &j["noDataSince"], &j["effect"]["through"]), (&json!("applied"), &json!(gsc::date_of(last - 4)), &json!(gsc::date_of(last - 10))));
+    // the site is not connected to Search Console any more: what was measured stays
+    st.gsc.store.with(|c| gsc::set_property_row(c, "1/demo", "", "")).unwrap();
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET effect = json_remove(effect, '$.noDataSince')", [])).unwrap();
+    ai::judge(&st).await;
+    let j = &jobs().await[0];
+    assert_eq!((&j["noDataSince"], &j["effect"]["through"]), (&json!(gsc::date_of(last - 4)), &json!(gsc::date_of(last - 10))));
 }
 
 /// The articles of a stand-in site, by id: `(slug, title, tool, keywords, published, status, body)`.
@@ -957,18 +1096,18 @@ async fn ai_helper_links_a_new_article_from_the_closest_ones_once() {
     assert!(!body_of(23).contains("article:"));
 
     // the new article has its three places (a link, one there already, one refused): now the
-    // next new one. The closest to it is the first new article (older than it), then the Mac
-    // page, which has just had its link: it keeps its place until its round ends, and the one
-    // after it gets the link
-    ai::plan(&st, 1, "demo").await.unwrap().unwrap();
-    let j = &jobs().await[0];
-    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!("/guides/email/")), "{j}");
-    assert_eq!(link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await.1, "applied");
-    ai::plan(&st, 1, "demo").await.unwrap().unwrap();
-    let j = &jobs().await[0];
-    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!("/guides/before-mail/")), "{j}");
-    assert_eq!(link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await.1, "applied");
-    assert!(body_of(22).contains("[after this](/guides/email/)") && body_of(22).contains("[Windows](article:windows)"));
+    // next new one. The closest to it is the first new article, out for six days: too young to be
+    // measured, it is no place (its clicks grow by themselves). Then the Mac page, which has just
+    // had its link: it keeps its place until its round ends, and the ones after it get the link
+    for (id, path) in [(22, "/guides/before-mail/"), (24, "/guides/files/")] {
+        ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+        let j = &jobs().await[0];
+        assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!(path)), "{j}");
+        assert_eq!(link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await.1, "applied");
+        assert!(body_of(id).contains("[Windows](article:windows)"));
+    }
+    assert!(body_of(22).contains("[after this](/guides/email/)"));
+    assert!(!body_of(20).contains("article:windows"));
     // nothing more for now: every place of both is taken or waits
     let why = ai::plan(&st, 1, "demo").await.unwrap().unwrap_err();
     assert!(why.contains("заняты"), "{why}");

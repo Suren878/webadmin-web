@@ -54,6 +54,10 @@ pub struct Query {
     pub steps: Vec<String>,
     /// What the retention report's cohorts are: by day, week or month of the first visit.
     pub cohort: super::retention::Unit,
+    /// Where the period to compare with starts (`prevFrom`); it is as long as this one and ends by
+    /// `from`. None: just before `from`. "Today" until 10:00 is compared with yesterday until
+    /// 10:00 so, not with yesterday's last ten hours.
+    pub prev_from: Option<i64>,
 }
 
 impl Query {
@@ -67,6 +71,10 @@ impl Query {
         let from = num("from").transpose()?.unwrap_or(to - 7 * 86_400);
         if from >= to || to - from > 5 * 366 * 86_400 {
             return Err("from must be before to, at most 5 years apart".into());
+        }
+        let prev_from = num("prevFrom").transpose()?;
+        if prev_from.is_some_and(|p| p + (to - from) > from || from - p > 5 * 366 * 86_400) {
+            return Err("prevFrom: the period before must end by from, at most 5 years back".into());
         }
         let tz = num("tz").transpose()?.unwrap_or(0).clamp(-14 * 60, 14 * 60) * 60;
         let step = match q.get("step").map(String::as_str) {
@@ -108,6 +116,7 @@ impl Query {
                 None => super::retention::Unit::for_length(to - from),
             },
             limit: num("limit").transpose()?.unwrap_or(50).clamp(1, 1000),
+            prev_from,
             parts: q.get("parts").map(|p| p.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         })
     }
@@ -158,8 +167,9 @@ pub(super) struct Scope<'a> {
     pub(super) q: &'a Query,
     pub(super) from: i64,
     pub(super) to: i64,
-    /// Referrers allowed by a source or channel filter.
-    refs: Option<&'a [String]>,
+    /// The visits' origins (referrer, `utm_source`, `utm_medium`) a source or channel filter
+    /// leaves, as a JSON list of triples (see [`origins_for`]).
+    refs: Option<&'a str>,
     /// Visits that saw the filtered page or language and did the filtered event (for the visit
     /// report, whose own columns are filtered in SQL).
     pub(super) visits_in: Option<Ids>,
@@ -169,7 +179,7 @@ pub(super) struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    pub(super) fn new(c: &Connection, q: &'a Query, from: i64, to: i64, refs: Option<&'a [String]>) -> rusqlite::Result<Self> {
+    pub(super) fn new(c: &Connection, q: &'a Query, from: i64, to: i64, refs: Option<&'a str>) -> rusqlite::Result<Self> {
         let mut s = Self { q, from, to, refs, visits_in: None, hits_in: None };
         let f = &q.filters;
         let page_set = if f.page.is_some() || f.lang.is_some() { Some(s.session_ids(c, "0", true)?) } else { None };
@@ -243,12 +253,9 @@ impl<'a> Scope<'a> {
             _ => {}
         }
         if let Some(refs) = self.refs {
-            if refs.is_empty() {
-                sql.push_str(" AND 0");
-            } else {
-                sql.push_str(&format!(" AND s.referrer IN ({})", vec!["?"; refs.len()].join(",")));
-                p.extend(refs.iter().map(|r| Value::Text(r.clone())));
-            }
+            // one parameter however many there are
+            sql.push_str(" AND (s.referrer, s.utm_source, s.utm_medium) IN (SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?))");
+            p.push(Value::Text(refs.to_owned()));
         }
         (sql, p)
     }
@@ -307,8 +314,12 @@ struct Tot {
     returning: i64,
 }
 
-/// Totals of a period without the breakdowns (the period before, for comparison).
+/// Totals of a period without the breakdowns (the period before, for comparison); with the
+/// funnel asked for, its `[came, step 1, …]` in all as well.
 fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
+    let funnel = s.q.wants("funnel");
+    let steps = &s.q.steps[..s.q.steps.len().min(crate::manifest::MAX_STEPS)];
+    let mut f_total = Steps::default();
     let (from, p) = s.sessions();
     let mut q = c.prepare_cached(&format!("SELECT s.visitor, s.pageviews, s.events, s.engaged, s.id, s.visit_no, s.actions {from}"))?;
     let mut rows = q.query(params_from_iter(p.iter()))?;
@@ -324,7 +335,11 @@ fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
         visitors.insert(visitor);
         t.bounces += i64::from(is_bounce(r.get(1)?, r.get(2)?, e));
         t.engaged += e;
-        t.converted += i64::from(converted(r.get_ref(6)?.as_str().unwrap_or(""), &s.q.goal));
+        let actions = r.get_ref(6)?.as_str().unwrap_or("");
+        t.converted += i64::from(converted(actions, &s.q.goal));
+        if funnel {
+            f_total.add(funnel_depth(actions, steps), steps.len());
+        }
         match r.get::<_, i64>(5)? {
             1 => {
                 new.insert(visitor);
@@ -348,7 +363,11 @@ fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
             _ => t.pageviews += 1,
         }
     }
-    Ok(totals_json(&t))
+    let mut out = totals_json(&t);
+    if funnel {
+        out["funnel"] = json!(f_total.full(steps.len()));
+    }
+    Ok(out)
 }
 
 fn totals_json(t: &Tot) -> Json {
@@ -528,25 +547,37 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
     let mut f_by: [Map<String, Steps>; 4] = Default::default();
     let mut f_page_lang: Map<(String, String), Steps> = Map::default();
     let steps = &q.steps[..q.steps.len().min(crate::manifest::MAX_STEPS)];
-    let mut f_seen = vec![false; steps.len()];
+    // visits where each step's own event fired (`total` counts a later step as the earlier ones)
+    let mut f_raw = vec![0i64; steps.len()];
     let mut source_of: Map<String, String> = Map::default();
+    // the origin of a visit as one key (no tabs in any of its parts), made without a copy
+    let mut origin = String::new();
     while let Some(r) = rows.next()? {
         if s.visits_in.as_ref().is_some_and(|only| r.get::<_, i64>(15).is_ok_and(|id| !only.contains(&id))) {
             continue;
         }
+        let text = |i: usize| -> rusqlite::Result<&str> { Ok(r.get_ref(i)?.as_str().unwrap_or("")) };
+        if funnel || breakdowns {
+            origin.clear();
+            for (k, i) in [7, 8, 9].into_iter().enumerate() {
+                if k > 0 {
+                    origin.push('\t');
+                }
+                origin.push_str(text(i)?);
+            }
+        }
         if funnel {
             let actions = r.get_ref(17)?.as_str().unwrap_or("");
             for (i, step) in steps.iter().enumerate() {
-                f_seen[i] |= actions.split(',').any(|a| a == step);
+                f_raw[i] += i64::from(actions.split(',').any(|a| a == step));
             }
             let depth = funnel_depth(actions, steps);
             f_total.add(depth, steps.len());
-            let text = |i: usize| -> rusqlite::Result<&str> { Ok(r.get_ref(i)?.as_str().unwrap_or("")) };
-            let (entry, lang, host, device) = (text(5)?, text(18)?, text(7)?, text(12)?);
-            if !source_of.contains_key(host) {
-                source_of.insert(host.to_owned(), sources::classify(host).name);
+            let (entry, lang, device) = (text(5)?, text(18)?, text(12)?);
+            if !source_of.contains_key(&origin) {
+                source_of.insert(origin.clone(), of_origin(&origin).name);
             }
-            let source = source_of[host].as_str();
+            let source = source_of[&origin].as_str();
             for (map, key) in f_by.iter_mut().zip([entry, lang, source, device]) {
                 if !map.contains_key(key) {
                     map.insert(key.to_owned(), Steps::default());
@@ -577,10 +608,9 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
         if !breakdowns {
             continue;
         }
-        let text = |i: usize| -> rusqlite::Result<&str> { Ok(r.get_ref(i)?.as_str().unwrap_or("")) };
         get(&mut entries, text(5)?).visit(visitor, bounce, e, conv);
         get(&mut exits, text(6)?).visit(visitor, bounce, e, conv);
-        get(&mut refs, text(7)?).visit(visitor, bounce, e, conv);
+        get(&mut refs, &origin).visit(visitor, bounce, e, conv);
         let (us, um, uc) = (text(8)?, text(9)?, text(10)?);
         if !us.is_empty() || !uc.is_empty() {
             campaigns.entry((us.to_owned(), um.to_owned(), uc.to_owned())).or_default().visit(visitor, bounce, e, conv);
@@ -599,8 +629,9 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
         // named and merged: `Google` from google.com and google.de
         let mut by_source: Map<String, (&'static str, Agg, BTreeMap<String, i64>)> = Map::default();
         let mut by_channel: Map<&'static str, Agg> = Map::default();
-        for (host, a) in &refs {
-            let src = sources::classify(host);
+        for (key, a) in &refs {
+            let src = of_origin(key);
+            let host = key.split('\t').next().unwrap_or("");
             let e = by_source.entry(src.name).or_insert_with(|| (src.channel, Agg::default(), BTreeMap::new()));
             let ch = by_channel.entry(src.channel).or_default();
             for acc in [&mut e.1, ch] {
@@ -611,7 +642,7 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
                 acc.converted += a.converted;
             }
             if !host.is_empty() {
-                *e.2.entry(host.clone()).or_default() += a.n;
+                *e.2.entry(host.to_owned()).or_default() += a.n;
             }
         }
         let mut list: Vec<_> = by_source.into_iter().collect();
@@ -671,7 +702,7 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
         out.insert(
             "funnel".into(),
             json!({
-                "steps": steps, "seen": f_seen, "total": f_total.full(steps.len()),
+                "steps": steps, "seen": f_raw.iter().map(|n| *n > 0).collect::<Vec<_>>(), "total": f_total.full(steps.len()), "raw": f_raw,
                 "page": steps_json(&f_by[0], limit), "lang": steps_json(&f_by[1], 100),
                 "source": steps_json(&f_by[2], limit), "device": steps_json(&f_by[3], 10),
                 // by page and language, for the search data of each address
@@ -942,21 +973,36 @@ fn vitals_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
     Ok(())
 }
 
-/// The referrers a source or channel filter stands for, over `from..to`.
-fn referrers_for(c: &Connection, q: &Query, from: i64, to: i64) -> rusqlite::Result<Option<Vec<String>>> {
+/// The source of a visit's origin key: `referrer\tutm_source\tutm_medium`.
+fn of_origin(key: &str) -> sources::Source {
+    let mut parts = key.splitn(3, '\t');
+    let (r, us, um) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    sources::of_visit(r, us, um)
+}
+
+/// The visits' origins (referrer, `utm_source`, `utm_medium`) a source or channel filter stands
+/// for over `from..to`, sorted as the reports sort them (`sources::of_visit`), as a JSON list of
+/// triples for one parameter of the query.
+fn origins_for(c: &Connection, q: &Query, from: i64, to: i64) -> rusqlite::Result<Option<String>> {
     let f = &q.filters;
     if f.source.is_none() && f.channel.is_none() {
         return Ok(None);
     }
-    let all = rows(c, "SELECT DISTINCT referrer FROM sessions WHERE site = ? AND started >= ? AND started < ?", &[Value::Text(q.site.clone()), Value::Integer(from), Value::Integer(to)], |r| r.get::<_, String>(0))?;
-    Ok(Some(
-        all.into_iter()
-            .filter(|r| {
-                let s = sources::classify(r);
-                f.source.as_ref().is_none_or(|x| *x == s.name) && f.channel.as_ref().is_none_or(|x| x == s.channel)
-            })
-            .collect(),
-    ))
+    let all = rows(
+        c,
+        "SELECT DISTINCT referrer, utm_source, utm_medium FROM sessions WHERE site = ? AND started >= ? AND started < ?",
+        &[Value::Text(q.site.clone()), Value::Integer(from), Value::Integer(to)],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+    )?;
+    let keep: Vec<[String; 3]> = all
+        .into_iter()
+        .filter(|(r, us, um)| {
+            let s = sources::of_visit(r, us, um);
+            f.source.as_ref().is_none_or(|x| *x == s.name) && f.channel.as_ref().is_none_or(|x| x == s.channel)
+        })
+        .map(|(r, us, um)| [r, us, um])
+        .collect();
+    Ok(Some(serde_json::to_string(&keep).unwrap_or_else(|_| "[]".into())))
 }
 
 /// Everything the admin's visits page shows for `q`. The visits and the page views are read at
@@ -968,11 +1014,11 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
         return Ok(v);
     }
     let len = q.to - q.from;
-    let (pfrom, pto) = (q.from - len, q.from);
+    let (pfrom, pto) = q.prev_from.map_or((q.from - len, q.from), |p| (p, p + len));
     let lock = |i: usize| stats.read[i].lock().unwrap_or_else(|e| e.into_inner());
     let v = (|| -> rusqlite::Result<Json> {
         let c0 = &*lock(0);
-        let refs = referrers_for(c0, q, pfrom, q.to)?;
+        let refs = origins_for(c0, q, pfrom, q.to)?;
         let cur = Scope::new(c0, q, q.from, q.to, refs.as_deref())?;
         let (mut out_v, mut out_h) = (serde_json::Map::new(), serde_json::Map::new());
         let (mut series_v, mut series_h): (Map<i64, (i64, Ids)>, Map<i64, (i64, i64)>) = Default::default();
@@ -1041,7 +1087,7 @@ mod tests {
 
     #[test]
     fn buckets() {
-        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, tz, step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new(), cohort: super::super::retention::Unit::Day };
+        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, tz, step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new(), cohort: super::super::retention::Unit::Day, prev_from: None };
         // 2026-12-04 21:30 UTC is 2026-12-05 00:30 in Moscow (+3)
         let t = 1_796_419_800;
         let msk = q(Step::Day, 3 * 3600);

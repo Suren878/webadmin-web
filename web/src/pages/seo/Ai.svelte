@@ -7,6 +7,7 @@
 	import { withGoal, goalOf, actionName } from '../../lib/actions.js';
 	import { num, pct, plural } from '../../lib/format.js';
 	import { shortDate } from '../../lib/seo.js';
+	import { tz } from '../../lib/period.js';
 	import Chart from '../../components/Chart.svelte';
 	import Delta from '../../components/Delta.svelte';
 
@@ -34,14 +35,20 @@
 		const signal = ctl.signal;
 		// up to this moment, never past it: a report's period does not reach into the future
 		const to = Math.floor(Date.now() / 1000);
-		const from = (Math.floor(to / 86400) + 1 - days) * 86400;
-		const p = (extra) => withGoal(new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', ...extra }), site);
+		// the visits by the reader's own days, as on the visits page: today and the days before it
+		const start = new Date();
+		start.setHours(0, 0, 0, 0);
+		start.setDate(start.getDate() - (days - 1));
+		const from = Math.floor(start.getTime() / 1000);
+		// the robots are counted by UTC days on the site's server: whole ones of those
+		const utcFrom = (Math.floor(to / 86400) + 1 - days) * 86400;
+		const p = (extra, f = from) => withGoal(new URLSearchParams({ site: site.id, from: String(f), to: String(to), tz: String(tz()), step: 'day', ...extra }), site);
 		error = '';
 		try {
 			const [a, t, b] = await Promise.all([
 				serverApi(site.serverId, `stats?${p({ channel: 'ai', parts: 'totals,sources,entries', limit: '15' })}`, { signal, quiet: true }),
 				serverApi(site.serverId, `stats?${p({ parts: 'totals' })}`, { signal, quiet: true }),
-				serverApi(site.serverId, `stats?${p({ parts: 'bots', limit: '30' })}`, { signal, quiet: true })
+				serverApi(site.serverId, `stats?${p({ parts: 'bots', limit: '30' }, utcFrom)}`, { signal, quiet: true })
 			]);
 			ai = a;
 			all = t;
@@ -63,6 +70,8 @@
 	const share = $derived(all?.totals?.visits ? (ai?.totals?.visits ?? 0) / all.totals.visits : 0);
 	const asked = $derived((bots?.list ?? []).filter((b) => b.kind === 'ai_user').reduce((n, b) => n + b.hits, 0));
 	const readers = $derived((bots?.list ?? []).filter((b) => b.kind !== 'search'));
+	/** the pages the AI robots fetched, each fetch counted */
+	const fetched = $derived(readers.reduce((n, b) => n + b.hits, 0));
 	const anyBots = $derived((bots?.list ?? []).length > 0);
 </script>
 
@@ -90,7 +99,7 @@
 		<div class="kpi">
 			<span class="k-label">Роботов ИИ на сайте</span>
 			<span class="k-num num">{bots.old ? '—' : num(readers.length)}</span>
-			<span class="faint small">{bots.old ? '' : `прочли ${num(readers.reduce((n, b) => n + b.hits, 0))} ${plural(readers.reduce((n, b) => n + b.hits, 0), 'страницу', 'страницы', 'страниц')}`}</span>
+			<span class="faint small" title="Сколько раз роботы ИИ загрузили страницы сайта: одну страницу могут загрузить много раз">{bots.old ? '' : `${num(fetched)} ${plural(fetched, 'загрузка', 'загрузки', 'загрузок')} страниц`}</span>
 		</div>
 	</div>
 
@@ -102,7 +111,7 @@
 					<thead><tr><th>Ассистент</th><th class="r">Визиты</th><th class="r">До цели</th></tr></thead>
 					<tbody>
 						{#each ai.sources as s (s.source)}
-							<tr><td>{s.source}</td><td class="r num">{num(s.visits)}</td><td class="r num">{pct(s.conversion)}</td></tr>
+							<tr><td>{s.source}</td><td class="r num">{num(s.visits)}</td><td class="r num">{pct(s.conversion, 1)}</td></tr>
 						{/each}
 					</tbody>
 				</table>
@@ -117,7 +126,7 @@
 					<thead><tr><th>Страница входа</th><th class="r">Визиты</th><th class="r">До цели</th></tr></thead>
 					<tbody>
 						{#each ai.entries as e (e.page)}
-							<tr><td><span class="pname ellipsis" title={e.page}>{name(e.page)}</span></td><td class="r num">{num(e.visits)}</td><td class="r num">{pct(e.conversion)}</td></tr>
+							<tr><td><span class="pname ellipsis" title={e.page}>{name(e.page)}</span></td><td class="r num">{num(e.visits)}</td><td class="r num">{pct(e.conversion, 1)}</td></tr>
 						{/each}
 					</tbody>
 				</table>

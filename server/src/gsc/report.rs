@@ -90,6 +90,15 @@ impl Range {
     }
 }
 
+/// The days of a report of `days` (to ask the site's server about the same days): from and to,
+/// both included; none before the first load.
+pub fn period(c: &Connection, row: &SiteRow, days: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    Ok(last_day(c, row)?.map(|last| {
+        let r = Range::new(row, last, days);
+        (r.from, r.to)
+    }))
+}
+
 /// The last day of a report: Google's last final day (the newest days are not final and would
 /// make the period look lower than the one before), at most the last day that has data.
 fn last_day(c: &Connection, row: &SiteRow) -> rusqlite::Result<Option<i64>> {
@@ -181,6 +190,51 @@ fn scan_queries(c: &Connection, site: &str, from: i64, to: i64, country: &str, p
     Ok(())
 }
 
+/// Whether the whole site's own rows (`site_days`, `site_rows`: by property, as Search Console
+/// counts it) are there for every day of a period the data has: a day loaded before they were
+/// kept has none until the next load adds it.
+fn site_rows_cover(c: &Connection, row: &SiteRow, from: i64, to: i64) -> rusqlite::Result<bool> {
+    let from = from.max(row.first.unwrap_or(from));
+    if from > to {
+        return Ok(false);
+    }
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM site_days WHERE site = ?1 AND day BETWEEN ?2 AND ?3", params![row.site, from, to], |r| r.get(0))?;
+    Ok(n == to - from + 1)
+}
+
+/// The whole site's numbers of each day between two days.
+fn scan_site_days(c: &Connection, site: &str, from: i64, to: i64, mut f: impl FnMut(i64, i64, i64, f64)) -> rusqlite::Result<()> {
+    let mut q = c.prepare_cached("SELECT day, clicks, impressions, pos FROM site_days WHERE site = ?1 AND day BETWEEN ?2 AND ?3")?;
+    let mut rows = q.query(params![site, from, to])?;
+    while let Some(r) = rows.next()? {
+        f(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+    }
+    Ok(())
+}
+
+/// The whole site's rows by country and device between two days (of one country and device,
+/// when given).
+fn scan_site_rows(c: &Connection, site: &str, from: i64, to: i64, country: &str, device: &str, mut f: impl FnMut(i64, &str, &str, i64, i64, f64)) -> rusqlite::Result<()> {
+    let mut q = c.prepare_cached(
+        "SELECT day, country, device, clicks, impressions, pos FROM site_rows
+         WHERE site = ?1 AND day BETWEEN ?2 AND ?3 AND (?4 = '' OR country = ?4) AND (?5 = '' OR device = ?5)",
+    )?;
+    let mut rows = q.query(params![site, from, to, country, device])?;
+    while let Some(r) = rows.next()? {
+        let country = r.get_ref(1)?.as_str()?;
+        let device = r.get_ref(2)?.as_str()?;
+        f(r.get(0)?, country, device, r.get(3)?, r.get(4)?, r.get(5)?);
+    }
+    Ok(())
+}
+
+/// The days of a period whose rows by page and by search Google cut at its most rows of a day:
+/// some pages and searches of those days are missing.
+fn cut_days(c: &Connection, site: &str, from: i64, to: i64) -> rusqlite::Result<Vec<String>> {
+    let mut q = c.prepare_cached("SELECT day FROM site_days WHERE site = ?1 AND day BETWEEN ?2 AND ?3 AND cut ORDER BY day")?;
+    q.query_map(params![site, from, to], |r| Ok(date_of(r.get(0)?)))?.collect()
+}
+
 fn series(range: &Range, by_day: &HashMap<i64, Agg>) -> Vec<Value> {
     (range.from..=range.to)
         .map(|d| {
@@ -217,33 +271,65 @@ pub fn report(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Val
     let mut by_device: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut by_lang: HashMap<String, (Agg, Agg)> = HashMap::new();
     let mut lang_of: HashMap<String, String> = HashMap::new();
-    scan_pages(c, &row.site, range.start(), range.to, opt(&p.country), opt(&p.device), |day, page, country, device, cl, im, pos| {
-        if !filter.keep(page) {
-            return;
-        }
-        let cur = range.cur(day);
-        let side = |e: &mut (Agg, Agg)| if cur { e.0.add(cl, im, pos) } else { e.1.add(cl, im, pos) };
-        if cur {
+    let (country, device) = (opt(&p.country), opt(&p.device));
+    // The whole site as Search Console counts it (by property: a search that showed two of its
+    // pages is one impression, at the better place) when nothing narrows it to some of its pages
+    // and its own rows are there for the whole period. Otherwise, and for the pages and the
+    // languages, the rows by page: they add up to more impressions, a lower CTR and another
+    // position than Search Console shows for the site.
+    let by_site = !filter.any() && site_rows_cover(c, row, range.start(), range.to)?;
+    let total = |tot: &mut Agg, ptot: &mut Agg, by_day: &mut HashMap<i64, Agg>, day: i64, cl: i64, im: i64, pos: f64| {
+        if range.cur(day) {
             tot.add(cl, im, pos);
             by_day.entry(day).or_default().add(cl, im, pos);
         } else {
             ptot.add(cl, im, pos);
         }
-        side(slot(&mut by_page, page));
-        side(slot(&mut by_country, country));
-        side(slot(&mut by_device, device));
-        let lang = match lang_of.get(page) {
-            Some(l) => l.clone(),
-            None => {
-                let l = row.split(page).0;
-                lang_of.insert(page.to_owned(), l.clone());
-                l
+    };
+    if by_site {
+        let whole = country.is_empty() && device.is_empty();
+        if whole && want("summary") {
+            scan_site_days(c, &row.site, range.start(), range.to, |day, cl, im, pos| total(&mut tot, &mut ptot, &mut by_day, day, cl, im, pos))?;
+        }
+        if want("countries") || want("devices") || (!whole && want("summary")) {
+            scan_site_rows(c, &row.site, range.start(), range.to, country, device, |day, ctry, dev, cl, im, pos| {
+                if !whole {
+                    total(&mut tot, &mut ptot, &mut by_day, day, cl, im, pos);
+                }
+                let cur = range.cur(day);
+                let side = |e: &mut (Agg, Agg)| if cur { e.0.add(cl, im, pos) } else { e.1.add(cl, im, pos) };
+                side(slot(&mut by_country, ctry));
+                side(slot(&mut by_device, dev));
+            })?;
+        }
+    }
+    if !by_site || want("pages") || want("langs") {
+        scan_pages(c, &row.site, range.start(), range.to, country, device, |day, page, country, device, cl, im, pos| {
+            if !filter.keep(page) {
+                return;
             }
-        };
-        side(by_lang.entry(lang).or_default());
-    })?;
+            let cur = range.cur(day);
+            let side = |e: &mut (Agg, Agg)| if cur { e.0.add(cl, im, pos) } else { e.1.add(cl, im, pos) };
+            if !by_site {
+                total(&mut tot, &mut ptot, &mut by_day, day, cl, im, pos);
+                side(slot(&mut by_country, country));
+                side(slot(&mut by_device, device));
+            }
+            side(slot(&mut by_page, page));
+            let lang = match lang_of.get(page) {
+                Some(l) => l.clone(),
+                None => {
+                    let l = row.split(page).0;
+                    lang_of.insert(page.to_owned(), l.clone());
+                    l
+                }
+            };
+            side(by_lang.entry(lang).or_default());
+        })?;
+    }
 
-    let mut out = json!({ "connected": true, "range": range.json(), "property": row.property });
+    let mut out = json!({ "connected": true, "range": range.json(), "property": row.property,
+                          "totalsBy": if by_site { "property" } else { "page" }, "cutDays": cut_days(c, &row.site, range.from, range.to)? });
     if want("summary") {
         out["totals"] = tot.json();
         out["previous"] = range.before(&ptot);
@@ -467,8 +553,9 @@ fn brand_of(origin: &str) -> String {
 
 type ByQuery = HashMap<String, HashMap<String, Agg>>;
 
-/// The site's own funnel by page and language, from its server's visit counter (the last 28
-/// days): visits, then how many of them got as far as each of the site's steps (a file chosen,
+/// The site's own funnel by page and language, from its server's visit counter (the visits from
+/// search on the report's days, to the goal the person chose): visits, then how many of them got
+/// as far as each of the site's steps (a file chosen,
 /// the tool run, the result saved, or whatever steps the site names, up to eight). With it, what
 /// search sends to a page meets what then happens on it.
 #[derive(Default)]
@@ -880,7 +967,8 @@ pub fn opportunities(c: &Connection, row: &SiteRow, p: &Params, meta: &HashMap<S
         "lowCtr": low_json,
         "snippet": snippet.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "content": content.into_iter().map(|x| x.1).collect::<Vec<_>>(),
-        "funnel": (funnel.visits() > 0).then(|| json!({ "visits": funnel.visits(), "goal": funnel.step(funnel.goal), "conversion": r4(site_conv), "step": (first > 0).then(|| funnel.step(first)), "rate": r4(site_first) })),
+        // the visits search brought on the report's days (`range`)
+        "funnel": (funnel.visits() > 0).then(|| json!({ "visits": funnel.visits(), "goal": funnel.step(funnel.goal), "conversion": r4(site_conv), "step": (first > 0).then(|| funnel.step(first)), "rate": r4(site_first), "channel": "search" })),
         "drops": drops.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "wrongLang": wrong.into_iter().map(|x| x.1).collect::<Vec<_>>(),
         "missingLang": missing.into_iter().map(|(lang, (n, mut cs))| {
@@ -1102,10 +1190,23 @@ pub fn index(c: &Connection, row: &SiteRow, p: &Params) -> rusqlite::Result<Valu
 
 // ---------------------------------------------------------------- changes and what followed
 
-/// Two weeks before a change against two weeks after it (the day itself left out).
+/// The first day search showed a page (through `pages_by_page`), if it ever did.
+fn first_shown(c: &Connection, site: &str, page: &str) -> rusqlite::Result<Option<i64>> {
+    c.prepare_cached("SELECT MIN(day) FROM pages INDEXED BY pages_by_page WHERE site = ?1 AND page = ?2 AND impressions > 0")?.query_row(params![site, page], |r| r.get(0))
+}
+
+/// The fewest days a page must have been shown before a change for the days before to say what
+/// it got: a page a few days old has not found its place yet.
+const BEFORE_MIN_DAYS: i64 = 7;
+
+/// Two weeks before a change against two weeks after it (the day itself left out), each a day's
+/// average over the days the page was there: a page first shown three days before the change is
+/// averaged over those three days, not fourteen, and with fewer than `BEFORE_MIN_DAYS` of them it
+/// is too early to tell.
 fn change_metrics(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite::Result<Vec<Value>> {
     let last = last_day(c, row)?;
     let mut daily: HashMap<(String, i64), Agg> = HashMap::new();
+    let mut born: HashMap<String, i64> = HashMap::new();
     if let Some(last) = last {
         // each page around its own changes, through `pages_by_page`
         let mut spans: HashMap<&str, (i64, i64)> = HashMap::new();
@@ -1117,9 +1218,12 @@ fn change_metrics(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite
             scan_page(c, &row.site, path, lo - 14, (hi + 14).min(last), "", "", |day, page, _, _, cl, im, pos| {
                 daily.entry((page.to_owned(), day)).or_default().add(cl, im, pos);
             })?;
+            // never shown: as if from the change on (nothing before it)
+            born.insert(path.to_owned(), first_shown(c, &row.site, path)?.unwrap_or(i64::MAX));
         }
     }
     let window = |path: &str, from: i64, to: i64| -> (Agg, i64) {
+        let from = from.max(born.get(path).copied().unwrap_or(i64::MIN)).max(row.first.unwrap_or(i64::MIN));
         let mut a = Agg::default();
         for d in from..=to {
             if let Some(x) = daily.get(&(path.to_owned(), d)) {
@@ -1142,7 +1246,7 @@ fn change_metrics(c: &Connection, row: &SiteRow, changes: &[Change]) -> rusqlite
             let after_to = (ch.day + 14).min(last);
             let before = window(&ch.path, ch.day - 14, ch.day - 1);
             let after = window(&ch.path, ch.day + 1, after_to);
-            let verdict = if after.1 < 7 {
+            let verdict = if after.1 < 7 || before.1 < BEFORE_MIN_DAYS {
                 "early"
             } else {
                 let (b, a) = (before.0.clicks as f64 / before.1.max(1) as f64, after.0.clicks as f64 / after.1.max(1) as f64);
@@ -1242,7 +1346,7 @@ pub fn ai_candidates(c: &Connection, row: &SiteRow) -> rusqlite::Result<Vec<Cand
 /// are not "the rest of the site". `verdict`: `early` (too soon to tell), `better`, `same`, `worse`, and `unclear` when
 /// the page has too few clicks, before and expected after, for them to say anything.
 pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[String]) -> rusqlite::Result<Value> {
-    let Some(last) = last_day(c, row)? else { return Ok(json!({ "verdict": "early", "days": 0 })) };
+    let Some(last) = last_day(c, row)? else { return Ok(json!({ "verdict": "early", "days": 0, "through": null })) };
     // The page was chosen (`ai_candidates`) because its clicks looked low in the four weeks before
     // the plan, which are nearly the four weeks before the change. Part of a low that was chance
     // or a passing dip comes back by itself, and against those weeks alone that would pass for the
@@ -1251,14 +1355,17 @@ pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[St
     // against both: a verdict of `better` or `worse` has to hold against each. The earlier weeks
     // count when the data has all of them and the page was shown in them about as much (not, say,
     // before it was published); otherwise the four weeks before decide, as they did before.
-    let first = row.first.unwrap_or(i64::MIN);
+    // the windows before start where the page does: a page shown for a week before the change is
+    // a week's average, not four weeks' (with fewer than a week, `judge` tells nothing yet)
+    let first = row.first.unwrap_or(i64::MIN).max(first_shown(c, &row.site, path)?.unwrap_or(day));
     let near = (day - 28, day - 1);
     let older = (day - 56, day - 29);
     let after = (day + 3, (day + 30).min(last));
     // (the page, the rest of the site) in the four weeks before, and in the four before those
     let (mut sides, mut pa, mut ca) = ([(Agg::default(), Agg::default()); 2], Agg::default(), Agg::default());
     scan_pages(c, &row.site, older.0, after.1.max(near.1), "", "", |d, page, _, _, cl, im, pos| {
-        if page != path && skip.iter().any(|s| s == page) {
+        // before the page was there, the rest of the site is not what it is held against either
+        if (page != path && skip.iter().any(|s| s == page)) || (d <= near.1 && d < first) {
             return;
         }
         let at = if (near.0..=near.1).contains(&d) {
@@ -1291,7 +1398,8 @@ pub fn ai_effect(c: &Connection, row: &SiteRow, path: &str, day: i64, skip: &[St
         let n = w.days.max(1.0);
         json!({ "clicks": r1(w.page.clicks as f64 / n), "impressions": r1(w.page.impressions as f64 / n), "ctr": r4(w.page.ctr()), "position": if w.page.impressions > 0 { Value::from(r1(w.page.position())) } else { Value::Null } })
     };
-    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&b), "after": side(&a), "earlier": usable.then(|| side(&e)), "trend": r4(trend), "expected": r1(expected), "z": r1(z) }))
+    Ok(json!({ "verdict": verdict, "days": days, "final": days >= 28, "before": side(&b), "after": side(&a), "earlier": usable.then(|| side(&e)), "trend": r4(trend), "expected": r1(expected), "z": r1(z),
+                "beforeDays": b.days, "through": date_of(last) }))
 }
 
 /// A page's numbers and the rest of the site's over some days.
@@ -1497,6 +1605,47 @@ mod tests {
         // weeks the page was not shown in (not yet published) say nothing: the four before decide
         let e = effect(0, 1, 2, 0);
         assert_eq!((&e["verdict"], &e["earlier"]), (&json!("better"), &Value::Null));
+    }
+
+    #[test]
+    fn a_young_page_is_not_read_as_better() {
+        let day = LAST - 30;
+        let store = super::super::Store::memory();
+        store
+            .with(|c| {
+                for d in day - 56..=LAST {
+                    // the rest of the site, steady
+                    put(c, d, "/", 20, 200, 2.0);
+                    // an old page that doubled after its change, and two young ones that did not
+                    // change: first shown ten days before the change, and three days before
+                    put(c, d, "/old/", if d > day { 6 } else { 3 }, 100, 3.0);
+                    if d >= day - 10 {
+                        put(c, d, "/ten/", 5, 100, 3.0);
+                    }
+                    if d >= day - 3 {
+                        put(c, d, "/three/", 5, 100, 3.0);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let row = site(day - 56, LAST);
+        // the days before are the days the page was there: ten days of five clicks are five a day
+        // (over four weeks they would be under two, and five after them "better")
+        let e = store.with(|c| ai_effect(c, &row, "/ten/", day, &[])).unwrap();
+        assert_eq!((&e["verdict"], &e["beforeDays"], &e["before"]["clicks"], &e["through"]), (&json!("same"), &json!(10.0), &json!(5.0), &json!(date_of(LAST))), "{e}");
+        // three days say nothing
+        let e = store.with(|c| ai_effect(c, &row, "/three/", day, &[])).unwrap();
+        assert_eq!((&e["verdict"], &e["beforeDays"]), (&json!("unclear"), &json!(3.0)), "{e}");
+        assert_eq!(store.with(|c| ai_effect(c, &row, "/old/", day, &[])).unwrap()["verdict"], "better");
+
+        // the changes of the SEO checks: two weeks either side, over the days the page was there
+        let change = |path: &str| Change { day, path: path.into(), field: "title".into(), before: "a".into(), after: "b".into() };
+        let items = store.with(|c| change_metrics(c, &row, &[change("/old/"), change("/ten/"), change("/three/")])).unwrap();
+        let of = |i: usize| (items[i]["verdict"].as_str().unwrap().to_owned(), items[i]["metrics"]["before"]["clicks"].as_f64().unwrap());
+        assert_eq!(of(0), ("better".into(), 3.0));
+        assert_eq!(of(1), ("same".into(), 5.0));
+        assert_eq!(of(2), ("early".into(), 5.0), "three days before the change are too few");
     }
 
     #[test]

@@ -6,12 +6,15 @@
 //! on their device (Core Web Vitals). No cookie is set.
 //!
 //! A visitor is a random number the page keeps in the browser's local storage (no cookie; a new
-//! one after 13 months), stored as its hash with the site: so a returning visitor is known, and
+//! one after 13 months, and in Safari after 7 days without a visit, when Safari erases it),
+//! stored as its hash with the site: so a returning visitor is known, and
 //! each visit has its number (first, second…). Where the page can not keep it, the visitor is
 //! `SHA-256(salt of the day, site, shortened IP, User-Agent)`: the salt is random, changes every
 //! UTC day and is forgotten after a day. Neither the IP nor the User-Agent is stored, only the
 //! coarse browser, system and kind of device, and the country (`geo.rs`).
-//! A visit (session) ends after 30 minutes without activity.
+//! A visit (session) ends after 30 minutes without activity; what a page still open sends later
+//! (an event, the time on the page, a page view without a new load) goes on with it for up to
+//! six hours, and only a new page load after the silence starts a new visit.
 //!
 //! Writes go through a channel to one thread that saves them in batches; the reports read through
 //! their own connection (`query.rs`), for the admin.
@@ -60,6 +63,10 @@ pub use query::{Query, report};
 const SCHEMA: &str = include_str!("schema.sql");
 /// A visit ends after this long without activity.
 pub const SESSION_IDLE: i64 = 30 * 60;
+/// What a page still open sends after the silence (an event, the time on the page, a page view
+/// that is not a new page load) goes on with the visitor's last visit if it ended no longer ago
+/// than this: a reader back at a tab left open is still on the visit that brought them.
+pub const CONTINUE: i64 = 6 * 3600;
 /// Beacons per minute from one network (/24 or /64) to one site before the rest are dropped.
 const RATE: u32 = 120;
 /// Visits going on at once, on all the sites together (usually under a kilobyte each). Past it a
@@ -120,8 +127,57 @@ struct Session {
     visit_no: i64,
     /// The events of the visit, comma-separated.
     actions: String,
-    /// The last page views of this visit, `(hit id, full path)`, for the time spent on them.
-    recent: Vec<(i64, String)>,
+    /// The last page views of this visit, for the time spent on them.
+    recent: Vec<Viewed>,
+}
+
+/// A page view of a visit: its hit, the page and language, and when it was.
+#[derive(Clone)]
+struct Viewed {
+    hit: i64,
+    page: String,
+    lang: String,
+    at: i64,
+}
+
+/// The columns of a visit, as [`session_row`] reads them.
+const SESSION_COLS: &str = "id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, \
+                            referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os, visit_no, actions";
+
+fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        site: r.get(1)?,
+        visitor: r.get(2)?,
+        started: r.get(3)?,
+        ended: r.get(4)?,
+        pageviews: r.get(5)?,
+        events: r.get(6)?,
+        engaged: r.get(7)?,
+        entry: r.get(8)?,
+        entry_lang: r.get(9)?,
+        exit: r.get(10)?,
+        exit_lang: r.get(11)?,
+        referrer: r.get(12)?,
+        utm: [r.get(13)?, r.get(14)?, r.get(15)?],
+        country: r.get(16)?,
+        device: r.get(17)?,
+        browser: r.get(18)?,
+        os: r.get(19)?,
+        visit_no: r.get(20)?,
+        actions: r.get(21)?,
+        recent: Vec::new(),
+    })
+}
+
+/// The last page views of a saved visit (pages that are not there too), oldest first.
+fn recent_views(c: &Connection, session: i64) -> rusqlite::Result<Vec<Viewed>> {
+    let mut q = c.prepare_cached("SELECT id, page, lang, ts FROM hits WHERE session = ?1 AND kind IN (0, 2) ORDER BY ts DESC, id DESC LIMIT 8")?;
+    let mut v = q
+        .query_map([session], |r| Ok(Viewed { hit: r.get(0)?, page: r.get(1)?, lang: r.get(2)?, at: r.get(3)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    v.reverse();
+    Ok(v)
 }
 
 enum Op {
@@ -238,44 +294,15 @@ impl Stats {
         let previous = salt_of(day - 1).map_err(err)?;
         writer.execute("DELETE FROM salts WHERE day < ?1", [day - 1]).map_err(err)?;
 
-        // visits still going on when the server stopped go on
+        // visits still going on when the server stopped go on, with their last page views (for
+        // the time the readers spend on them)
         let mut sessions = HashMap::new();
         {
-            let mut q = writer
-                .prepare(
-                    "SELECT id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, \
-                     referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os, visit_no, actions FROM sessions WHERE ended >= ?1",
-                )
-                .map_err(err)?;
-            let rows = q
-                .query_map([now() - SESSION_IDLE], |r| {
-                    Ok(Session {
-                        id: r.get(0)?,
-                        site: r.get(1)?,
-                        visitor: r.get(2)?,
-                        started: r.get(3)?,
-                        ended: r.get(4)?,
-                        pageviews: r.get(5)?,
-                        events: r.get(6)?,
-                        engaged: r.get(7)?,
-                        entry: r.get(8)?,
-                        entry_lang: r.get(9)?,
-                        exit: r.get(10)?,
-                        exit_lang: r.get(11)?,
-                        referrer: r.get(12)?,
-                        utm: [r.get(13)?, r.get(14)?, r.get(15)?],
-                        country: r.get(16)?,
-                        device: r.get(17)?,
-                        browser: r.get(18)?,
-                        os: r.get(19)?,
-                        visit_no: r.get(20)?,
-                        actions: r.get(21)?,
-                        recent: Vec::new(),
-                    })
-                })
-                .map_err(err)?;
+            let mut q = writer.prepare(&format!("SELECT {SESSION_COLS} FROM sessions WHERE ended >= ?1")).map_err(err)?;
+            let rows = q.query_map([now() - SESSION_IDLE], session_row).map_err(err)?;
             for s in rows {
-                let s = s.map_err(err)?;
+                let mut s = s.map_err(err)?;
+                s.recent = recent_views(&writer, s.id).map_err(err)?;
                 sessions.insert((s.site.clone(), s.visitor), s);
             }
         }
@@ -390,6 +417,23 @@ impl Stats {
         seen.insert(key, before + 1);
         self.send(Op::User { site: site.to_owned(), id, ts: now });
         before + 1
+    }
+
+    /// The visitor's last visit on `site` as saved (one no longer kept in memory), with its last
+    /// page views; `visitors`: the visitor's ids, today's first. Blocking.
+    fn last_visit(&self, site: &str, visitors: &[i64]) -> Option<Session> {
+        let c = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (visitors[0], visitors.get(1).copied().unwrap_or(visitors[0]));
+        let found = (|| -> rusqlite::Result<Option<Session>> {
+            let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE visitor IN (?2, ?3) AND site = ?1 ORDER BY ended DESC LIMIT 1");
+            let Some(mut s) = c.prepare_cached(&sql)?.query_row(params![site, a, b], session_row).optional()? else { return Ok(None) };
+            s.recent = recent_views(&c, s.id)?;
+            Ok(Some(s))
+        })();
+        found.unwrap_or_else(|e| {
+            eprintln!("stats: could not read a visitor's last visit: {e}");
+            None
+        })
     }
 
     /// `cloudflare`: Cloudflare is in front, so its `CF-IPCountry` is its own and not the client's.
@@ -547,6 +591,11 @@ struct Beacon {
     /// `document.referrer`, with the first page view of a page load.
     #[serde(default)]
     r: Option<String>,
+    /// `1` on a page view in a page already loaded (a single-page app's navigation, a page
+    /// brought back from the back/forward cache): not a new page load. Older scripts did not
+    /// send it.
+    #[serde(default)]
+    c: Option<u8>,
     /// `screen.width`
     #[serde(default)]
     w: Option<u32>,
@@ -737,16 +786,50 @@ pub async fn collect(State(st): State<Shared>, req: Request) -> Response {
     no_content()
 }
 
+/// The site a beacon is counted for: the one its `Host` (or `X-Forwarded-Host`) names, when the
+/// page that sent it is on that site. Not counted: a beacon sent by another website
+/// (`Sec-Fetch-Site: cross-site`, or an `Origin` that is not this site's host, `www.` or not), and
+/// one for a host this server does not serve (its pages are still served, as the first site's).
+/// A beacon with neither header (an older browser) is counted, and so is `Origin: null` (a page
+/// with `Referrer-Policy: no-referrer` sends it). The one-site `STATIC_DIR` server takes any host,
+/// and a host of this computer is the first site, as for its pages (local development).
+fn beacon_site(st: &AppState, headers: &HeaderMap) -> Option<usize> {
+    if headers.get("sec-fetch-site").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site")) {
+        return None;
+    }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::sites::normalize_host).unwrap_or_default();
+    let any_host = st.sites.len() == 1 && st.sites[0].host.is_empty();
+    let idx = st.named_site(headers).or_else(|| (any_host || crate::sites::is_local_host(&host)).then_some(0))?;
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().ok()?.trim();
+        if origin != "null" {
+            let rest = origin.split_once("://").map(|(_, r)| r)?;
+            let from = crate::sites::normalize_host(rest.split('/').next().unwrap_or(""));
+            let ours = crate::sites::same_host(&st.sites[idx].host, &from) || crate::sites::same_host(&host, &from);
+            if !ours {
+                return None;
+            }
+        }
+    }
+    Some(idx)
+}
+
 fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAddr>, b: Beacon, now: i64) {
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     if ua::is_bot(ua, headers) {
         return;
     }
+    let Some(idx) = beacon_site(st, headers) else { return };
     let Some(path) = clean_path(&b.u) else { return };
-    let idx = st.site_index(headers);
     let site = &st.sites[idx];
     let manifest = site.manifest.get().ok();
     let m = manifest.as_deref();
+    match b.t.as_str() {
+        "p" | "x" | "v" => {}
+        // only what the site says it counts (`stats` in its settings)
+        "e" if crate::manifest::accepts(m, b.n.as_deref().unwrap_or("")) => {}
+        _ => return,
+    }
     let key = m.map_or_else(|| if site.host.is_empty() { "site".to_owned() } else { site.host.clone() }, |m| m.id.clone());
     let client = ip::client(stats.client_ip, headers, peer);
     let (net, ip_for_geo) = network(client.ip);
@@ -771,12 +854,8 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
         }
         _ => (String::new(), path.clone()),
     };
-    let own: Vec<String> = st
-        .sites
-        .iter()
-        .map(|s| s.host.clone())
-        .chain(headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::sites::normalize_host))
-        .collect();
+    // this site's own addresses (a link from another site of this server is a link like any other)
+    let own: Vec<String> = [site.host.clone()].into_iter().chain(headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(crate::sites::normalize_host)).collect();
 
     let mut live = stats.live.lock().unwrap_or_else(|e| e.into_inner());
     let live = &mut *live;
@@ -802,31 +881,57 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
 
     let user = b.v.as_deref().and_then(|v| user_id(&key, v));
     let visitor = user.unwrap_or_else(|| visitor_id(&live.salt, &key, &net, ua));
-    let mut skey = (key.clone(), visitor);
+    // the visitor's ids: today's, and yesterday's for one without a number (a visit goes on past
+    // midnight)
+    let mut ids = vec![visitor];
     if user.is_none()
-        && !live.sessions.contains_key(&skey)
         && let Some(prev) = live.previous
     {
-        let old = (key.clone(), visitor_id(&prev, &key, &net, ua));
-        if live.sessions.contains_key(&old) {
-            skey = old;
-        }
+        ids.push(visitor_id(&prev, &key, &net, ua));
     }
-    let current = live.sessions.get(&skey).filter(|s| now - s.ended < SESSION_IDLE).is_some();
+    let mut skey = (key.clone(), visitor);
+    if let Some(&old) = ids.get(1)
+        && !live.sessions.contains_key(&skey)
+        && live.sessions.contains_key(&(key.clone(), old))
+    {
+        skey = (key.clone(), old);
+    }
+
+    // Does the beacon go on with the visitor's last visit? A new page load does within
+    // SESSION_IDLE of its last activity; what a page still open sends, within CONTINUE (from the
+    // database when the visit is no longer kept in memory). A visit such a beacon has to start
+    // anew takes where the visitor came from in their last visit: the page it was sent from was
+    // opened then.
+    let load = b.t == "p" && b.c != Some(1);
+    let mut going = false;
+    let mut came: Option<(String, [String; 3], String, String)> = None;
+    match live.sessions.get(&skey) {
+        Some(s) if now - s.ended < SESSION_IDLE || (!load && now - s.ended < CONTINUE) => going = true,
+        Some(s) => came = Some((s.referrer.clone(), s.utm.clone(), s.entry.clone(), s.entry_lang.clone())),
+        None if matches!(b.t.as_str(), "e" | "x") || (b.t == "p" && !load) => match stats.last_visit(&key, &ids) {
+            Some(s) if now - s.ended < CONTINUE => {
+                // see MAX_SESSIONS
+                if live.sessions.len() >= stats.max_sessions {
+                    return;
+                }
+                skey = (key.clone(), s.visitor);
+                live.sessions.insert(skey.clone(), s);
+                going = true;
+            }
+            Some(s) => came = Some((s.referrer, s.utm, s.entry, s.entry_lang)),
+            None => {}
+        },
+        None => {}
+    }
 
     match b.t.as_str() {
         "p" | "e" => {
             let (kind, name, detail) = if b.t == "p" {
                 (if exists { 0 } else { 2 }, String::new(), String::new())
             } else {
-                let name = b.n.as_deref().unwrap_or("");
-                // only what the site says it counts (`stats` in its settings)
-                if !crate::manifest::accepts(m, name) {
-                    return;
-                }
-                (1, name.to_owned(), clean_text(b.d.as_deref().unwrap_or(""), 100))
+                (1, b.n.clone().unwrap_or_default(), clean_text(b.d.as_deref().unwrap_or(""), 100))
             };
-            if !current {
+            if !going {
                 // see MAX_SESSIONS; a visit that went idle is replaced, not added
                 if live.sessions.len() >= stats.max_sessions && !live.sessions.contains_key(&skey) {
                     return;
@@ -859,6 +964,9 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
                 if s.os == "macOS" && s.device == "tablet" {
                     s.os = "iPadOS".to_owned();
                 }
+                if !load && let Some((referrer, utm, entry, entry_lang)) = came {
+                    (s.referrer, s.utm, s.entry, s.entry_lang) = (referrer, utm, entry, entry_lang);
+                }
                 if let Some(id) = user {
                     s.visit_no = stats.visit_number(&mut live.users, &key, id, now);
                 }
@@ -879,7 +987,7 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
                 s.pageviews += 1;
                 s.exit = page.clone();
                 s.exit_lang = lang.clone();
-                s.recent.push((id, path.clone()));
+                s.recent.push(Viewed { hit: id, page: page.clone(), lang: lang.clone(), at: now });
                 if s.recent.len() > 8 {
                     s.recent.remove(0);
                 }
@@ -899,17 +1007,21 @@ fn take(st: &AppState, stats: &Stats, headers: &HeaderMap, peer: Option<SocketAd
             let device = live
                 .sessions
                 .get(&skey)
-                .filter(|_| current)
                 .map(|s| s.device.clone())
                 .unwrap_or_else(|| ua::device(ua, b.w.unwrap_or(0), b.m == Some(1)).to_owned());
             let id = stats.next_hit.fetch_add(1, Ordering::Relaxed);
             stats.send(Op::Vital(VitalRow { id, site: key, ts: now, page, lang, device, m }));
         }
         "x" => {
-            let Some(s) = live.sessions.get_mut(&skey).filter(|_| current) else { return };
-            let secs = b.s.unwrap_or(0).clamp(0, SESSION_IDLE);
+            if !going {
+                return;
+            }
+            let Some(s) = live.sessions.get_mut(&skey) else { return };
+            let Some(v) = s.recent.iter().rev().find(|v| v.page == page && v.lang == lang) else { return };
+            // no more than the page has been open (and a minute for the way here)
+            let secs = b.s.unwrap_or(0).clamp(0, (now - v.at + 60).clamp(0, CONTINUE));
             let scroll = b.y.unwrap_or(0).clamp(0, 100);
-            let Some(&(hit, _)) = s.recent.iter().rev().find(|(_, p)| *p == path) else { return };
+            let hit = v.hit;
             s.engaged += secs;
             s.ended = now;
             stats.send(Op::Engage { hit, secs, scroll });
@@ -1099,5 +1211,139 @@ mod tests {
         .map(|(p, l, k)| (p.to_owned(), l.to_owned(), k))
         .collect();
         assert_eq!(got, want);
+    }
+
+    /// `(pageviews, events, engaged, referrer, utm_source, entry, actions, visit_no)` of the saved
+    /// visits, oldest first.
+    type VisitRow = (i64, i64, i64, String, String, String, String, i64);
+    fn visits(st: &AppState) -> Vec<VisitRow> {
+        saved(st, |c| {
+            c.prepare("SELECT pageviews, events, engaged, referrer, utm_source, entry, actions, visit_no FROM sessions ORDER BY started, referrer DESC")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+                .collect()
+        })
+    }
+
+    fn row(pv: i64, ev: i64, secs: i64, referrer: &str, utm_source: &str, entry: &str, actions: &str, visit_no: i64) -> VisitRow {
+        (pv, ev, secs, referrer.into(), utm_source.into(), entry.into(), actions.into(), visit_no)
+    }
+
+    #[test]
+    fn a_page_left_open_goes_on_with_its_visit() {
+        let (st, dir, _data) = site(MAX_SESSIONS);
+        std::fs::create_dir_all(dir.0.join("tool")).unwrap();
+        std::fs::write(dir.0.join("tool/index.html"), "tool").unwrap();
+        let h = headers(&[("x-forwarded-for", "198.51.100.7")]);
+        let go = |json: &str, t: i64| take_for_test(&st, &h, None, json, t);
+        let t0 = now();
+        // from Google: chose a file, read for 31 minutes, saved the file, left the page
+        go(r#"{"t":"p","u":"/","r":"https://www.google.com/","v":"reader-number-1"}"#, t0);
+        go(r#"{"t":"e","u":"/","n":"file","v":"reader-number-1"}"#, t0 + 10);
+        // (what is no longer kept in memory has long been saved: here, a moment ago)
+        st.stats.as_ref().unwrap().flush();
+        go(r#"{"t":"e","u":"/","n":"download","v":"reader-number-1"}"#, t0 + 1900);
+        go(r#"{"t":"x","u":"/","s":1890,"y":100,"v":"reader-number-1"}"#, t0 + 1905);
+        // back at the tab an hour later, when the visit is kept only in the database: a page of
+        // the app (no new page load) and the time on it
+        st.stats.as_ref().unwrap().flush();
+        go(r#"{"t":"p","u":"/tool/","c":1,"v":"reader-number-1"}"#, t0 + 5500);
+        go(r#"{"t":"x","u":"/tool/","s":50,"v":"reader-number-1"}"#, t0 + 5560);
+        // a time beyond what the page was open for is cut to it
+        go(r#"{"t":"x","u":"/tool/","s":99999,"v":"reader-number-1"}"#, t0 + 5570);
+        // a new page load after the silence is a new visit
+        st.stats.as_ref().unwrap().flush();
+        go(r#"{"t":"p","u":"/","v":"reader-number-1"}"#, t0 + 5570 + SESSION_IDLE + 1);
+        assert_eq!(
+            visits(&st),
+            [row(2, 2, 1890 + 50 + 130, "www.google.com", "", "/", "file,download", 1), row(1, 0, 0, "", "", "/", "", 2)]
+        );
+        let times: Vec<(String, i64, i64)> = saved(&st, |c| {
+            c.prepare("SELECT page, engaged, scroll FROM hits WHERE kind = 0 ORDER BY ts")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+        });
+        assert_eq!(times, [("/".to_owned(), 1890, 100), ("/tool/".to_owned(), 180, 0), ("/".to_owned(), 0, 0)]);
+        // so the download is Google's, on the page the visit came to
+        let mut q = std::collections::BTreeMap::new();
+        for (k, v) in [("site", "pdf".to_owned()), ("from", (t0 - 10).to_string()), ("to", (t0 + 9000).to_string()), ("parts", "totals,sources,funnel".to_owned())] {
+            q.insert(k.to_owned(), v);
+        }
+        let query = Query::parse(&q, t0).unwrap().for_site(st.sites[0].manifest.get().ok().as_deref());
+        let v = report(st.stats.as_ref().unwrap(), &query).unwrap();
+        assert_eq!((v["totals"]["visits"].as_i64(), v["totals"]["converted"].as_i64()), (Some(2), Some(1)));
+        let google = v["sources"].as_array().unwrap().iter().find(|s| s["source"] == "Google").unwrap();
+        assert_eq!(google["converted"], 1);
+        assert_eq!(v["funnel"]["total"], serde_json::json!([2, 1, 1, 1]));
+    }
+
+    #[test]
+    fn a_visit_an_open_page_starts_keeps_where_the_reader_came_from() {
+        let (st, _dir, _data) = site(MAX_SESSIONS);
+        let h = headers(&[("x-forwarded-for", "198.51.100.7")]);
+        let go = |json: &str, t: i64| take_for_test(&st, &h, None, json, t);
+        let t0 = now();
+        go(r#"{"t":"p","u":"/","r":"https://chatgpt.com/","q":"utm_source=chatgpt.com","v":"reader-number-2"}"#, t0);
+        st.stats.as_ref().unwrap().flush();
+        // seven hours later the page still open sends an action: past CONTINUE, a visit of its
+        // own, but from where the page was opened
+        let later = t0 + CONTINUE + 3600;
+        go(r#"{"t":"e","u":"/","n":"download","v":"reader-number-2"}"#, later);
+        // a reader never seen before: an action alone is a visit, a direct one
+        go(r#"{"t":"e","u":"/","n":"download","v":"reader-number-3"}"#, later);
+        // the time on a page of no visit going on is not counted
+        go(r#"{"t":"x","u":"/","s":20,"v":"reader-number-4"}"#, later);
+        assert_eq!(
+            visits(&st),
+            [
+                row(1, 0, 0, "chatgpt.com", "chatgpt.com", "/", "", 1),
+                row(0, 1, 0, "chatgpt.com", "chatgpt.com", "/", "download", 2),
+                row(0, 1, 0, "", "", "/", "download", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restart_keeps_the_time_of_the_visits_going_on() {
+        let (mut st, _dir, data) = site(MAX_SESSIONS);
+        let h = headers(&[("x-forwarded-for", "198.51.100.7")]);
+        let t0 = now();
+        take_for_test(&st, &h, None, r#"{"t":"p","u":"/","v":"reader-number-5"}"#, t0);
+        st.stats.as_ref().unwrap().flush();
+        st.stats = Some(Stats::open(&data.0.join("visits.sqlite"), geo::Source::Off, 730).unwrap());
+        take_for_test(&st, &h, None, r#"{"t":"x","u":"/","s":30,"y":60,"v":"reader-number-5"}"#, t0 + 40);
+        assert_eq!(visits(&st), [row(1, 0, 30, "", "", "/", "", 1)]);
+        let hit: (i64, i64) = saved(&st, |c| c.query_row("SELECT engaged, scroll FROM hits", [], |r| Ok((r.get(0)?, r.get(1)?))));
+        assert_eq!(hit, (30, 60));
+    }
+
+    #[test]
+    fn beacons_from_other_websites_and_hosts_are_not_counted() {
+        let (mut st, _dir, _data) = site(MAX_SESSIONS);
+        let t0 = now();
+        let cases: &[(&[(&'static str, &str)], bool)] = &[
+            (&[], true), // an older browser
+            (&[("origin", "https://pdfmx.com"), ("sec-fetch-site", "same-origin")], true),
+            (&[("origin", "https://www.pdfmx.com")], true),
+            (&[("origin", "null")], true), // a page with `Referrer-Policy: no-referrer`
+            (&[("host", "www.pdfmx.com"), ("origin", "https://pdfmx.com")], true),
+            (&[("host", "localhost:5173"), ("origin", "http://localhost:5173")], true), // development
+            (&[("sec-fetch-site", "cross-site")], false),
+            (&[("origin", "https://evil.example")], false),
+            (&[("origin", "https://pdfmx.com.evil.example"), ("sec-fetch-site", "same-site")], false),
+            (&[("origin", "https://blog.pdfmx.com")], false),
+            (&[("host", "mirror.example")], false), // a host this server does not serve
+            (&[("host", "203.0.113.80")], false),
+        ];
+        for (i, (extra, _)) in cases.iter().enumerate() {
+            let ip = format!("198.51.{i}.7");
+            let mut pairs = vec![("x-forwarded-for", ip.as_str())];
+            pairs.extend_from_slice(extra);
+            take_for_test(&st, &headers(&pairs), None, r#"{"t":"p","u":"/"}"#, t0);
+        }
+        let n: i64 = saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions WHERE site = 'pdf'", [], |r| r.get(0)));
+        assert_eq!(n, cases.iter().filter(|(_, ok)| *ok).count() as i64);
+        assert_eq!(saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))), n);
+        // the one-site server of STATIC_DIR takes any host
+        st.sites[0].host = String::new();
+        take_for_test(&st, &headers(&[("x-forwarded-for", "192.0.2.1"), ("host", "mirror.example")]), None, r#"{"t":"p","u":"/"}"#, t0);
+        assert_eq!(saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))), n + 1);
     }
 }

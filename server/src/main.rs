@@ -53,6 +53,8 @@ pub struct AppState {
     pub web_dir: PathBuf,
     /// Updates of the admin itself from git, through the updater (`update.rs`)
     pub updates: update::Updates,
+    /// The AI helper's round and plans in progress
+    pub ai: ai::Runs,
 }
 
 pub type Shared = Arc<AppState>;
@@ -188,6 +190,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         gsc: gsc::Gsc::new(search, gsc::google::API),
         web_dir: cfg.web_dir.clone(),
         updates: update::Updates::new(cfg.update_dir.clone(), cfg.commit.clone()).version(cfg.version.clone()),
+        ai: ai::Runs::default(),
     });
     if env::args().nth(1).as_deref() == Some("refresh-inventory") {
         let site = env::args().nth(2).ok_or("usage: webadmin refresh-inventory SERVER/SITE [PATH ...]")?;

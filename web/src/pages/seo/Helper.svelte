@@ -7,7 +7,7 @@
 	import { api } from '../../lib/api.js';
 	import { toast, isAdmin } from '../../lib/state.svelte.js';
 	import { to } from '../../lib/router.svelte.js';
-	import { num, pct } from '../../lib/format.js';
+	import { num, pct, date } from '../../lib/format.js';
 	import { position } from '../../lib/seo.js';
 
 	/** @type {{ site: any }} */
@@ -43,6 +43,7 @@
 		write: ['Ждёт модель', ''],
 		review: ['Ждёт второго читателя', ''],
 		ready: ['Ждёт вашего решения', 'accent'],
+		applying: ['Ставится на сайт', 'accent'],
 		applied: ['На сайте, идёт замер', 'accent'],
 		kept: ['Осталась', 'ok'],
 		reverted: ['Откатана', 'danger'],
@@ -83,8 +84,8 @@
 			toast(
 				v.planned
 					? v.kind === 'link'
-						? 'Новой статье нужна ссылка: правка появится, когда придёт запускатель'
-						: 'Статья взята в работу: правка появится, когда придёт запускатель'
+						? 'Новой статье нужна ссылка: правка появится, когда ai-runner заберёт задание'
+						: 'Статья взята в работу: правка появится, когда ai-runner заберёт задание'
 					: `Сейчас нечего брать: ${v.why}`
 			);
 			await load();
@@ -104,13 +105,13 @@
 	{@const t = data.totals}
 	{@const r = data.rules}
 	{#if !ai.enabled}
-		<div class="panel note">ИИ-помощник выключен. {#if isAdmin()}Включается в настройках (значок шестерёнки → ИИ-помощник): там же ключ для запускателя моделей.{:else}Его включает админ в настройках.{/if}</div>
+		<div class="panel note">ИИ-помощник выключен. {#if isAdmin()}Включается в настройках (значок шестерёнки → ИИ-помощник): там же ключ для программы, которая запускает модели (ai-runner).{:else}Его включает админ в настройках.{/if}</div>
 	{:else if !ai.seen}
-		<div class="panel note">Помощник включён, но запускатель моделей ещё ни разу не приходил: задания будут ждать. Ключ и адрес для него — в настройках.</div>
+		<div class="panel note">Помощник включён, но программа, которая запускает модели (ai-runner), ещё ни разу не приходила за заданиями: они будут ждать. Ключ и адрес для неё — в настройках.</div>
 	{/if}
 
 	<div class="kpis">
-		<div class="kpi"><span class="k-label">Правки прибавили</span><span class="k-num num ok">{num(t.better)}</span><span class="faint small">остались на сайте</span></div>
+		<div class="kpi"><span class="k-label">Правки помогли</span><span class="k-num num ok">{num(t.better)}</span><span class="faint small">больше кликов из поиска — остались на сайте</span></div>
 		<div class="kpi"><span class="k-label">Без разницы</span><span class="k-num num">{num(t.same)}</span><span class="faint small">остались: хуже не стало</span></div>
 		<div class="kpi"><span class="k-label">Мало данных</span><span class="k-num num">{num(t.unclear ?? 0)}</span><span class="faint small">остались, но оценить не удалось</span></div>
 		<div class="kpi"><span class="k-label">Откатаны</span><span class="k-num num">{num(t.reverted)}</span><span class="faint small">стало хуже — вернули как было</span></div>
@@ -159,7 +160,11 @@
 								<span class="faint" title="Сколько страница получала бы, меняясь вместе с остальным сайтом">ждали {String(e.expected).replace('.', ',')}</span>
 								<span>CTR: {pct(e.before.ctr, 1)} → {pct(e.after.ctr, 1)}</span>
 								<span>Позиция: {position(e.before.position)} → {position(e.after.position)}</span>
+								{#if e.through}<span class="faint">данные по {date(e.through)}</span>{/if}
 							</div>
+						{/if}
+						{#if j.noDataSince}
+							<div class="note">Search Console не присылает данных с {date(j.noDataSince)}: замер стоит, пока они не появятся (или сайт снова не подключат к Search Console). Правка остаётся на сайте.</div>
 						{/if}
 						{#if open[j.id]}
 							<div class="more">

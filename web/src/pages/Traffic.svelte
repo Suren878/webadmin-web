@@ -1,12 +1,12 @@
 <script>
 	// Visits of one site: totals against the period before, the chart, and the reports. Pages open
 	// into their language versions; a click on any row narrows the whole page to it.
-	import { goalParam, goalOf, chooseGoal, withGoal, actionName, goalChoices } from '../lib/actions.js';
+	import { goalParam, goalOf, chooseGoal, withGoal, actionName, goalChoices, isToolStep } from '../lib/actions.js';
 	import { onMount } from 'svelte';
 	import { api, serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
 	import { PERIODS, range, tz } from '../lib/period.js';
-	import { num, pct, dur, durShort, country, flag, langName, DEVICE, CHANNEL } from '../lib/format.js';
+	import { num, pct, dur, durShort, plural, country, flag, langName, DEVICE, CHANNEL } from '../lib/format.js';
 	import Chart from '../components/Chart.svelte';
 	import Funnel from './traffic/Funnel.svelte';
 	import Paths from './traffic/Paths.svelte';
@@ -27,29 +27,39 @@
 	const filters = $derived(Object.fromEntries(FILTERS.map((k) => [k, q.get(k)]).filter(([, v]) => v !== null)));
 	const metric = $derived(q.get('metric') || 'visitors');
 
+	/** a person's choices of the goal made here: the goal is read again after each */
+	let chosen = $state(0);
 	/** The goal asked for: a person's choice for this site, else the site's own ('' leaves it to the site's server). */
-	let asked = $state(goalParam(site));
+	const asked = $derived((void chosen, goalParam(site)));
 	function setGoal(g) {
 		chooseGoal(site, g);
-		asked = goalParam(site);
+		chosen++;
 	}
 
 	let data = $state(/** @type {any} */ (null));
+	/** what `data` was asked for: until a new answer comes, the numbers on the page are of it */
+	let dataFor = $state({ period: '', filters: '', goal: '' });
 	let error = $state('');
 	let loading = $state(false);
 	let ctl;
+	/** the most rows of a list asked for (the site's server gives up to 1000, 50 unasked) */
+	const ROWS = 500;
 
 	/** @param {boolean} [quiet] a refresh in the background: no loading bar */
 	async function load(quiet = false) {
 		ctl?.abort();
 		ctl = new AbortController();
 		const r = range(period);
-		const p = withGoal(new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), tz: String(tz()), step: r.step }), site);
+		const p = withGoal(new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), tz: String(tz()), step: r.step, limit: String(ROWS) }), site);
+		// a period that runs until now is compared with the same hours of the one before
+		if (r.prevFrom != null) p.set('prevFrom', String(r.prevFrom));
 		for (const [k, v] of Object.entries(filters)) p.set(k, v);
+		const asking = { period, filters: filterKey, goal: asked };
 		loading = true;
 		const mine = ctl;
 		try {
 			data = await serverApi(site.serverId, `stats?${p}`, { signal: ctl.signal, quiet });
+			dataFor = asking;
 			error = '';
 		} catch (e) {
 			if (e?.name !== 'AbortError') error = e.message;
@@ -122,6 +132,10 @@
 
 	/** the filters as one value: a new object with the same filters is no change */
 	const filterKey = $derived(JSON.stringify(filters));
+	/** the numbers shown are of another period, filters or goal than asked: a new answer is on its way */
+	const stale = $derived(!!data && (dataFor.period !== period || dataFor.filters !== filterKey || dataFor.goal !== asked));
+	/** what the shown numbers are compared with, in words: of their own period, not the one just picked */
+	const compare = $derived(range(dataFor.period || period).compare);
 	$effect(() => {
 		// reload when the period or a filter changes (not the chart's metric)
 		void period;
@@ -170,7 +184,7 @@
 		if (k === 'source') return v === 'direct' ? 'Прямые заходы' : v;
 		if (k === 'event') {
 			const [n, d] = v.split(':');
-			return eventLabel(n) + (d ? `: ${n === 'tool_run' || n === 'download' || n === 'file' || data?.funnel?.steps?.includes(n) ? toolName(d) : d}` : '');
+			return eventLabel(n) + (d ? `: ${isToolStep(site, n, data) ? toolName(d) : d}` : '');
 		}
 		if (k === 'page') return title(v) || v;
 		if (k === 'visitor') return VISITOR[v]?.toLowerCase() ?? v;
@@ -183,7 +197,7 @@
 		{ id: 'visits', label: 'Визиты', chart: true },
 		{ id: 'pageviews', label: 'Просмотры', chart: true },
 		{ id: 'goals', label: 'Целевые действия', chart: true },
-		{ id: 'bounce', label: 'Отказы', inverse: true, fmt: (v) => pct(v), hint: 'Визиты в одну страницу короче 10 секунд и без действий' },
+		{ id: 'bounce', label: 'Отказы', inverse: true, points: true, fmt: (v) => pct(v), hint: 'Визиты в одну страницу короче 10 секунд и без действий' },
 		{ id: 'duration', label: 'Время на сайте', fmt: (v) => dur(v), hint: 'Среднее время, когда страница была перед глазами' }
 	];
 	const CHART_LABELS = { visitors: 'Посетители', visits: 'Визиты', pageviews: 'Просмотры', goals: 'Целевые действия' };
@@ -195,6 +209,11 @@
 	let showAll = $state(/** @type {Record<string, boolean>} */ ({}));
 	const LIMIT = 12;
 	const shown = (key, list) => (showAll[key] ? list : list.slice(0, LIMIT));
+	/** the words of a list's button; a list as long as was asked for may have been cut by the server */
+	function moreText(key, n, cut = n >= ROWS) {
+		if (showAll[key]) return cut ? `Свернуть · показаны первые ${num(n)}` : 'Свернуть';
+		return cut ? `Показать первые ${num(n)}` : `Показать все ${num(n)}`;
+	}
 	const maxOf = (list, k) => Math.max(1, ...list.map((r) => r[k] ?? 0));
 
 	let sourcesTab = $state('channels');
@@ -210,7 +229,7 @@
 	let liveOpen = $state(false);
 </script>
 
-<div class="page">
+<div class="page" class:stale aria-busy={stale}>
 	<header class="page-head">
 		<div class="title">
 			<h1>Посещаемость</h1>
@@ -289,14 +308,19 @@
 					<span class="k-value num"><Num value={cur} format={k.fmt ?? ((v) => num(Math.round(v)))} /></span>
 					{#if data.previous?.visits}
 						<span class="k-delta">
-							<Delta {cur} {prev} inverse={k.inverse} />
-							<span class="faint">{range(period).compare}: {k.fmt ? k.fmt(prev) : num(prev)}</span>
+							<Delta {cur} {prev} inverse={k.inverse} points={k.points} />
+							<span class="faint">{compare}: {k.fmt ? k.fmt(prev) : num(prev)}</span>
 						</span>
 					{/if}
 					{#if k.id === 'visitors' && data.totals.returningVisitors}
 						<span class="k-sub faint" title="Новых {num(data.totals.newVisitors)}, вернулись {num(data.totals.returningVisitors)}">{num(data.totals.returningVisitors)} вернулись</span>
 					{:else if k.id === 'goals'}
-						<span class="k-sub faint">конверсия {pct(data.totals.conversion, 1)}</span>
+						{#if filters.page || filters.lang}
+							<!-- the actions are counted on the pages of the filter, the conversion is of whole visits -->
+							<span class="k-sub faint" title="Целевые действия — только сделанные на страницах фильтра; конверсия — доля визитов с этими страницами, в которых цель достигнута где угодно на сайте">на этих страницах · визитов с целью {pct(data.totals.conversion, 1)}</span>
+						{:else}
+							<span class="k-sub faint">конверсия {pct(data.totals.conversion, 1)}</span>
+						{/if}
 					{/if}
 				</button>
 			{/each}
@@ -307,7 +331,7 @@
 			<Marks {marks} {site} onchange={loadMarks} />
 		</section>
 
-		{#if data.funnel}<Funnel {site} report={data} {title} {lname} {filter} />{/if}
+		{#if data.funnel}<Funnel {site} report={data} {title} {lname} {filter} {compare} />{/if}
 
 		<!-- pages -->
 		<section class="panel">
@@ -323,7 +347,7 @@
 			{#key pagesTab}
 			<div class="panel-body" in:fade={{ duration: 180 }}>
 				{#if pagesTab === 'top'}
-					<div class="cols"><span>Страница</span><span>Посетители</span><span>Просмотры</span><span>Действия</span><span>Время</span></div>
+					<div class="cols"><span>Страница</span><span>Посетители</span><span>Просмотры</span><span title="Целевые действия: {eventLabel(goal).toLowerCase()}">Целевые</span><span>Время</span></div>
 					{#each shown('pages', data.pages ?? []) as p (p.page)}
 						<BarRow
 							frac={p.visitors / maxOf(data.pages, 'visitors')}
@@ -361,7 +385,7 @@
 						<div class="empty">За этот период просмотров нет</div>
 					{/each}
 					{#if (data.pages?.length ?? 0) > LIMIT}
-						<button class="more" onclick={() => (showAll.pages = !showAll.pages)}>{showAll.pages ? 'Свернуть' : `Показать все ${data.pages.length}`}</button>
+						<button class="more" onclick={() => (showAll.pages = !showAll.pages)}>{moreText('pages', data.pages.length)}</button>
 					{/if}
 				{:else if pagesTab === 'entries' || pagesTab === 'exits'}
 					{@const list = data[pagesTab] ?? []}
@@ -377,7 +401,7 @@
 						<div class="empty">Нет данных</div>
 					{/each}
 					{#if list.length > LIMIT}
-						<button class="more" onclick={() => (showAll[pagesTab] = !showAll[pagesTab])}>{showAll[pagesTab] ? 'Свернуть' : `Показать все ${list.length}`}</button>
+						<button class="more" onclick={() => (showAll[pagesTab] = !showAll[pagesTab])}>{moreText(pagesTab, list.length)}</button>
 					{/if}
 				{:else}
 					<p class="hint">Адреса, по которым приходили люди, а страницы нет. Если адрес знакомый — сделайте перенаправление или верните страницу.</p>
@@ -389,6 +413,7 @@
 					{:else}
 						<div class="empty">Битых адресов не было</div>
 					{/each}
+					{#if (data.missing?.length ?? 0) >= ROWS}<p class="hint small-top">Показаны первые {num(data.missing.length)} {plural(data.missing.length, 'адрес', 'адреса', 'адресов')}.</p>{/if}
 				{/if}
 			</div>
 			{/key}
@@ -430,7 +455,7 @@
 								{/snippet}
 								{#snippet children()}
 									{#each s.hosts as h (h.host)}
-										<BarRow sub frac={h.visits / Math.max(1, s.hosts[0].visits)} values={[num(h.visits)]}>
+										<BarRow sub frac={h.visits / Math.max(1, s.hosts[0].visits)} values={[`${num(h.visits)} виз.`]} title="Визиты с этого адреса">
 											{#snippet label()}<span class="ellipsis">{h.host}</span>{/snippet}
 										</BarRow>
 									{/each}
@@ -438,11 +463,11 @@
 							</BarRow>
 						{:else}<div class="empty">Нет данных</div>{/each}
 						{#if (data.sources?.length ?? 0) > LIMIT}
-							<button class="more" onclick={() => (showAll.sources = !showAll.sources)}>{showAll.sources ? 'Свернуть' : `Показать все ${data.sources.length}`}</button>
+							<button class="more" onclick={() => (showAll.sources = !showAll.sources)}>{moreText('sources', data.sources.length)}</button>
 						{/if}
 					{:else}
 						{#each data.campaigns ?? [] as c (c.source + c.medium + c.campaign)}
-							<BarRow frac={c.visits / maxOf(data.campaigns, 'visits')} values={[num(c.visitors), pct(c.conversion, 1)]} onclick={() => c.campaign && filter('campaign', c.campaign)}>
+							<BarRow frac={c.visitors / maxOf(data.campaigns, 'visitors')} values={[num(c.visitors), pct(c.conversion, 1)]} onclick={() => c.campaign && filter('campaign', c.campaign)}>
 								{#snippet label()}
 									<span class="ellipsis">{c.campaign || 'без названия'}</span>
 									<span class="faint small ellipsis">{[c.source, c.medium].filter(Boolean).join(' / ')}</span>
@@ -451,6 +476,7 @@
 						{:else}
 							<div class="empty">Нет визитов с метками utm_*</div>
 						{/each}
+						{#if (data.campaigns?.length ?? 0) >= ROWS}<p class="hint small-top">Показаны первые {num(data.campaigns.length)} {plural(data.campaigns.length, 'кампания', 'кампании', 'кампаний')}.</p>{/if}
 					{/if}
 				</div>
 			</section>
@@ -478,7 +504,7 @@
 							</BarRow>
 						{/each}
 						{#if (data.countries?.length ?? 0) > LIMIT}
-							<button class="more" onclick={() => (showAll.countries = !showAll.countries)}>{showAll.countries ? 'Свернуть' : `Показать все ${data.countries.length}`}</button>
+							<button class="more" onclick={() => (showAll.countries = !showAll.countries)}>{moreText('countries', data.countries.length)}</button>
 						{/if}
 					{/if}
 				</div>
@@ -513,7 +539,7 @@
 			<section class="panel">
 				<div class="panel-head"><h2>Языки страниц</h2><span class="faint small">по языковым версиям</span></div>
 				<div class="panel-body">
-					<div class="cols"><span></span><span>Посетители</span><span>Действия</span></div>
+					<div class="cols"><span></span><span>Посетители</span><span title="Целевые действия: {eventLabel(goal).toLowerCase()}">Целевые</span></div>
 					{#each shown('langs', data.langs ?? []) as l (l.lang)}
 						<BarRow frac={l.visitors / maxOf(data.langs, 'visitors')} values={[num(l.visitors), num(l.goals ?? 0)]} onclick={l.lang ? () => filter('lang', l.lang) : undefined}>
 							{#snippet label()}
@@ -523,7 +549,7 @@
 						</BarRow>
 					{:else}<div class="empty">Нет данных</div>{/each}
 					{#if (data.langs?.length ?? 0) > LIMIT}
-						<button class="more" onclick={() => (showAll.langs = !showAll.langs)}>{showAll.langs ? 'Свернуть' : `Показать все ${data.langs.length}`}</button>
+						<button class="more" onclick={() => (showAll.langs = !showAll.langs)}>{moreText('langs', data.langs.length, data.langs.length >= 1000)}</button>
 					{/if}
 				</div>
 			</section>
@@ -554,6 +580,9 @@
 								{#snippet label()}<span class="ellipsis">{d[key] === 'Other' ? 'Другой' : d[key]}</span>{/snippet}
 							</BarRow>
 						{:else}<div class="empty">Нет данных</div>{/each}
+						{#if list.length > LIMIT}
+							<button class="more" onclick={() => (showAll[devicesTab] = !showAll[devicesTab])}>{moreText(devicesTab, list.length)}</button>
+						{/if}
 					{/if}
 				</div>
 			</section>
@@ -577,7 +606,7 @@
 							</BarRow>
 						{/each}
 						{#if eventRows.length > LIMIT}
-							<button class="more" onclick={() => (showAll['ev:' + currentEvent] = !showAll['ev:' + currentEvent])}>{showAll['ev:' + currentEvent] ? 'Свернуть' : `Показать все ${eventRows.length}`}</button>
+							<button class="more" onclick={() => (showAll['ev:' + currentEvent] = !showAll['ev:' + currentEvent])}>{moreText('ev:' + currentEvent, eventRows.length, (data.events?.length ?? 0) >= ROWS * 4)}</button>
 						{/if}
 					{:else}
 						<div class="empty">За этот период действий не было</div>
@@ -679,6 +708,13 @@
 	}
 	.chip:hover {
 		border-color: var(--accent);
+	}
+	.page > :global(*) {
+		transition: opacity 0.2s;
+	}
+	/* the numbers of the period before the one just picked, while its own are on their way */
+	.page.stale > :global(:not(.page-head, .chips, .error-box)) {
+		opacity: 0.5;
 	}
 	.kpis {
 		display: grid;

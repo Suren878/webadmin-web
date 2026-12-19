@@ -1,7 +1,9 @@
-//! Where visits come from. Only the referring site's host is stored; it is named and sorted
-//! into a channel when the report is made, so a better list here also fixes the past.
+//! Where visits come from. Only the referring site's host and the landing address's `utm_*` tags
+//! are stored; they are named and sorted into a channel when the report is made, so a better
+//! list here also fixes the past.
 
-/// Channels: `direct`, `search`, `social`, `ai`, `email`, `referral`.
+/// Channels: `direct`, `search`, `social`, `ai`, `email`, `referral`, `paid` (a click on an ad:
+/// `utm_medium=cpc` and the like).
 pub struct Source {
     pub name: String,
     pub channel: &'static str,
@@ -17,6 +19,7 @@ const RULES: &[(&str, &str, &str)] = &[
     ("outlook.live.com", "Outlook", "email"),
     ("outlook.office.com", "Outlook", "email"),
     ("outlook.office365.com", "Outlook", "email"),
+    ("com.microsoft.office.outlook", "Outlook", "email"),
     ("mail.yandex.*", "Яндекс Почта", "email"),
     ("e.mail.ru", "Почта Mail.ru", "email"),
     ("mail.yahoo.com", "Yahoo Mail", "email"),
@@ -29,6 +32,7 @@ const RULES: &[(&str, &str, &str)] = &[
     ("perplexity.ai", "Perplexity", "ai"),
     ("gemini.google.com", "Gemini", "ai"),
     ("bard.google.com", "Gemini", "ai"),
+    ("com.google.android.apps.bard", "Gemini", "ai"),
     ("copilot.microsoft.com", "Copilot", "ai"),
     ("chat.deepseek.com", "DeepSeek", "ai"),
     ("grok.com", "Grok", "ai"),
@@ -39,6 +43,12 @@ const RULES: &[(&str, &str, &str)] = &[
     ("chat.qwen.ai", "Qwen", "ai"),
     ("you.com", "You.com", "ai"),
     ("phind.com", "Phind", "ai"),
+    // Google's services that are not its search (before `google.*`)
+    ("news.google.com", "Google News", "referral"),
+    ("play.google.com", "Google Play", "referral"),
+    ("docs.google.com", "Google Docs", "referral"),
+    ("classroom.google.com", "Google Classroom", "referral"),
+    ("sites.google.com", "Google Sites", "referral"),
     // search
     ("com.google.android.googlequicksearchbox", "Google", "search"),
     ("google.*", "Google", "search"),
@@ -73,17 +83,23 @@ const RULES: &[(&str, &str, &str)] = &[
     // social and messengers
     ("facebook.com", "Facebook", "social"),
     ("fb.com", "Facebook", "social"),
+    ("com.facebook.katana", "Facebook", "social"),
+    ("com.facebook.orca", "Facebook", "social"),
     ("instagram.com", "Instagram", "social"),
+    ("com.instagram.android", "Instagram", "social"),
     ("t.co", "X", "social"),
     ("x.com", "X", "social"),
     ("twitter.com", "X", "social"),
     ("linkedin.com", "LinkedIn", "social"),
     ("lnkd.in", "LinkedIn", "social"),
+    ("com.linkedin.android", "LinkedIn", "social"),
     ("reddit.com", "Reddit", "social"),
+    ("com.reddit.frontpage", "Reddit", "social"),
     ("youtube.com", "YouTube", "social"),
     ("youtu.be", "YouTube", "social"),
     ("vk.com", "ВКонтакте", "social"),
     ("vk.ru", "ВКонтакте", "social"),
+    ("com.vkontakte.android", "ВКонтакте", "social"),
     ("ok.ru", "Одноклассники", "social"),
     ("t.me", "Telegram", "social"),
     ("telegram.org", "Telegram", "social"),
@@ -150,6 +166,99 @@ pub fn classify(referrer: &str) -> Source {
     Source { name: host.to_owned(), channel: "referral" }
 }
 
+/// `utm_source` words that name a source the rules know by another name.
+const UTM_WORDS: &[(&str, &str)] = &[
+    ("openai", "chatgpt.com"),
+    ("bard", "gemini.google.com"),
+    ("gigachat", "giga.chat"),
+    ("yandex", "yandex.ru"),
+    ("ya", "ya.ru"),
+    ("fb", "facebook.com"),
+    ("meta", "facebook.com"),
+    ("messenger", "facebook.com"),
+    ("ig", "instagram.com"),
+    ("insta", "instagram.com"),
+    ("twitter", "x.com"),
+    ("yt", "youtube.com"),
+    ("tg", "t.me"),
+    ("vk", "vk.com"),
+    ("vkontakte", "vk.com"),
+    ("odnoklassniki", "ok.ru"),
+    ("dzen", "dzen.ru"),
+    ("zen", "dzen.ru"),
+    ("hn", "news.ycombinator.com"),
+];
+
+/// Letters and digits only, lower case: `Hacker News`, `hacker-news` → `hackernews`.
+fn word(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// The source a `utm_source` names, when the rules know it: a host (`chatgpt.com`,
+/// `perplexity.ai`), a source's name (`perplexity`, `Google`, `Hacker News`) or a word for one
+/// (`tg`, `fb`).
+fn tagged(utm_source: &str) -> Option<Source> {
+    let s = utm_source.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let rule = |host: &str| RULES.iter().find(|(p, ..)| matches(host, p)).map(|(_, name, channel)| Source { name: (*name).to_owned(), channel });
+    let host = strip_www(&s);
+    if host.contains('.')
+        && let Some(found) = rule(host)
+    {
+        return Some(found);
+    }
+    let w = word(&s);
+    if let Some((_, host)) = UTM_WORDS.iter().find(|(x, _)| *x == w) {
+        return rule(host);
+    }
+    RULES.iter().find(|(_, name, _)| word(name) == w).map(|(_, name, channel)| Source { name: (*name).to_owned(), channel })
+}
+
+/// The channel a `utm_medium` puts a visit in, whatever site it came through.
+fn medium(utm_medium: &str, utm_source: &str) -> Option<&'static str> {
+    let (m, s) = (word(utm_medium), word(utm_source));
+    let paid = m.starts_with("paid") || ["cpc", "ppc", "cpm", "cpv", "cpa", "cpp", "ads", "retargeting", "remarketing", "display", "banner", "sponsored"].contains(&m.as_str());
+    let email = |w: &str| ["email", "newsletter", "newsletters", "mailing"].contains(&w);
+    if paid {
+        Some("paid")
+    } else if email(&m) || email(&s) {
+        Some("email")
+    } else if ["social", "socialnetwork", "socialmedia", "sm", "smm"].contains(&m.as_str()) {
+        Some("social")
+    } else if m == "organic" {
+        Some("search")
+    } else {
+        None
+    }
+}
+
+/// The name and channel of a visit, by its referrer (as stored, `""` for none) and the
+/// `utm_source` and `utm_medium` of its landing address. The tags say more than the referrer: a
+/// known `utm_source` (`chatgpt.com`, `perplexity`) names the source of an app that sends no
+/// referrer, a link tagged with an unknown one and no referrer is a `referral` from it (not a
+/// direct visit), and an ad (`utm_medium=cpc`) is `paid`, a newsletter `email`, whatever site the
+/// click came through. A source the medium puts in another channel than its own is named with the
+/// medium (`Google / cpc`), so that a name is one source in one channel.
+pub fn of_visit(referrer: &str, utm_source: &str, utm_medium: &str) -> Source {
+    let raw = utm_source.trim();
+    let raw = if matches!(raw, "direct" | "(direct)" | "none" | "(none)") { "" } else { raw };
+    let by_medium = medium(utm_medium, raw);
+    let base = match tagged(raw) {
+        Some(known) => known,
+        None if !raw.is_empty() && (referrer.is_empty() || by_medium.is_some()) => Source { name: raw.to_owned(), channel: "referral" },
+        None => classify(referrer),
+    };
+    match by_medium {
+        Some(channel) if channel != base.channel => {
+            let m = utm_medium.trim().to_lowercase();
+            Source { name: if m.is_empty() { base.name } else { format!("{} / {m}", base.name) }, channel }
+        }
+        _ => base,
+    }
+}
+
 fn strip_www(host: &str) -> &str {
     for p in ["www.", "m.", "mobile.", "l.", "lm."] {
         if let Some(rest) = host.strip_prefix(p)
@@ -181,8 +290,7 @@ pub fn referrer_host(referrer: &str, own: &[&str]) -> String {
     }
     let bare = host.strip_prefix("www.").unwrap_or(&host);
     if own.iter().any(|o| !o.is_empty() && (*o == bare || o.strip_prefix("www.") == Some(bare)))
-        || matches!(bare, "localhost" | "127.0.0.1" | "[::1]")
-        || bare.ends_with(".localhost")
+        || crate::sites::is_local_host(bare)
     {
         return String::new();
     }
@@ -216,6 +324,73 @@ mod tests {
         assert_eq!(c("notgoogle.com"), ("notgoogle.com".into(), "referral"));
         assert_eq!(c("googleusercontent.com"), ("googleusercontent.com".into(), "referral"));
         assert_eq!(c("pdf.google.example.com"), ("pdf.google.example.com".into(), "referral"));
+    }
+
+    #[test]
+    fn google_services_and_android_apps() {
+        let c = |r: &str| {
+            let s = classify(r);
+            (s.name, s.channel)
+        };
+        assert_eq!(c("news.google.com"), ("Google News".into(), "referral"));
+        assert_eq!(c("play.google.com"), ("Google Play".into(), "referral"));
+        assert_eq!(c("docs.google.com"), ("Google Docs".into(), "referral"));
+        assert_eq!(c("classroom.google.com"), ("Google Classroom".into(), "referral"));
+        assert_eq!(c("sites.google.com"), ("Google Sites".into(), "referral"));
+        assert_eq!(c("www.google.de"), ("Google".into(), "search"), "the search itself still");
+        for (package, name, channel) in [
+            ("com.facebook.katana", "Facebook", "social"),
+            ("com.facebook.orca", "Facebook", "social"),
+            ("com.instagram.android", "Instagram", "social"),
+            ("com.linkedin.android", "LinkedIn", "social"),
+            ("com.reddit.frontpage", "Reddit", "social"),
+            ("com.google.android.apps.bard", "Gemini", "ai"),
+            ("com.microsoft.office.outlook", "Outlook", "email"),
+            ("com.vkontakte.android", "ВКонтакте", "social"),
+            ("com.google.android.gm", "Gmail", "email"),
+            ("org.telegram.messenger", "Telegram", "social"),
+        ] {
+            assert_eq!(c(&referrer_host(&format!("android-app://{package}/"), &[])), (name.to_owned(), channel), "{package}");
+        }
+        // a name is one channel, so the reports can merge a source's hosts
+        for (_, name, channel) in RULES {
+            assert!(RULES.iter().all(|(_, n, ch)| n != name || ch == channel), "{name}");
+        }
+    }
+
+    #[test]
+    fn utm_tags() {
+        let v = |r: &str, s: &str, m: &str| {
+            let x = of_visit(r, s, m);
+            (x.name, x.channel)
+        };
+        // no tags: by the referrer, as before
+        assert_eq!(v("", "", ""), ("direct".into(), "direct"));
+        assert_eq!(v("www.google.com", "", ""), ("Google".into(), "search"));
+        // a known utm_source, with or without a referrer
+        assert_eq!(v("", "chatgpt.com", ""), ("ChatGPT".into(), "ai"));
+        assert_eq!(v("", "perplexity", ""), ("Perplexity".into(), "ai"));
+        assert_eq!(v("www.perplexity.ai", "perplexity", "referral"), ("Perplexity".into(), "ai"));
+        assert_eq!(v("", "Hacker News", ""), ("Hacker News".into(), "social"));
+        assert_eq!(v("", "tg", ""), ("Telegram".into(), "social"));
+        assert_eq!(v("", "Google", ""), ("Google".into(), "search"));
+        assert_eq!(v("t.co", "copilot", ""), ("Copilot".into(), "ai"), "the tag over the referrer");
+        // an unknown one: a link from it, by name; the referrer still names a known site
+        assert_eq!(v("", "partner_x", ""), ("partner_x".into(), "referral"));
+        assert_eq!(v("t.me", "channel42", ""), ("Telegram".into(), "social"));
+        assert_eq!(v("", "(direct)", ""), ("direct".into(), "direct"));
+        // the medium: ads, mail, social, organic
+        assert_eq!(v("www.google.com", "google", "cpc"), ("Google / cpc".into(), "paid"));
+        assert_eq!(v("www.google.com", "", "CPC"), ("Google / cpc".into(), "paid"));
+        assert_eq!(v("l.facebook.com", "facebook", "paid_social"), ("Facebook / paid_social".into(), "paid"));
+        assert_eq!(v("", "", "ppc"), ("direct / ppc".into(), "paid"));
+        assert_eq!(v("", "newsletter", "email"), ("newsletter / email".into(), "email"));
+        assert_eq!(v("mail.google.com", "gmail", "e-mail"), ("Gmail".into(), "email"));
+        assert_eq!(v("", "newsletter", ""), ("newsletter".into(), "email"));
+        assert_eq!(v("", "facebook", "social"), ("Facebook".into(), "social"));
+        assert_eq!(v("", "spring_promo", "social"), ("spring_promo / social".into(), "social"));
+        assert_eq!(v("", "google", "organic"), ("Google".into(), "search"));
+        assert_eq!(v("www.google.com", "", "referral"), ("Google".into(), "search"), "an unknown medium changes nothing");
     }
 
     #[test]

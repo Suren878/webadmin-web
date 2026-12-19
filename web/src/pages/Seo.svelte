@@ -8,7 +8,7 @@
 	import { api, serverApi } from '../lib/api.js';
 	import { app, loadGsc, isAdmin } from '../lib/state.svelte.js';
 	import { route, setQuery, query, to } from '../lib/router.svelte.js';
-	import { num, ago, langName, country, flag } from '../lib/format.js';
+	import { num, ago, langName, country, flag, plural } from '../lib/format.js';
 	import { SEO_PERIODS, position, share, shortDate, posChange } from '../lib/seo.js';
 	import Chart from '../components/Chart.svelte';
 	import Delta from '../components/Delta.svelte';
@@ -49,6 +49,8 @@
 	const last = $derived(mine?.last ?? '');
 
 	let summary = $state(/** @type {any} */ (null));
+	/** the totals shown are of the period or filters before: their own are on their way */
+	let pending = $state(false);
 	let body = $state(/** @type {any} */ (null));
 	let visits = $state(/** @type {any} */ (null));
 	let error = $state('');
@@ -71,7 +73,7 @@
 			if (pagePath) {
 				body = await api(`${base}/page?${new URLSearchParams({ path: pagePath, days: String(days) })}`, { signal, quiet });
 			} else if (tab === 'todo') {
-				const [o, s] = await Promise.all([api(`${base}/opportunities?days=${days}`, { signal, quiet }), api(`${base}?days=${days}&parts=summary`, { signal, quiet: true })]);
+				const [o, s] = await Promise.all([api(`${base}/opportunities?${withGoal(new URLSearchParams({ days: String(days) }), site)}`, { signal, quiet }), api(`${base}?days=${days}&parts=summary`, { signal, quiet: true })]);
 				body = o;
 				summary = s;
 			} else {
@@ -82,8 +84,12 @@
 				if (tab === 'pages') loadVisits(v.range, signal);
 			}
 			error = '';
+			pending = false;
 		} catch (e) {
-			if (e?.name !== 'AbortError') error = e.message;
+			if (e?.name !== 'AbortError') {
+				error = e.message;
+				pending = false;
+			}
 		}
 	}
 
@@ -93,7 +99,8 @@
 		if (!r?.from) return;
 		const from = Date.parse(r.from + 'T00:00:00Z') / 1000;
 		const to = Date.parse(r.to + 'T00:00:00Z') / 1000 + 86400;
-		const p = withGoal(new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', channel: 'search' }), site);
+		// every page that search sent people to, not the site server's first 50
+		const p = withGoal(new URLSearchParams({ site: site.id, from: String(from), to: String(to), tz: '0', step: 'day', channel: 'search', parts: 'pages', limit: '1000' }), site);
 		if (filters.lang) p.set('lang', filters.lang);
 		if (filters.country) p.set('country', filters.country);
 		try {
@@ -111,6 +118,7 @@
 		void filters.lang, filters.country, filters.device, filters.q;
 		void last;
 		body = null;
+		pending = true;
 		error = '';
 		load();
 	});
@@ -137,7 +145,7 @@
 	const KPI = [
 		{ id: 'clicks', label: 'Клики', fmt: (v) => num(Math.round(v)) },
 		{ id: 'impressions', label: 'Показы', fmt: (v) => num(Math.round(v)) },
-		{ id: 'ctr', label: 'CTR', fmt: share },
+		{ id: 'ctr', label: 'CTR', fmt: share, points: true },
 		{ id: 'position', label: 'Средняя позиция', fmt: position, inverse: true }
 	];
 	const LABELS = { clicks: 'Клики', impressions: 'Показы', ctr: 'CTR', position: 'Позиция' };
@@ -269,7 +277,7 @@
 		{:else if summary?.empty}
 			<div class="panel empty">В Search Console пока нет данных по этому сайту.</div>
 		{:else}
-			<section class="kpis">
+			<section class="kpis" class:stale={pending} aria-busy={pending}>
 				{#each KPI as k (k.id)}
 					<button class="kpi" class:on={tab !== 'todo' && metric === k.id} onclick={() => (metric = k.id)} disabled={tab === 'todo'}>
 						<span class="k-label">{k.label}</span>
@@ -277,7 +285,7 @@
 						{#if summary.previous?.impressions}
 							{@const pc = k.id === 'position' ? posChange(summary.totals.position, summary.previous.position) : null}
 							<span class="k-delta">
-								{#if pc}<span class="pc {pc.cls}" title="Изменение в местах">{pc.text}</span>{:else}<Delta cur={summary.totals[k.id]} prev={summary.previous[k.id]} inverse={k.inverse} />{/if}
+								{#if pc}<span class="pc {pc.cls}" title="Изменение в местах">{pc.text}</span>{:else}<Delta cur={summary.totals[k.id]} prev={summary.previous[k.id]} inverse={k.inverse} points={k.points} />{/if}
 								<span class="faint">было {k.fmt(summary.previous[k.id])}</span>
 							</span>
 						{/if}
@@ -285,9 +293,15 @@
 				{/each}
 			</section>
 			{#if tab !== 'todo'}
-				<section class="panel chart">
+				<section class="panel chart" class:stale={pending}>
 					<Chart series={summary.series ?? []} {metric} step="day" labels={LABELS} formats={FORMATS} invert={metric === 'position'} minTop={metric === 'ctr' ? 0.01 : metric === 'position' ? 10 : 4} />
 				</section>
+			{/if}
+			{#if summary.cutDays?.length}
+				<div class="note">
+					В {num(summary.cutDays.length)} {plural(summary.cutDays.length, 'день', 'дня', 'дней')} периода Google отдал не все страницы (лимит — 50 000 строк в день).
+					{summary.totalsBy === 'property' ? 'Итоги и график — по всему сайту, как в Search Console; страницы и запросы — неполные.' : 'Итоги, страницы и запросы за эти дни — неполные.'}
+				</div>
 			{/if}
 			<div class="body">
 				{#if tab === 'todo' && body?.striking}
@@ -295,7 +309,7 @@
 				{:else if tab === 'queries' && body?.queries}
 					<div in:fade={{ duration: 160 }}><Queries data={body} /></div>
 				{:else if tab === 'pages' && body?.pages}
-					<div in:fade={{ duration: 160 }}><Pages data={body} {visits} /></div>
+					<div in:fade={{ duration: 160 }}><Pages {site} data={body} {visits} /></div>
 				{:else}
 					<div class="panel skeleton" style="height: 300px"></div>
 				{/if}
@@ -409,6 +423,14 @@
 		display: grid;
 		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: 10px;
+	}
+	.kpis,
+	.chart {
+		transition: opacity 0.2s;
+	}
+	/* the totals of the period or filters before, while their own are on their way */
+	.stale {
+		opacity: 0.5;
 	}
 	.kpi {
 		display: grid;

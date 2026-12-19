@@ -704,9 +704,14 @@ struct SaveIn {
     /// The source: the translations that were current stay so (an edit that may be taken back).
     #[serde(default, rename = "keepTranslations")]
     keep_translations: bool,
+    /// Only if the article has had exactly this many texts saved (what was read before the edit):
+    /// a program's edit never overwrites a person's save that came in between.
+    #[serde(default)]
+    revisions: Option<i64>,
 }
 
-/// `POST /admin/api/articles/{id}/texts/{lang}` — saves one language (the source gets version + 1).
+/// `POST /admin/api/articles/{id}/texts/{lang}` — saves one language (the source gets version + 1);
+/// with `revisions`, only if no text was saved since (409 otherwise).
 pub async fn save_text(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -734,6 +739,9 @@ pub async fn save_text(
                     }
                     if lang != m.default_lang && db::text(c, a.id, &m.default_lang)?.is_none() {
                         return Ok(Err(error(StatusCode::CONFLICT, "сначала сохраните текст на основном языке")));
+                    }
+                    if input.revisions.is_some_and(|n| Ok(n) != db::revision_count(c, a.id)) {
+                        return Ok(Err(error(StatusCode::CONFLICT, "текст статьи сохранили, пока шла правка: прочтите его заново")));
                     }
                     let new = db::text(c, a.id, &lang)?.is_none();
                     db::save_text(c, a.id, &lang, &m.default_lang, &text, input.current, input.keep_translations, &who)?;

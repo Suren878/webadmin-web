@@ -1,6 +1,7 @@
 -- Visits counted by the server itself (src/stats). Nothing here identifies a person: no IP
 -- addresses, no user agents, no cookies. A visitor is the hash of a random number the page keeps
--- in the browser's local storage (replaced after 13 months), so returning visitors are known;
+-- in the browser's local storage (replaced after 13 months; Safari erases it after 7 days
+-- without a visit), so returning visitors are known;
 -- where the page can not keep it, a hash of a salt that changes every day, the site, the
 -- shortened IP address and the browser (then the same person is a new visitor tomorrow).
 -- `visit_no` of a visit: 1 for a visitor's first, 2 for the second…, 0 when unknown;
@@ -23,6 +24,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_by_id ON sessions (id);
 CREATE INDEX IF NOT EXISTS sessions_by_end ON sessions (ended);
+-- a visitor's last visit, for what a page left open sends after the visit went quiet
+CREATE INDEX IF NOT EXISTS sessions_by_visitor ON sessions (visitor);
 
 CREATE TABLE IF NOT EXISTS hits (
   site TEXT NOT NULL, ts INTEGER NOT NULL, id INTEGER NOT NULL, session INTEGER NOT NULL, visitor INTEGER NOT NULL,
