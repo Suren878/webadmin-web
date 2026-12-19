@@ -336,6 +336,12 @@ pub fn search_texts(c: &Connection, site: &str, lang: &str) -> rusqlite::Result<
     .collect()
 }
 
+/// `(type, slug, keywords)` of every published article of a site with search phrases in `lang`.
+pub fn link_phrases(c: &Connection, site: &str, lang: &str) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut st = c.prepare(&format!("SELECT a.type, a.slug, t.keywords {LIST_FROM} AND t.keywords != ''"))?;
+    st.query_map(params![lang, site], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+}
+
 /// `(type, lang, newest text update)` for every type and live language with published articles.
 pub fn list_lastmod(c: &Connection, site: &str, langs: &[&str]) -> rusqlite::Result<Vec<(String, String, String)>> {
     let mut st = c.prepare(&format!(

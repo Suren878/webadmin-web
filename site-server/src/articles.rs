@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
+    autolink::AutoLinks,
     db::{self, Article},
     imagesize,
     manifest::{Language, Manifest, Person, Route, shell_path},
@@ -336,10 +337,27 @@ fn render_article(
 
     let resolve = markdown_ctx(c, m, &a.kind, lang);
     let image_size = |src: &str| imagesize::local_file(&site.dir, &m.origin, src).and_then(|p| imagesize::of_file(&p));
-    let ctx = Ctx { tool_slot: a.tool.is_some(), resolve: &resolve, origin: &m.origin, image_size: &image_size };
+    // the other published articles' search phrases, as links (in a draft's preview too)
+    let auto_links = if m.auto_links > 0 {
+        let rows = db::link_phrases(c, &m.id, lang)?;
+        let targets = rows
+            .iter()
+            .filter(|(kind, slug, _)| !(*kind == a.kind && *slug == a.slug))
+            .filter_map(|(kind, slug, keywords)| Some((m.article_path(kind, slug, lang)?, keywords.as_str())));
+        Some(AutoLinks::new(m.auto_links, &text.keywords, targets))
+    } else {
+        None
+    };
+    let ctx = Ctx {
+        tool_slot: a.tool.is_some(),
+        resolve: &resolve,
+        origin: &m.origin,
+        image_size: &image_size,
+        auto_links: auto_links.as_ref(),
+    };
     let body = markdown::render(&text.body, &ctx);
     let has_marker = body.html.contains(TOOL_MARKER);
-    let faq_ctx = Ctx { tool_slot: false, ..ctx };
+    let faq_ctx = Ctx { tool_slot: false, auto_links: None, ..ctx };
     let faq: Vec<(String, String)> =
         parse_faq(&text.faq).into_iter().map(|f| (f.q, markdown::render(&f.a, &faq_ctx).html)).collect();
 

@@ -7,6 +7,7 @@
 //!   where the shell puts it); without a tool it is dropped, and any other `{{tool}}` text too;
 //! - link targets `tool:<id>` and `article:<slug>` are resolved by the caller; an unresolved one
 //!   keeps its text without a link;
+//! - with `auto_links`, the other articles' search phrases in the text link to them (`autolink.rs`);
 //! - blockquotes become `<aside class="callout">`; external links get `rel="noopener"`;
 //! - images get their width and height (from the file, when the caller can read it), load lazily
 //!   after the first one, and an image alone in its paragraph becomes a `<figure>` whose caption
@@ -18,6 +19,7 @@ use std::collections::HashSet;
 
 use pulldown_cmark::{Alignment, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream, html};
 
+use crate::autolink::AutoLinks;
 use crate::template::escape;
 
 /// Placed in the HTML where the tool slot goes; the renderer swaps it for the shell's snippet.
@@ -37,6 +39,8 @@ pub struct Ctx<'a> {
     pub origin: &'a str,
     /// Width and height of an image by its `src`, when the caller can read the file.
     pub image_size: &'a dyn Fn(&str) -> Option<(u32, u32)>,
+    /// The site's other articles, linked from their search phrases in the text.
+    pub auto_links: Option<&'a AutoLinks>,
 }
 
 pub struct Image {
@@ -106,6 +110,23 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
     let mut in_head = false;
     let mut col = 0usize;
     let mut cell_text = String::new();
+    // links from search phrases: not in headings, links or tables, one per article, never to one
+    // the text already links to
+    let auto = ctx.auto_links.filter(|a| !a.is_empty());
+    let mut auto_used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut auto_room = auto.map_or(0, |a| a.max);
+    if let Some(a) = auto {
+        for e in &events {
+            if let Event::Start(Tag::Link { link_type, dest_url, .. }) = e
+                && let Some((href, _)) = link_href(&if *link_type == LinkType::Email { format!("mailto:{dest_url}") } else { dest_url.to_string() }, ctx)
+                && let Some(t) = a.target_of(&href)
+            {
+                auto_used.insert(t);
+            }
+        }
+    }
+    let mut in_heading = false;
+    let mut in_table = false;
 
     let mut i = 0;
     while i < events.len() {
@@ -137,8 +158,12 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
                     toc.push((id.clone(), text.trim().to_owned()));
                 }
                 out.push(Event::Html(format!("<{level} id=\"{}\">", escape(&id)).into()));
+                in_heading = true;
             }
-            Event::End(TagEnd::Heading(level)) => out.push(Event::Html(format!("</{level}>\n").into())),
+            Event::End(TagEnd::Heading(level)) => {
+                in_heading = false;
+                out.push(Event::Html(format!("</{level}>\n").into()));
+            }
             Event::Start(Tag::BlockQuote(_)) => out.push(Event::Html("<aside class=\"callout\">\n".into())),
             Event::End(TagEnd::BlockQuote(_)) => out.push(Event::Html("</aside>\n".into())),
             // raw HTML: shown as text inside a paragraph
@@ -149,11 +174,15 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
                 out.push(Event::Text(t));
             }
             Event::Start(Tag::Table(a)) => {
+                in_table = true;
                 aligns = a;
                 headers.clear();
                 out.push(Event::Html("<table>".into()));
             }
-            Event::End(TagEnd::Table) => out.push(Event::Html("</tbody></table>\n".into())),
+            Event::End(TagEnd::Table) => {
+                in_table = false;
+                out.push(Event::Html("</tbody></table>\n".into()));
+            }
             Event::Start(Tag::TableHead) => {
                 in_head = true;
                 col = 0;
@@ -257,6 +286,28 @@ pub fn render(src: &str, ctx: &Ctx) -> Rendered {
                 let t = t.replace("{{tool}}", "");
                 words += count_words(&t);
                 out.push(Event::Text(t.into()));
+            }
+            Event::Text(t) if auto_room > 0 && !in_heading && !in_table && links.is_empty() => {
+                let a = auto.expect("room only with links");
+                words += count_words(&t);
+                let found = a.find(&t, &auto_used, auto_room);
+                let mut at = 0;
+                for f in found {
+                    if f.start > at {
+                        out.push(Event::Text(t[at..f.start].to_owned().into()));
+                    }
+                    out.push(Event::Html(format!("<a href=\"{}\">", escape(a.href(f.target))).into()));
+                    out.push(Event::Text(t[f.start..f.end].to_owned().into()));
+                    out.push(Event::Html("</a>".into()));
+                    auto_used.insert(f.target);
+                    auto_room -= 1;
+                    at = f.end;
+                }
+                if at == 0 {
+                    out.push(Event::Text(t));
+                } else if at < t.len() {
+                    out.push(Event::Text(t[at..].to_owned().into()));
+                }
             }
             e @ (Event::Text(_) | Event::Code(_)) => {
                 if let Event::Text(t) | Event::Code(t) = &e {
@@ -464,7 +515,7 @@ mod tests {
     }
 
     fn md(src: &str, tool: bool) -> Rendered {
-        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com", image_size: &size })
+        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com", image_size: &size, auto_links: None })
     }
 
     #[test]

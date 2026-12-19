@@ -550,6 +550,74 @@ async fn article_author_is_the_sites_person() {
 }
 
 #[tokio::test]
+async fn search_phrases_link_to_their_articles() {
+    let f = fixture(false);
+    seed(&f.st);
+    let keywords = |slug: &str, k: &str| {
+        f.st.db
+            .with(|c| c.execute("UPDATE texts SET keywords = ?2 WHERE lang = 'en' AND article_id = (SELECT id FROM articles WHERE slug = ?1)", rusqlite::params![slug, k]))
+            .unwrap();
+    };
+    keywords("second", "merge two files");
+    keywords("third", "split pages apart");
+    keywords("compress-pdf-for-email", "compress for email");
+    keywords("post", "blog phrase words");
+    keywords("draft-one", "draft phrase here");
+    let mut t = text(
+        "Linker",
+        "## Merge two files first\n\nMerge two files, then split pages apart and compress for email. \
+         Again: split pages apart, `blog phrase words`.\n\n\
+         See email size limits, the draft phrase here and blog phrase words.\n\n\
+         | merge two files | x |\n|---|---|\n| 1 | 2 |\n",
+    );
+    t.keywords = Some("email size limits".into());
+    add(&f.st, "guides", "linker", None, &t, true);
+    keywords("linker", "email size limits");
+    let autolinks = |n: &str| {
+        write(&f.pdf.0, "_site.json", &MANIFEST.replacen("\"logo\": \"/icon.png\",", &format!("\"logo\": \"/icon.png\", \"autoLinks\": {n},"), 1));
+        f.st.pages.clear();
+    };
+    let body = |h: String| h.split("<article>").nth(1).unwrap().split("</article>").next().unwrap().to_owned();
+    let page = || async { body(text_of(get(&f.st, "pdfmx.com", "/guides/linker/").await).await) };
+
+    // off unless the site asks
+    let h = page().await;
+    assert!(!h.contains("<a "), "{h}");
+
+    autolinks("5");
+    let h = page().await;
+    assert!(h.contains("<h2 id=\"merge-two-files-first\">Merge two files first</h2>"), "not in headings: {h}");
+    assert!(h.contains("<a href=\"/guides/second/\">Merge two files</a>, then <a href=\"/guides/third/\">split pages apart</a> and <a href=\"/guides/compress-pdf-for-email/\">compress for email</a>"), "{h}");
+    // another type of article; not in code; once per article; not to its own phrase or a draft
+    assert!(h.contains("<code>blog phrase words</code>") && h.contains("and <a href=\"/blog/post/\">blog phrase words</a>."), "{h}");
+    assert_eq!(h.matches("<a ").count(), 4, "{h}");
+    assert!(h.contains("See email size limits, the draft phrase here"), "{h}");
+
+    // the most a page gets
+    autolinks("1");
+    let h = page().await;
+    assert_eq!(h.matches("<a ").count(), 1, "{h}");
+    assert!(h.contains("<a href=\"/guides/second/\">Merge two files</a>"), "{h}");
+
+    // an article the text links to already gets no second link; a page never links to itself
+    autolinks("true");
+    keywords("linker", "email size limits, compress for email");
+    add(&f.st, "guides", "manual", None, &text("Manual", "Read [the guide](article:second). Then merge two files and split pages apart."), true);
+    let manual = body(text_of(get(&f.st, "pdfmx.com", "/guides/manual/").await).await);
+    assert_eq!(manual.matches("/guides/second/").count(), 1, "{manual}");
+    assert!(manual.contains("<a href=\"/guides/third/\">split pages apart</a>"), "{manual}");
+    let h = page().await;
+    assert!(!h.contains("/guides/compress-pdf-for-email/"), "the page's own phrase: {h}");
+    assert_eq!(h.matches("<a ").count(), 3, "{h}");
+
+    // a setting the server cannot read is none, and the site still answers
+    autolinks("\"many\"");
+    let res = get(&f.st, "pdfmx.com", "/guides/linker/").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!body(text_of(res).await).contains("<a "));
+}
+
+#[tokio::test]
 async fn article_page() {
     let f = fixture(false);
     seed(&f.st);

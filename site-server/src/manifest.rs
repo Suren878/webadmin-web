@@ -52,6 +52,25 @@ pub struct Manifest {
     /// engines about the articles it publishes, edits and takes down (`indexnow.rs`). Public by design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_now_key: Option<String>,
+    /// The most links an article gets from the other articles' search phrases in its text
+    /// (`autoLinks` in the site's `site.config.js`: a number, or `true` for 3; `autolink.rs`).
+    /// 0: none.
+    #[serde(default, deserialize_with = "auto_links", skip_serializing_if = "is_zero")]
+    pub auto_links: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// `autoLinks`: `true` is the default number, a number is kept up to the most there may be;
+/// anything else is none (a site must not stop loading over it).
+fn auto_links<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(true) => crate::autolink::DEFAULT,
+        serde_json::Value::Number(n) => n.as_u64().map_or(0, |n| n.min(crate::autolink::MAX as u64) as usize),
+        _ => 0,
+    })
 }
 
 /// The actions of a site: the events its pages send, which of them make the funnel, and which

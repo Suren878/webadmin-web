@@ -7,6 +7,7 @@
 mod access;
 mod admin;
 mod articles;
+mod autolink;
 mod dates;
 mod db;
 mod imagesize;
