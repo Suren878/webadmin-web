@@ -36,8 +36,10 @@ CREATE TABLE IF NOT EXISTS google (id INTEGER PRIMARY KEY CHECK (id = 1), key TE
 CREATE TABLE IF NOT EXISTS ai (id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL DEFAULT 0, auto INTEGER NOT NULL DEFAULT 0, token BLOB, runner TEXT NOT NULL DEFAULT '', seen INTEGER, engines TEXT NOT NULL DEFAULT '');
 -- Its tasks, one per edit of an article: `state` goes write → review → ready → applied →
 -- kept | reverted (or rejected, failed); `before` and `after` are the texts (JSON), `input` what
--- the model was given, `effect` what followed (JSON), times in unix seconds.
+-- the model was given, `effect` what followed (JSON), times in unix seconds. `kind`: `edit` (an
+-- edit of a page search shows but rarely opens) or `link` (a link from the article to a new one,
+-- `target`). A database from before the links gets `kind` and `target` at start (src/db.rs).
 CREATE TABLE IF NOT EXISTS ai_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, article INTEGER NOT NULL, lang TEXT NOT NULL, path TEXT NOT NULL,
   input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
-  created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT);
+  created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT, kind TEXT NOT NULL DEFAULT 'edit', target INTEGER);
 CREATE INDEX IF NOT EXISTS ai_jobs_by_site ON ai_jobs (server, site, id);

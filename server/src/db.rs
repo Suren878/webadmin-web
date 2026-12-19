@@ -36,6 +36,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        add_columns(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -76,9 +77,38 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Columns added to a table after databases with it were made (`CREATE TABLE IF NOT EXISTS`
+/// leaves an older table as it is): the AI helper's kinds of tasks.
+fn add_columns(c: &Connection) -> rusqlite::Result<()> {
+    let cols: Vec<String> = c.prepare("SELECT name FROM pragma_table_info('ai_jobs')")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|n| n == "kind") {
+        c.execute_batch("ALTER TABLE ai_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'edit'")?;
+    }
+    if !cols.iter().any(|n| n == "target") {
+        c.execute_batch("ALTER TABLE ai_jobs ADD COLUMN target INTEGER")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
+
+    #[test]
+    fn the_helpers_tasks_of_before_the_links_are_edits() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE ai_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, article INTEGER NOT NULL, lang TEXT NOT NULL, path TEXT NOT NULL,
+               input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
+               created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT);
+             INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 7, 'en', '/a/', '{}', '{}', 'kept', 1);",
+        )
+        .unwrap();
+        let db = super::Db::init(c).unwrap();
+        let row: (String, Option<i64>) = db.with(|c| c.query_row("SELECT kind, target FROM ai_jobs", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
+        assert_eq!(row, ("edit".into(), None));
+        db.with(|c| super::add_columns(c)).unwrap();
+    }
 
     #[test]
     fn keys_of_before_the_people_become_admins() {

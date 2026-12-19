@@ -826,6 +826,178 @@ async fn ai_helper_edits_measures_and_takes_back() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "nothing to undo any more");
 }
 
+/// The articles of a stand-in site, by id: `(slug, title, tool, keywords, published, status, body)`.
+type Shelf = Arc<std::sync::Mutex<std::collections::BTreeMap<i64, (String, String, Option<String>, String, String, String, String)>>>;
+
+/// A site server with a shelf of articles: its list, each article, and saving a text.
+async fn shelf_server(shelf: Shelf) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let text = |title: &str, body: &str| json!({ "title": title, "description": "A description long enough for the rules of the site.", "h1": title, "lead": "", "body": body, "faq_items": [] });
+    let (s1, s2, s3) = (shelf.clone(), shelf.clone(), shelf);
+    let app = Router::new()
+        .route("/admin/api/sites", get(|| async { Json(json!({ "sites": [{ "host": "", "manifest": { "id": "demo" } }] })) }))
+        .route(
+            "/admin/api/articles",
+            get(move |RawQuery(q): RawQuery| async move {
+                let q = q.unwrap_or_default();
+                assert!(q.contains("site=demo") && q.contains("status=published"), "{q}");
+                let mut items: Vec<Value> = s1
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, a)| a.5 == "published")
+                    .map(|(id, (slug, title, tool, keywords, published, status, _))| {
+                        json!({ "id": id, "site": "demo", "type": "guide", "slug": slug, "tool": tool, "status": status, "published": published, "title": title, "keywords": keywords,
+                                "langs": { "en": { "state": "published", "url": format!("https://demo.test/guides/{slug}/") } } })
+                    })
+                    .collect();
+                items.sort_by(|a, b| b["published"].as_str().cmp(&a["published"].as_str()));
+                let total = items.len();
+                if !q.contains("page=1") {
+                    items.clear();
+                }
+                Json(json!({ "total": total, "page": 1, "per": 200, "items": items }))
+            }),
+        )
+        .route(
+            "/admin/api/articles/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<i64>| async move {
+                let Some((slug, title, tool, _, published, status, body)) = s2.lock().unwrap().get(&id).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+                Json(json!({ "article": { "id": id, "slug": slug, "tool": tool, "status": status, "published": published }, "texts": { "en": text(&title, &body) } })).into_response()
+            }),
+        )
+        .route(
+            "/admin/api/articles/{id}/texts/en",
+            axum::routing::post(move |axum::extract::Path(id): axum::extract::Path<i64>, Json(v): Json<Value>| async move {
+                if let Some(a) = s3.lock().unwrap().get_mut(&id) {
+                    a.6 = v["text"]["body"].as_str().unwrap().to_owned();
+                }
+                Json(json!({ "ok": true }))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn ai_helper_links_a_new_article_from_the_closest_ones_once() {
+    let st = state();
+    let days_ago = |d: i64| crate::util::rfc3339(crate::util::now_secs() - d * 86_400);
+    let body = |first: &str| format!("## How {{#how}}\n\n{{{{tool}}}}\n\n{first} It takes a few seconds.\n\nThe file never leaves your device.");
+    let a = |slug: &str, title: &str, tool: Option<&str>, keywords: &str, published: String, body: String| (slug.to_owned(), title.to_owned(), tool.map(str::to_owned), keywords.to_owned(), published, "published".to_owned(), body);
+    let shelf: Shelf = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::from([
+        // the new article, out for six days
+        (20, a("email", "Compress a PDF for email", Some("compress"), "compress pdf for email", days_ago(6), body("Make a PDF small enough to mail."))),
+        (21, a("mac", "Compress a PDF for email on a Mac", Some("compress"), "compress pdf for email mac, compress pdf for email", "2026-01-02T00:00:00Z".into(), body("Open the file on your Mac."))),
+        // close, but it links to the new article already
+        (22, a("before-mail", "Compress a PDF before you email it", Some("compress"), "compress pdf email", "2026-01-03T00:00:00Z".into(), body("Mail it [after this](/guides/email/)."))),
+        (23, a("scans", "Email a large scanned PDF", None, "email large pdf, compress pdf for email", "2026-01-04T00:00:00Z".into(), body("Scans are heavy."))),
+        (24, a("files", "Compress PDF files", Some("compress"), "compress pdf", "2026-01-05T00:00:00Z".into(), body("Drop a file."))),
+        (25, a("rotate", "Rotate PDF pages", Some("rotate"), "rotate pdf", "2026-01-06T00:00:00Z".into(), body("Turn the pages."))),
+        // another new article, out a day less; and one out yesterday, not new for links yet
+        (26, a("windows", "Compress a PDF for email on Windows", Some("compress"), "compress pdf for email windows", days_ago(5), body("Open the file in Windows."))),
+        (27, a("outlook", "Compress a PDF for email in Outlook", Some("compress"), "compress pdf for email outlook", days_ago(1), body("Open Outlook."))),
+    ])));
+    let addr = shelf_server(shelf.clone()).await;
+    st.db.with(|c| c.execute("INSERT INTO servers (name, url, key, created) VALUES ('Demo', ?1, ?2, '2026-01-01T00:00:00Z')", rusqlite::params![format!("http://{addr}"), KEY])).unwrap();
+    let last = gsc::today() - 1;
+    st.gsc.store.with(|c| c.execute("INSERT INTO sites (site, property, origin, langs, default_lang, articles, first, last) VALUES ('1/demo', 'sc-domain:demo.test', 'https://demo.test', '[\"en\"]', 'en', '{}', ?1, ?2)", [last - 59, last])).unwrap();
+    let token = json_of(call(&st, Method::POST, "/api/ai/token", None, true).await).await["token"].as_str().unwrap().to_owned();
+    call(&st, Method::POST, "/api/ai", Some(json!({ "enabled": true, "auto": true })), true).await;
+    let runner = |path: &'static str, body: Value| {
+        let (st, token) = (st.clone(), token.clone());
+        async move { json_of(raw(&st, Method::POST, "localhost", path, &[("authorization", &format!("Bearer {token}")), ("content-type", "application/json")], &body.to_string()).await).await }
+    };
+    let jobs = || async { json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await["jobs"].as_array().unwrap().clone() };
+    let body_of = |id: i64| shelf.lock().unwrap()[&id].6.clone();
+    // the model's link into the first sentence of the job's article, and the second reader's yes
+    let link = |find: String, replace: String| {
+        let runner = runner.clone();
+        async move {
+            let task = runner("/api/ai/runner/next", json!({ "engines": ["claude", "codex"] })).await;
+            assert_eq!((&task["kind"], &task["stage"]), (&json!("link"), &json!("write")));
+            let id = task["id"].as_i64().unwrap();
+            let answer = json!({ "hypothesis": "Читателю статьи пригодится новая", "find": find, "replace": replace });
+            let state = runner("/api/ai/runner/done", json!({ "id": id, "stage": "write", "engine": "claude", "output": answer.to_string() })).await["state"].clone();
+            if state == "review" {
+                let task = runner("/api/ai/runner/next", json!({})).await;
+                assert!(task["prompt"].as_str().unwrap().contains("article:"), "{task}");
+                let state = runner("/api/ai/runner/done", json!({ "id": id, "stage": "review", "engine": "codex", "output": "{\"ok\": true, \"problems\": \"\"}" })).await["state"].clone();
+                return (task["prompt"].as_str().unwrap().to_owned(), state);
+            }
+            (task["prompt"].as_str().unwrap().to_owned(), state)
+        }
+    };
+
+    // the oldest new article first, from the article closest to it
+    let id = ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+    let j = &jobs().await[0];
+    assert_eq!((j["id"].as_i64(), &j["kind"], &j["target"]["id"], &j["path"], &j["state"]), (Some(id), &json!("link"), &json!(20), &json!("/guides/mac/"), &json!("write")), "{j}");
+    let task = runner("/api/ai/runner/next", json!({})).await;
+    let prompt = task["prompt"].as_str().unwrap();
+    assert!(prompt.contains("article:email") && prompt.contains("Compress a PDF for email") && prompt.contains("Open the file on your Mac.") && prompt.contains("https://demo.test/guides/mac/"), "{prompt}");
+    // taken back by the runner's next call (a task is held for half an hour): put it back
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET taken = NULL", [])).unwrap();
+    let (review, state) = link("Open the file on your Mac.".into(), "Open the file on your Mac, then [compress it for email](article:email).".into()).await;
+    assert_eq!(state, "applied");
+    assert!(review.contains("<before>\nOpen the file on your Mac. It takes a few seconds.\n</before>") && review.contains("[compress it for email](article:email)"), "{review}");
+    assert!(body_of(21).contains("then [compress it for email](article:email)."));
+    let j = &jobs().await[0];
+    assert_eq!(j["changes"]["link"]["after"], "Open the file on your Mac, then [compress it for email](article:email). It takes a few seconds.");
+
+    // the next closest: the one that links there already is passed over (it fills its place),
+    // and a link that breaks the rules is refused, and not tried again
+    ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+    let j = &jobs().await[0];
+    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(20), &json!("/guides/scans/")), "{j}");
+    let (_, state) = link("Scans are heavy.".into(), "Scans are [heavy](article:email), see [also](https://spam.example/).".into()).await;
+    assert_eq!(state, "rejected");
+    assert!(jobs().await[0]["note"].as_str().unwrap().contains("spam.example"));
+    assert!(!body_of(23).contains("article:"));
+
+    // the new article has its three places (a link, one there already, one refused): now the
+    // next new one. The closest to it is the first new article (older than it), then the Mac
+    // page, which has just had its link: it keeps its place until its round ends, and the one
+    // after it gets the link
+    ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+    let j = &jobs().await[0];
+    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!("/guides/email/")), "{j}");
+    assert_eq!(link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await.1, "applied");
+    ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+    let j = &jobs().await[0];
+    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!("/guides/before-mail/")), "{j}");
+    assert_eq!(link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await.1, "applied");
+    assert!(body_of(22).contains("[after this](/guides/email/)") && body_of(22).contains("[Windows](article:windows)"));
+    // nothing more for now: every place of both is taken or waits
+    let why = ai::plan(&st, 1, "demo").await.unwrap().unwrap_err();
+    assert!(why.contains("заняты"), "{why}");
+    let v = json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await;
+    assert_eq!((&v["totals"]["linksWatched"], &v["totals"]["watched"], &v["totals"]["refused"]), (&json!(3), &json!(0), &json!(1)));
+
+    // four weeks on: the pages that waited are free, and get their link to the second new article
+    // (never a second one to the first); a new article taken down before its link was approved
+    // gets none
+    st.db.with(|c| c.execute("UPDATE ai_jobs SET created = created - 30 * 86400, applied = applied - 30 * 86400, state = CASE state WHEN 'applied' THEN 'kept' ELSE state END", [])).unwrap();
+    call(&st, Method::POST, "/api/ai", Some(json!({ "auto": false })), true).await;
+    let id = ai::plan(&st, 1, "demo").await.unwrap().unwrap();
+    let j = &jobs().await[0];
+    assert_eq!((&j["target"]["id"], &j["path"]), (&json!(26), &json!("/guides/mac/")), "{j}");
+    let (_, state) = link("It takes a few seconds.".into(), "It takes a few seconds, on [Windows](article:windows) too.".into()).await;
+    assert_eq!(state, "ready");
+    shelf.lock().unwrap().get_mut(&26).unwrap().5 = "draft".into();
+    let res = call(&st, Method::POST, &format!("/api/ai/job/{id}/apply"), None, true).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(jobs().await[0]["state"], "rejected");
+    assert!(!body_of(21).contains("article:windows"));
+    assert_eq!(body_of(21).matches("article:email").count(), 1);
+    // and with no new article left, the helper goes back to its edits (none here)
+    let why = ai::plan(&st, 1, "demo").await.unwrap().unwrap_err();
+    assert!(why.contains("нет статей"), "{why}");
+    let v = json_of(call(&st, Method::GET, "/api/ai/jobs/1/demo", None, true).await).await;
+    assert_eq!((&v["rules"]["linksPerArticle"], &v["jobs"].as_array().unwrap().len()), (&json!(3), &5));
+}
+
 #[tokio::test]
 async fn editorial_is_private_bounded_and_site_scoped() {
     let dir = test_dir("editorial");

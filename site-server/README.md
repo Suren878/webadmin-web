@@ -129,7 +129,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `POST /api/e` | a counter beacon from a site's page; always 204 (400 if it is not a counter beacon) |
 | `GET /api/e.js` | the counter's script for the pages (empty with `STATS=off`) |
 | `GET /admin/api/sites` | the sites' manifests and the article counts by type, status and language |
-| `GET /admin/api/articles?site=&type=&status=&lacking=&q=&page=&per=` | the articles, page by page (`per` up to 200). `status`: `draft`, `scheduled` or `published`. `lacking=de`: the German text is missing or stale; `lacking=*`: the same in any language |
+| `GET /admin/api/articles?site=&type=&status=&lacking=&q=&page=&per=` | the articles, page by page (`per` up to 200), the newest first, each with the `title` and `keywords` of its default language's text and its address in each language. `status`: `draft`, `scheduled` or `published`. `lacking=de`: the German text is missing or stale; `lacking=*`: the same in any language |
 | `GET /admin/api/articles/{id}` | an article with all its texts and the states of its languages; a scheduled one has `publish_at` |
 | `POST /admin/api/articles` | a new draft: `{site, type, slug, tool, text: {title, description, h1, lead, body, faq: [{q, a}], keywords}}`; `keywords`: the search phrases, comma-separated, the first the main one (left out: kept as they are) |
 | `POST /admin/api/articles/{id}` | `{slug, tool}`; a change of address always leaves a 301 from the old addresses in every language |

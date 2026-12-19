@@ -469,6 +469,9 @@ pub struct AdminRow {
     #[serde(flatten)]
     pub article: Article,
     pub title: Option<String>,
+    /// The search phrases of the default language's text (the admin's AI helper finds related
+    /// articles by them).
+    pub keywords: Option<String>,
     pub version: Option<i64>,
     pub updated: Option<String>,
 }
@@ -532,14 +535,14 @@ pub fn admin_list(c: &Connection, f: &AdminFilter) -> rusqlite::Result<(i64, Vec
     }
     let total: i64 = c.query_row(&format!("SELECT COUNT(*) {sql}"), params_from_iter(args.iter()), |r| r.get(0))?;
     let mut st = c.prepare(&format!(
-        "SELECT {ARTICLE_COLS}, s.title, s.version, s.updated {sql} \
+        "SELECT {ARTICLE_COLS}, s.title, s.version, s.updated, s.keywords {sql} \
          ORDER BY COALESCE(a.published, a.created) DESC, a.id DESC LIMIT ? OFFSET ?"
     ))?;
     args.push(f.limit.into());
     args.push(f.offset.into());
     let rows = st
         .query_map(params_from_iter(args.iter()), |r| {
-            Ok(AdminRow { article: article_row(r)?, title: r.get(9)?, version: r.get(10)?, updated: r.get(11)? })
+            Ok(AdminRow { article: article_row(r)?, title: r.get(9)?, keywords: r.get(12)?, version: r.get(10)?, updated: r.get(11)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok((total, rows))
