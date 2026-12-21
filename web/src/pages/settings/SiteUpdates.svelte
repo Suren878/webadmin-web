@@ -1,6 +1,7 @@
 <script>
 	import { onMount } from 'svelte';
 	import { api } from '../../lib/api.js';
+	import { app } from '../../lib/state.svelte.js';
 	import { ago, plural } from '../../lib/format.js';
 	import Icon, { I } from '../../components/Icon.svelte';
 
@@ -26,6 +27,8 @@
 			const data = await api('/site-updates', { quiet: true });
 			if (closed || seq !== serial) return;
 			items = data.items;
+			// the bell tells of the same list
+			app.siteUpdates = data.items;
 			error = '';
 		} catch (e) {
 			if (closed || seq !== serial) return;

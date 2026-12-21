@@ -750,10 +750,14 @@ pub async fn changes(State(st): State<Shared>, Path((server, site)): Path<(i64, 
 /// The work that comes back by itself, each kind on its own, so that one slow kind (a site
 /// that takes an hour to walk, Google answering slowly) never holds up the others: Search
 /// Console's new days and indexing every quarter of an hour (new sites once an hour), the SEO
-/// walks due once an hour, the AI helper's round once an hour.
+/// walks due once an hour, the AI helper's round once an hour, the sites' daily look for a new
+/// version (`update::sites::daily`).
 pub fn start(st: Shared) {
     every(st.clone(), "search console: the round", Duration::from_secs(20), Duration::from_secs(15 * 60), |st, tick| async move { sync::round(&st, tick % 4 == 0).await });
     every(st.clone(), "seo: the daily walks", Duration::from_secs(60), Duration::from_secs(3600), |st, _| async move { crate::seo::auto(&st).await });
+    every(st.clone(), "site updates: the daily checks", Duration::from_secs(120), Duration::from_secs(3600), |st, _| async move {
+        let _ = crate::util::blocking(move || crate::update::sites::daily(&st)).await;
+    });
     every(st, "ai: the hourly round", Duration::from_secs(90), Duration::from_secs(3600), |st, _| async move { crate::ai::hourly(&st).await });
 }
 

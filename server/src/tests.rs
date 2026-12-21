@@ -1420,6 +1420,25 @@ async fn site_releases_require_an_admin_and_an_exact_registered_target() {
         assert_eq!(got["action"],action["action"]);
         fs::remove_file(&file).unwrap();
     }
+    // once a day the admin asks for a check by itself: not while one waits, not twice a day,
+    // not when the site's updater checked in the last day
+    let daily = || crate::update::sites::daily(&st);
+    fs::write(&file, "{}").unwrap();
+    assert_eq!(daily(), 0);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(daily(), 1);
+    let got: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!((got["action"].as_str(), got["current"].as_str(), &got["commit"]), (Some("check"), Some(a.as_str()), &Value::Null));
+    assert!(got["by"].as_str().unwrap().starts_with("WebAdmin"));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(daily(), 0);
+    st.db.with(|c| c.execute("INSERT INTO servers (id,name,url,key,created) VALUES (10,'Fresh','https://fresh.example',?1,'2026-01-01')", [KEY])).unwrap();
+    let fresh = json!({"site":"demo","server":10,"serverUrl":"https://fresh.example","repo":"https://github.com/example/demo","branch":"main",
+        "current":a,"checked":crate::util::now_secs() - 3600});
+    fs::write(sites.join("10-demo.status"), fresh.to_string()).unwrap();
+    fs::write(sites.join("10-demo.alive"), "").unwrap();
+    assert_eq!(daily(), 0);
+    assert!(!sites.join("10-demo.request").exists());
     st.db.with(|c| c.execute("UPDATE servers SET url='https://other.example' WHERE id=9",[])).unwrap();
     assert_eq!(send(apply).await.status(),StatusCode::NOT_FOUND);
     fs::remove_dir_all(dir).unwrap();

@@ -1,5 +1,7 @@
 //! Site releases use independent, operator-registered channels. WebAdmin can
 //! request a reviewed revision. No repository URL, shell command or path is accepted.
+//! Once a day the admin asks each site's updater for a check by itself (`daily`), so that a
+//! new version of a site shows in the bell.
 use crate::{
     Shared, auth, servers,
     util::{blocking, db_error, error, json_ok, now_secs, parse},
@@ -14,9 +16,11 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
     time::SystemTime,
 };
 
@@ -106,52 +110,91 @@ fn storage(err: io::Error) -> Response {
     )
 }
 
+/// Every connected site's channel, with its server's address, by the site's id.
+fn channels(st: &Shared) -> Result<Vec<(String, Value)>, Response> {
+    let dir = st.updates.file("sites");
+    let mut items = Vec::new();
+    if !dir.exists() {
+        return Ok(items);
+    }
+    let entries = fs::read_dir(&dir).map_err(storage)?;
+    let addresses = st
+        .db
+        .with(|c| {
+            let mut s = c.prepare("SELECT id,url FROM servers")?;
+            s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+        })
+        .map_err(db_error)?;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some((id, site)) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".status"))
+            .and_then(|n| n.split_once('-'))
+        else {
+            continue;
+        };
+        let Ok(server) = id.parse::<i64>() else {
+            continue;
+        };
+        if id != server.to_string() {
+            continue;
+        }
+        if let Some(url) = addresses.get(&server)
+            && let Some(v) = channel(&dir, server, site, url)
+        {
+            items.push((url.clone(), v))
+        }
+    }
+    items.sort_by_key(|(_, s)| s["site"].as_str().unwrap_or_default().to_owned());
+    Ok(items)
+}
+
 pub async fn list(State(st): State<Shared>) -> Response {
     super::reply(
-        blocking(move || {
-            let dir = st.updates.file("sites");
-            let mut items = Vec::new();
-            if !dir.exists() {
-                return json_ok(&json!({"items":items}));
-            }
-            let entries = match fs::read_dir(&dir) {
-                Ok(d) => d,
-                Err(e) => return storage(e),
-            };
-            let addresses = match st.db.with(|c| {
-                let mut s = c.prepare("SELECT id,url FROM servers")?;
-                s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                    .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
-            }) {
-                Ok(a) => a,
-                Err(e) => return db_error(e),
-            };
-            for e in entries.flatten() {
-                let name = e.file_name();
-                let Some((id, site)) = name
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".status"))
-                    .and_then(|n| n.split_once('-'))
-                else {
-                    continue;
-                };
-                let Ok(server) = id.parse::<i64>() else {
-                    continue;
-                };
-                if id != server.to_string() {
-                    continue;
-                }
-                if let Some(url) = addresses.get(&server)
-                    && let Some(v) = channel(&dir, server, site, url)
-                {
-                    items.push(v)
-                }
-            }
-            items.sort_by_key(|s| s["site"].as_str().unwrap_or_default().to_owned());
-            json_ok(&json!({"items":items}))
+        blocking(move || match channels(&st) {
+            Ok(items) => json_ok(&json!({"items": items.into_iter().map(|(_, v)| v).collect::<Vec<_>>()})),
+            Err(r) => r,
         })
         .await,
     )
+}
+
+/// How long a site's last check holds: after it, the admin asks for a new one.
+const DAY: i64 = 86_400;
+/// When the admin last asked each site's updater for a check by itself (its channel → Unix
+/// seconds), so that an updater that never reports `checked` is not asked every hour.
+static ASKED: Mutex<BTreeMap<PathBuf, i64>> = Mutex::new(BTreeMap::new());
+
+/// Once a day, asks each connected site's updater to look for a new version, as «Проверить
+/// GitHub» does (a check never installs anything), so that one shows in the bell without anyone
+/// asking. A site checked in the last day, busy, or whose updater does not answer is left alone.
+/// The number of checks asked.
+pub fn daily(st: &Shared) -> usize {
+    let Ok(items) = channels(st) else { return 0 };
+    let dir = st.updates.file("sites");
+    let now = now_secs();
+    let mut asked = 0;
+    for (url, v) in items {
+        let (Some(server), Some(site), Some(current)) = (v["server"].as_i64(), v["site"].as_str(), v["current"].as_str()) else {
+            continue;
+        };
+        if v["checked"].as_i64().is_some_and(|t| now - t < DAY) {
+            continue;
+        }
+        let key = dir.join(format!("{server}-{site}"));
+        let mut last = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(&key).is_some_and(|t| now - t < DAY) {
+            continue;
+        }
+        let check = Action { action: "check".into(), current: current.into(), commit: None };
+        if process(&dir, server, site, &url, "WebAdmin, проверка раз в день", check).status().is_success() {
+            last.insert(key, now);
+            asked += 1;
+        }
+    }
+    asked
 }
 
 // Atomic no-replace prevents simultaneous tabs from replacing an approved request.

@@ -51,7 +51,8 @@
 			loadUpdate();
 		}
 	});
-	// the updater looks for a new version once a day: a page left open hears of it within the hour
+	// the updaters (the admin's and the sites') look for a new version once a day: a page left
+	// open hears of it within the hour, in the bell
 	onMount(() => {
 		const every = setInterval(() => app.signedIn && loadUpdate(), 3600_000);
 		return () => clearInterval(every);

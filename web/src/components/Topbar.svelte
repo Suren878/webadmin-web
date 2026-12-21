@@ -5,7 +5,7 @@
 	// For admins, a new version of the admin brings a button that puts it in.
 	import { SECTIONS } from '../lib/sections.js';
 	import { saved } from '../lib/saved.js';
-	import { app, allSites, setTheme, isAdmin, ROLE, untranslated, newAdminVersion, updateChecked, toast } from '../lib/state.svelte.js';
+	import { app, allSites, setTheme, isAdmin, ROLE, untranslated, newAdminVersion, updateChecked, siteReleases, toast } from '../lib/state.svelte.js';
 	import { route, go, query, to } from '../lib/router.svelte.js';
 	import { api } from '../lib/api.js';
 	import { ago, plural, langName } from '../lib/format.js';
@@ -110,6 +110,18 @@
 			out.push({ id: `update:${st.latest?.commit}`, kind: '', icon: I.upload, text: st.release ? `Вышла версия админки ${st.release.tag}` : 'Новая версия админки', sub: st.release ? changes : `${changes} в ${up.repo.branch}`, href: '/settings#updates' });
 		}
 		if (st?.job?.phase === 'failed') out.push({ id: `update-failed:${st.job.id}`, kind: 'danger', icon: I.upload, text: 'Обновление админки не удалось', sub: 'подробности в настройках', href: '/settings#updates' });
+		// a new version of a site in its repository (the settings install it), or its last install,
+		// rollback or check that failed
+		for (const { key, name, item: s, fresh, failed } of siteReleases()) {
+			if (fresh) {
+				const changes = `${s.behind} ${plural(s.behind, 'изменение', 'изменения', 'изменений')} в ${s.branch}`;
+				out.push({ id: `site-update:${key}:${s.latest}`, kind: '', icon: I.upload, text: `Новая версия сайта ${name}`, sub: s.ready ? `${changes} · можно обновить` : s.reason || changes, href: '/settings#site-git' });
+			}
+			if (failed) {
+				const what = { check: 'не удалось проверить новую версию', rollback: 'откат сайта не удался' }[s.job.action] ?? 'обновление сайта не удалось';
+				out.push({ id: `site-update-failed:${key}:${s.job.id}`, kind: s.job.action === 'check' ? 'warn' : 'danger', icon: I.upload, text: `${name}: ${what}`, sub: s.job.detail || 'подробности в настройках', href: '/settings#site-git' });
+			}
+		}
 		for (const s of sites) {
 			const check = app.seo.find((r) => String(r.server) === String(s.serverId) && r.site === s.id);
 			const errors = check?.counts?.error ?? 0;

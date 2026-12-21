@@ -14,6 +14,8 @@ export const app = $state({
 	gsc: /** @type {any} */ (null),
 	/** the admin's own updates from git, for admins (`/api/update`; null: not asked yet) */
 	update: /** @type {any} */ (null),
+	/** the sites' releases from git, for admins (`/api/site-updates`: one per connected site; null: not asked yet) */
+	siteUpdates: /** @type {any[] | null} */ (null),
 	/** visitors on each site now, by site key */
 	live: /** @type {Record<string, number>} */ ({}),
 	sitesError: '',
@@ -79,14 +81,49 @@ export async function loadGsc() {
 	}
 }
 
-/** The admin's updates from git (admins only): the repository, the updater, a new version. */
+/**
+ * The updates from git (admins only): the admin's own (the repository, the updater, a new
+ * version) and each connected site's (`siteUpdates`), which the bell tells of.
+ */
 export async function loadUpdate() {
 	if (!isAdmin()) return;
+	await Promise.all([
+		api('/update', { quiet: true }).then(
+			(v) => (app.update = v),
+			() => {
+				/* not signed in, or an admin from before the updates */
+			}
+		),
+		loadSiteUpdates()
+	]);
+}
+
+/** Each connected site's releases from git (admins only). */
+export async function loadSiteUpdates() {
+	if (!isAdmin()) return;
 	try {
-		app.update = await api('/update', { quiet: true });
+		app.siteUpdates = (await api('/site-updates', { quiet: true })).items ?? [];
 	} catch {
-		/* not signed in, or an admin from before the updates */
+		/* not signed in, or an admin from before the sites' releases */
 	}
+}
+
+/**
+ * What the bell says of the sites' releases: a new version of a site (`fresh`), or its last
+ * install or check that failed (`failed`). `name`: the site's name, or its address.
+ * @returns {{ key: string, name: string, item: any, fresh: boolean, failed: boolean }[]}
+ */
+export function siteReleases(items = app.siteUpdates) {
+	const out = [];
+	for (const s of items ?? []) {
+		const busy = s.pending || s.job?.phase === 'running';
+		const site = allSites().find((x) => String(x.serverId) === String(s.server) && x.id === s.site);
+		const name = site?.name || s.origin?.replace(/^https?:\/\//, '') || s.site;
+		const fresh = !busy && !s.error && s.behind > 0 && !!s.latest && s.latest !== s.current;
+		const failed = !busy && s.job?.phase === 'failed';
+		if (fresh || failed) out.push({ key: `${s.server}/${s.site}`, name, item: s, fresh, failed });
+	}
+	return out;
 }
 
 /** The updater's last check is of the source given now (the address, branch and way to follow it). */

@@ -147,6 +147,8 @@ A release is an annotated tag `vMAJOR.MINOR.PATCH` on a commit of `main`; its me
 
 Admins open **Settings → Сайты из Git** at `/settings#site-git`. Each connected site has its own check, change list, confirmation, history and optional rollback. The **WebAdmin** tab manages the admin application separately. A check never installs a release.
 
+Once a day the admin asks each connected site for a check by itself (the request's `by` is `WebAdmin, проверка раз в день`): not for a site whose `checked` is less than a day old, one with a request waiting or a job running, or one whose updater does not answer. A new version of a site, like one of the admin, then shows in the bell (Уведомления) for admins, and so does a failed install, rollback or check; the bell leads to the site's settings, where it is installed.
+
 The operator registers each site on its host. The site updater owns the repository, branch, read credentials, build rules, backups and health checks. Keep those outside the admin container and outside this repository. An installation without an operator shows an empty list. Use the following file protocol under `UPDATE_DIR/sites/` to connect one.
 
 * For server ID `9` and manifest ID `demo`, atomically publish UTF-8 JSON in `9-demo.status` (up to 128 KiB). Include `server` (number), `site`, `serverUrl` (exact registered server URL), `origin`, `repo` (HTTPS), `branch` and `current` (40-digit Git hash). Update `9-demo.alive` more frequently than every 30 seconds.
