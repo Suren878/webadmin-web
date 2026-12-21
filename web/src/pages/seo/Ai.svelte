@@ -7,7 +7,7 @@
 	import { withGoal, goalOf, actionName } from '../../lib/actions.js';
 	import { num, pct, plural } from '../../lib/format.js';
 	import { shortDate } from '../../lib/seo.js';
-	import { tz } from '../../lib/period.js';
+	import { timeZone } from '../../lib/period.js';
 	import Chart from '../../components/Chart.svelte';
 	import Delta from '../../components/Delta.svelte';
 
@@ -42,7 +42,7 @@
 		const from = Math.floor(start.getTime() / 1000);
 		// the robots are counted by UTC days on the site's server: whole ones of those
 		const utcFrom = (Math.floor(to / 86400) + 1 - days) * 86400;
-		const p = (extra, f = from) => withGoal(new URLSearchParams({ site: site.id, from: String(f), to: String(to), tz: String(tz()), step: 'day', ...extra }), site);
+		const p = (extra, f = from) => withGoal(new URLSearchParams({ site: site.id, from: String(f), to: String(to), ...timeZone(), step: 'day', ...extra }), site);
 		error = '';
 		try {
 			const [a, t, b] = await Promise.all([

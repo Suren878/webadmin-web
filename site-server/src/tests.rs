@@ -1322,6 +1322,20 @@ async fn utm_tags_sort_visits_into_channels() {
     }
     let v = report(st, "parts=totals,sources&channel=ai").await;
     assert_eq!(v["sources"].as_array().unwrap().len(), 2);
+
+    // where the links were: sites, apps (one that says so, one in its own browser), tagged links
+    go("198.51.8.1", json!({ "t": "p", "u": "/", "r": "android-app://org.telegram.messenger/" })).await;
+    let tiktok = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 musical_ly_39.5.0 BytedanceWebview/d8a21c6";
+    assert_eq!(beacon(st, "pdfmx.com", "198.51.9.1", tiktok, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
+    go("198.51.10.1", json!({ "t": "p", "u": "/" })).await;
+    let v = report(st, "parts=via").await;
+    let kind = |k: &str| find(&v["via"], "via", k).clone();
+    let names = |k: &str| kind(k)["places"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!((kind("site")["visits"].as_i64(), kind("app")["visits"].as_i64(), kind("tagged")["visits"].as_i64(), kind("direct")["visits"].as_i64()), (Some(3), Some(2), Some(4), Some(1)));
+    assert_eq!(names("site"), ["google.com", "perplexity.ai"].map(str::to_owned).into());
+    assert_eq!(names("app"), ["TikTok", "Telegram"].map(str::to_owned).into());
+    assert_eq!(kind("tagged")["converted"], 1, "ChatGPT's tagged link, which downloaded");
+    assert_eq!(kind("direct")["places"], json!([]));
 }
 
 /// A source or channel filter is one parameter of the query however many referrers there are
@@ -1725,10 +1739,11 @@ fn bench_report() {
     c.execute_batch(&format!(
         "BEGIN;
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
-         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os) SELECT i, 'pdf', i % 120000, {now} - (i * 8640) % 2592000, {now} - (i * 8640) % 2592000 + 60, 1 + i % 4, i % 3, i % 200,
+         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os, actions) SELECT i, 'pdf', i % 120000, {now} - (i * 8640) % 2592000, {now} - (i * 8640) % 2592000 + 60, 1 + i % 4, i % 3, i % 200,
            '/p' || (i % 40) || '/', 'ru', '/p' || (i % 37) || '/', 'en',
            CASE i % 5 WHEN 0 THEN '' WHEN 1 THEN 'www.google.com' WHEN 2 THEN 'yandex.ru' WHEN 3 THEN 't.me' ELSE 'example' || (i % 50) || '.org' END,
-           '', '', '', CASE i % 4 WHEN 0 THEN 'RU' WHEN 1 THEN 'DE' ELSE 'US' END, CASE i % 3 WHEN 0 THEN 'phone' ELSE 'desktop' END, 'Chrome', 'Windows' FROM n;
+           '', '', '', CASE i % 4 WHEN 0 THEN 'RU' WHEN 1 THEN 'DE' ELSE 'US' END, CASE i % 3 WHEN 0 THEN 'phone' ELSE 'desktop' END, 'Chrome', 'Windows',
+           CASE WHEN i % 3 = 0 THEN 'tool_run' ELSE '' END FROM n;
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
          INSERT INTO hits (id, session, visitor, site, ts, kind, page, lang, name, detail, engaged, scroll)
            SELECT i, 1 + i % 300000, (1 + i % 300000) % 120000, 'pdf', {now} - (i * 2592) % 2592000, CASE WHEN i % 10 = 0 THEN 1 ELSE 0 END,
@@ -1743,6 +1758,9 @@ fn bench_report() {
     q.insert("from".to_owned(), (now - 30 * 86_400).to_string());
     q.insert("to".to_owned(), now.to_string());
     q.insert("tz".to_owned(), "180".to_owned());
+    q.insert("zone".to_owned(), "Europe/Berlin".to_owned());
+    // a third of the visits did it: their target actions are looked up by visit
+    q.insert("goal".to_owned(), "tool_run".to_owned());
     for extra in [None, Some(("page", "/p7/")), Some(("country", "DE")), Some(("source", "Google"))] {
         let mut q = q.clone();
         if let Some((k, v)) = extra {
@@ -1815,6 +1833,69 @@ async fn visitor_numbers_and_target_actions() {
     assert!(!dump.contains("visitor-x"));
     let visits: i64 = c.query_row("SELECT MAX(visits) FROM users", [], |r| r.get(0)).unwrap();
     assert_eq!(visits, 2);
+}
+
+/// A period's target actions are those of its visits (as its conversion is), and its days are
+/// the reader's, also when summer time begins.
+#[tokio::test]
+async fn goals_go_with_their_visits_and_days_with_the_zone() {
+    let f = fixture(true);
+    let st = &f.st;
+    let headers = |ip: &'static str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
+        h.insert("x-forwarded-for", HeaderValue::from_static(ip));
+        h
+    };
+    let take = |ip: &'static str, beacon: &str, at: i64| stats::take_for_test(st, &headers(ip), None, beacon, at);
+    // 2026-03-29 00:00 UTC; Berlin goes to summer time at 01:00 UTC that night
+    let d = 1_774_742_400;
+    // A came at 23:55 and downloaded at 00:10, on another page
+    take("198.51.100.1", r#"{"t":"p","u":"/"}"#, d - 300);
+    take("198.51.100.1", r#"{"t":"e","u":"/guides/","n":"download","d":"x"}"#, d + 600);
+    // B came the next day and downloaded nothing
+    take("198.51.100.2", r#"{"t":"p","u":"/"}"#, d + 3600);
+    // C came on the first page, went on to another, downloaded there
+    take("198.51.100.3", r#"{"t":"p","u":"/"}"#, d + 7200);
+    take("198.51.100.3", r#"{"t":"p","u":"/guides/"}"#, d + 7300);
+    take("198.51.100.3", r#"{"t":"e","u":"/guides/","n":"download","d":"x"}"#, d + 7400);
+    // D came at 22:30 UTC on the 29th: 00:30 on the 30th in Berlin
+    take("198.51.100.4", r#"{"t":"p","u":"/"}"#, d + 86_400 - 5400);
+    st.stats.as_ref().unwrap().flush();
+    let report = |from: i64, to: i64, q: &str| {
+        let st = st.clone();
+        let path = format!("/admin/api/stats?site=pdf&from={from}&to={to}&{q}");
+        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+    };
+    let pair = |t: &Value| (t["goals"].as_i64().unwrap(), t["converted"].as_i64().unwrap());
+
+    // the day A came: A's download counts there, though it was done after midnight
+    let before = report(d - 86_400, d, "tz=0&parts=totals").await;
+    assert_eq!((before["totals"]["visits"].as_i64(), pair(&before["totals"])), (Some(1), (1, 1)));
+    // the next day: one target action of the visit that did it, never more visits with one than
+    // target actions
+    let day = report(d, d + 86_400, "tz=0&parts=totals,series").await;
+    assert_eq!((day["totals"]["visits"].as_i64(), pair(&day["totals"])), (Some(3), (1, 1)));
+    assert_eq!(day["previous"]["goals"], 1, "the day before, compared, the same way");
+    // the visits that saw the first page: their target actions, wherever they were done
+    let page = report(d, d + 86_400, "tz=0&page=/&parts=totals").await;
+    assert_eq!((page["totals"]["visits"].as_i64(), pair(&page["totals"])), (Some(3), (1, 1)));
+    assert!((page["totals"]["pagesPerVisit"].as_f64().unwrap() - 4.0 / 3.0).abs() < 1e-9, "the pages of those visits: {}", page["totals"]);
+
+    // days in Berlin around the change: midnights at 23:00 UTC, then at 22:00 UTC
+    let berlin = report(d - 86_400 - 3600, d + 86_400 + 79_200, "zone=Europe/Berlin&tz=60&step=day&parts=totals,series").await;
+    let points: Vec<(i64, i64)> = berlin["series"].as_array().unwrap().iter().map(|b| (b["t"].as_i64().unwrap(), b["visits"].as_i64().unwrap())).collect();
+    assert_eq!(points, [(d - 86_400 - 3600, 0), (d - 3600, 3), (d + 86_400 - 7200, 1)], "D is the 30th's: {points:?}");
+    // with one offset for all the report (an older admin), D would be the 29th's
+    let fixed = report(d - 86_400 - 3600, d + 86_400 + 82_800, "tz=60&step=day&parts=series").await;
+    assert_eq!(fixed["series"][1]["visits"], 4, "{}", fixed["series"]);
+    // a zone the server does not know: the offset
+    assert_eq!(report(d - 86_400 - 3600, d + 86_400 + 82_800, "zone=Mars/Olympus&tz=60&step=day&parts=series").await["series"][1]["visits"], 4);
+    // the hour summer time skips is not a point of its own
+    let hours = report(d - 3600, d + 7200, "zone=Europe/Berlin&step=hour&parts=series").await;
+    let t: Vec<i64> = hours["series"].as_array().unwrap().iter().map(|b| b["t"].as_i64().unwrap()).collect();
+    assert_eq!(t, [d - 3600, d, d + 3600]);
 }
 
 /// Countries without any setup: the server downloads the month's country database (here from a

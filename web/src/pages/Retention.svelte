@@ -5,7 +5,7 @@
 	// visitors whose browser keeps their random number count (see the site server's README).
 	import { serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
-	import { tz } from '../lib/period.js';
+	import { timeZone } from '../lib/period.js';
 	import { withGoal, goalOf, actionName } from '../lib/actions.js';
 	import { num, pct, plural, CHANNEL } from '../lib/format.js';
 
@@ -46,7 +46,7 @@
 		start.setHours(0, 0, 0, 0);
 		start.setDate(start.getDate() - (period.days - 1));
 		const p = withGoal(
-			new URLSearchParams({ site: site.id, from: String(Math.floor(start.getTime() / 1000)), to: String(Math.floor(now.getTime() / 1000) + 60), tz: String(tz()), parts: 'retention', cohort: by.id }),
+			new URLSearchParams({ site: site.id, from: String(Math.floor(start.getTime() / 1000)), to: String(Math.floor(now.getTime() / 1000) + 60), ...timeZone(), parts: 'retention', cohort: by.id }),
 			site
 		);
 		if (channel) p.set('channel', channel);

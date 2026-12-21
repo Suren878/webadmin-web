@@ -259,6 +259,52 @@ pub fn of_visit(referrer: &str, utm_source: &str, utm_medium: &str) -> Source {
     }
 }
 
+/// Where the link a visit came by was. `site`: on a website (its host); `app`: in an app (an
+/// Android app that says so, by its package, or an app that opens links in its own browser:
+/// Facebook, Telegram…); `tagged`: only the link's `utm_source` tells (a newsletter, an ad, a
+/// post in an app that hides where it was); `direct`: nothing tells (an address typed in, a
+/// bookmark, a messenger or a document that sends no referrer).
+pub struct Place {
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// The place of a visit, by its referrer (as stored), the `utm_source` of its landing address and
+/// its browser (as named by `ua::browser`).
+pub fn place_of(referrer: &str, utm_source: &str, browser: &str) -> Place {
+    let rule = |r: &str| RULES.iter().find(|(p, ..)| matches(r, p)).map(|(_, name, _)| (*name).to_owned());
+    if super::ua::IN_APP.contains(&browser) {
+        return Place { kind: "app", name: browser.to_owned() };
+    }
+    if is_package(referrer) {
+        return Place { kind: "app", name: rule(referrer).unwrap_or_else(|| referrer.to_owned()) };
+    }
+    if !referrer.is_empty() {
+        return Place { kind: "site", name: strip_www(referrer).to_owned() };
+    }
+    let tag = utm_source.trim();
+    if !tag.is_empty() && !matches!(tag, "direct" | "(direct)" | "none" | "(none)") {
+        return Place { kind: "tagged", name: tag.to_owned() };
+    }
+    Place { kind: "direct", name: String::new() }
+}
+
+/// An Android app's package as stored for its referrer (`org.telegram.messenger`), not a site's
+/// host: it begins with a domain's end and does not end in one.
+fn is_package(r: &str) -> bool {
+    // the ends of domains a package begins with, and other common ends of sites' hosts
+    const STARTS: &[&str] = &[
+        "com", "org", "net", "io", "ru", "de", "jp", "cn", "co", "me", "app", "tv", "uk", "fr", "it", "kr", "in", "us", "br", "ua", "by", "kz", "pl", "nl", "es", "tr",
+        "vn", "id", "ch", "se",
+    ];
+    const ENDS: &[&str] = &[
+        "info", "biz", "xyz", "site", "online", "ai", "dev", "edu", "gov", "eu", "ca", "au", "at", "be", "cz", "sk", "hu", "ro", "gr", "pt", "fi", "no", "dk", "il", "tw",
+        "hk", "sg", "mx", "ar", "cl", "th", "my", "ph", "za", "to", "ly", "gl", "cc", "pro", "top", "link", "shop", "news", "blog",
+    ];
+    let (Some((first, _)), Some((_, last))) = (r.split_once('.'), r.rsplit_once('.')) else { return false };
+    STARTS.contains(&first) && !STARTS.contains(&last) && !ENDS.contains(&last)
+}
+
 fn strip_www(host: &str) -> &str {
     for p in ["www.", "m.", "mobile.", "l.", "lm."] {
         if let Some(rest) = host.strip_prefix(p)
@@ -324,6 +370,28 @@ mod tests {
         assert_eq!(c("notgoogle.com"), ("notgoogle.com".into(), "referral"));
         assert_eq!(c("googleusercontent.com"), ("googleusercontent.com".into(), "referral"));
         assert_eq!(c("pdf.google.example.com"), ("pdf.google.example.com".into(), "referral"));
+    }
+
+    #[test]
+    fn places() {
+        let p = |r: &str, u: &str, b: &str| {
+            let x = place_of(r, u, b);
+            (x.kind, x.name)
+        };
+        assert_eq!(p("www.habr.com", "", "Chrome"), ("site", "habr.com".into()));
+        assert_eq!(p("l.facebook.com", "", "Safari"), ("site", "facebook.com".into()));
+        assert_eq!(p("l.facebook.com", "", "Facebook"), ("app", "Facebook".into()), "Facebook's own browser");
+        assert_eq!(p("org.telegram.messenger", "", "Chrome"), ("app", "Telegram".into()));
+        assert_eq!(p("com.google.android.gm", "", "Chrome"), ("app", "Gmail".into()));
+        assert_eq!(p("com.example.reader", "", "Chrome"), ("app", "com.example.reader".into()), "an app the rules do not know");
+        assert_eq!(p("", "", "Telegram"), ("app", "Telegram".into()));
+        assert_eq!(p("", "newsletter", "Chrome"), ("tagged", "newsletter".into()));
+        assert_eq!(p("", "(direct)", "Chrome"), ("direct", String::new()));
+        assert_eq!(p("", "", "Safari"), ("direct", String::new()));
+        // sites whose host begins with a domain's end are sites
+        for host in ["me.com", "in.linkedin.com", "de.wikipedia.org", "app.example.io", "co.uk"] {
+            assert_eq!(p(host, "", "Chrome").0, "site", "{host}");
+        }
     }
 
     #[test]

@@ -41,8 +41,8 @@ pub struct Query {
     pub site: String,
     pub from: i64,
     pub to: i64,
-    /// The reader's offset from UTC in seconds: days and hours are theirs.
-    pub tz: i64,
+    /// The reader's time zone: days and hours are theirs.
+    pub zone: super::zone::Zone,
     pub step: Step,
     pub filters: Filters,
     pub limit: i64,
@@ -61,9 +61,10 @@ pub struct Query {
 }
 
 impl Query {
-    /// From the admin's query string: `site`, `from`, `to` (unix seconds), `tz` (minutes east of
-    /// UTC), `step` (`hour`, `day`, `month`; by default from the length), filters by their names,
-    /// `limit`, `parts` (comma-separated).
+    /// From the admin's query string: `site`, `from`, `to` (unix seconds), `zone` (an IANA name)
+    /// or `tz` (minutes east of UTC, for the whole report; also when the zone is not one the
+    /// server knows), `step` (`hour`, `day`, `month`; by default from the length), filters by
+    /// their names, `limit`, `parts` (comma-separated).
     pub fn parse(q: &BTreeMap<String, String>, now: i64) -> Result<Self, String> {
         let site = q.get("site").cloned().ok_or("site is required")?;
         let num = |k: &str| q.get(k).map(|v| v.parse::<i64>().map_err(|_| format!("{k}: a number")));
@@ -77,6 +78,14 @@ impl Query {
             return Err("prevFrom: the period before must end by from, at most 5 years back".into());
         }
         let tz = num("tz").transpose()?.unwrap_or(0).clamp(-14 * 60, 14 * 60) * 60;
+        // the zone's changes over everything a report reads: the period before, and until now
+        // (the retention report follows its cohorts that far)
+        let zone = q
+            .get("zone")
+            .map(|z| z.trim())
+            .filter(|z| !z.is_empty() && z.len() <= 64)
+            .and_then(|z| super::zone::Zone::named(z, prev_from.unwrap_or(from - (to - from)).min(from), to.max(now)))
+            .unwrap_or_else(|| super::zone::Zone::fixed(tz));
         let step = match q.get("step").map(String::as_str) {
             Some("hour") => Step::Hour,
             Some("day") => Step::Day,
@@ -94,7 +103,7 @@ impl Query {
             site,
             from,
             to,
-            tz,
+            zone,
             step,
             filters: Filters {
                 page: f("page"),
@@ -299,6 +308,24 @@ pub(super) fn converted(actions: &str, goal: &str) -> bool {
     !goal.is_empty() && actions.split(',').any(|a| a == goal)
 }
 
+/// How many times each of `visits` did the target action, whenever in the visit: a visit's
+/// actions count for the period it started in, as its conversion does, so that the target actions
+/// of a period are never fewer than its visits that did one.
+fn goal_events(c: &Connection, site: &str, goal: &str, visits: &[i64]) -> rusqlite::Result<Map<i64, i64>> {
+    let mut out = Map::default();
+    if goal.is_empty() || visits.is_empty() {
+        return Ok(out);
+    }
+    let ids = serde_json::to_string(visits).unwrap_or_else(|_| "[]".into());
+    // CROSS JOIN: the visits first, each looked up by its index (not all the site's hits)
+    let mut q = c.prepare_cached("SELECT h.session FROM json_each(?1) j CROSS JOIN hits h ON h.session = j.value WHERE h.site = ?2 AND h.kind = 1 AND h.name = ?3")?;
+    let mut rows = q.query(rusqlite::params![ids, site, goal])?;
+    while let Some(r) = rows.next()? {
+        *out.entry(r.get(0)?).or_default() += 1;
+    }
+    Ok(out)
+}
+
 /// The totals of a period.
 #[derive(Default)]
 struct Tot {
@@ -307,9 +334,12 @@ struct Tot {
     pageviews: i64,
     bounces: i64,
     engaged: i64,
-    /// target actions done, and visits with at least one
+    /// target actions done in the period's visits (whenever in the visit), and visits with at
+    /// least one: both on the visits that started in the period
     goals: i64,
     converted: i64,
+    /// the page views of the period's visits (pages per visit)
+    visit_views: i64,
     new: i64,
     returning: i64,
 }
@@ -325,6 +355,7 @@ fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
     let mut rows = q.query(params_from_iter(p.iter()))?;
     let mut t = Tot::default();
     let (mut visitors, mut new, mut returning) = (Ids::default(), Ids::default(), Ids::default());
+    let mut doers = Vec::new();
     while let Some(r) = rows.next()? {
         if s.visits_in.as_ref().is_some_and(|only| r.get::<_, i64>(4).is_ok_and(|id| !only.contains(&id))) {
             continue;
@@ -335,8 +366,12 @@ fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
         visitors.insert(visitor);
         t.bounces += i64::from(is_bounce(r.get(1)?, r.get(2)?, e));
         t.engaged += e;
+        t.visit_views += r.get::<_, i64>(1)?;
         let actions = r.get_ref(6)?.as_str().unwrap_or("");
-        t.converted += i64::from(converted(actions, &s.q.goal));
+        if converted(actions, &s.q.goal) {
+            t.converted += 1;
+            doers.push(r.get::<_, i64>(4)?);
+        }
         if funnel {
             f_total.add(funnel_depth(actions, steps), steps.len());
         }
@@ -351,17 +386,15 @@ fn totals(c: &Connection, s: &Scope) -> rusqlite::Result<Json> {
         }
     }
     (t.visitors, t.new, t.returning) = (visitors.len() as i64, new.len() as i64, returning.len() as i64);
-    let (from, p) = s.hits("0, 1, 2");
-    let mut q = c.prepare_cached(&format!("SELECT h.kind, h.name, h.session {from}"))?;
+    t.goals = goal_events(c, &s.q.site, &s.q.goal, &doers)?.values().sum();
+    let (from, p) = s.hits("0, 2");
+    let mut q = c.prepare_cached(&format!("SELECT h.session {from}"))?;
     let mut rows = q.query(params_from_iter(p.iter()))?;
     while let Some(r) = rows.next()? {
-        if s.hits_in.as_ref().is_some_and(|only| r.get::<_, i64>(2).is_ok_and(|id| !only.contains(&id))) {
+        if s.hits_in.as_ref().is_some_and(|only| r.get::<_, i64>(0).is_ok_and(|id| !only.contains(&id))) {
             continue;
         }
-        match r.get::<_, i64>(0)? {
-            1 => t.goals += i64::from(r.get_ref(1)?.as_str().unwrap_or("") == s.q.goal),
-            _ => t.pageviews += 1,
-        }
+        t.pageviews += 1;
     }
     let mut out = totals_json(&t);
     if funnel {
@@ -375,7 +408,7 @@ fn totals_json(t: &Tot) -> Json {
         "visitors": t.visitors, "visits": t.visits, "pageviews": t.pageviews,
         "bounce": rate(t.bounces, t.visits),
         "duration": if t.visits > 0 { (t.engaged as f64 / t.visits as f64).round() as i64 } else { 0 },
-        "pagesPerVisit": rate(t.pageviews, t.visits),
+        "pagesPerVisit": rate(t.visit_views, t.visits),
         "goals": t.goals, "converted": t.converted, "conversion": rate(t.converted, t.visits),
         "newVisitors": t.new, "returningVisitors": t.returning,
     })
@@ -395,7 +428,7 @@ pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 impl Query {
     /// The bucket a time falls in, in the reader's time zone: hours or days since 1970, or `yyyymm`.
     fn bucket_of(&self, t: i64) -> i64 {
-        let local = t + self.tz;
+        let local = self.zone.local(t);
         match self.step {
             Step::Hour => local.div_euclid(3600),
             Step::Day => local.div_euclid(86_400),
@@ -406,12 +439,13 @@ impl Query {
         }
     }
 
+    /// When a bucket begins (unix seconds): the first moment the reader's clock shows its start.
     fn bucket_start(&self, b: i64) -> i64 {
-        match self.step {
-            Step::Hour => b * 3600 - self.tz,
-            Step::Day => b * 86_400 - self.tz,
-            Step::Month => days_from_civil(b / 100, b % 100, 1) * 86_400 - self.tz,
-        }
+        self.zone.moment(match self.step {
+            Step::Hour => b * 3600,
+            Step::Day => b * 86_400,
+            Step::Month => days_from_civil(b / 100, b % 100, 1) * 86_400,
+        })
     }
 
     fn next_bucket(&self, b: i64) -> i64 {
@@ -525,7 +559,7 @@ fn steps_json(map: &Map<String, Steps>, limit: usize) -> Vec<Json> {
 
 /// One pass over the visits that started in the period: totals, chart, entry and exit pages,
 /// sources, campaigns, countries and devices, the funnel.
-fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json>, series: &mut Map<i64, (i64, Ids)>) -> rusqlite::Result<Tot> {
+fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json>, series: &mut Map<i64, Bucket>) -> rusqlite::Result<Tot> {
     let q = s.q;
     let (from, p) = s.sessions();
     let mut stmt = c.prepare_cached(&format!(
@@ -535,12 +569,20 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
     let mut rows = stmt.query(params_from_iter(p.iter()))?;
     let mut t = Tot::default();
     let mut visitors = Ids::default();
+    // the visits that did the target action, with the bucket they started in
+    let mut doers: Map<i64, i64> = Map::default();
     // new, returning, without a number
     let mut kinds: [Agg; 3] = Default::default();
     let (mut entries, mut exits, mut refs): (Map<String, Agg>, Map<String, Agg>, Map<String, Agg>) = Default::default();
     let mut campaigns: Map<(String, String, String), Agg> = Map::default();
     let mut dims: [Map<String, Agg>; 4] = Default::default();
     let breakdowns = q.wants("entries") || q.wants("sources") || q.wants("places") || q.wants("devices");
+    // where the link was: a site, an app, a tagged link, nothing (`kind\tname`); a visit's place
+    // by its referrer, `utm_source` and browser, made once for each
+    let want_via = q.wants("via");
+    let mut via: Map<String, Agg> = Map::default();
+    let mut place_key: Map<String, String> = Map::default();
+    let mut key = String::new();
     // the funnel: in all, by entry page, its language, both, the source, the device
     let funnel = q.wants("funnel");
     let mut f_total = Steps::default();
@@ -595,6 +637,7 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
         t.bounces += i64::from(bounce);
         t.engaged += e;
         t.converted += i64::from(conv);
+        t.visit_views += r.get::<_, i64>(2)?;
         visitors.insert(visitor);
         let kind = match r.get::<_, i64>(16)? {
             1 => 0,
@@ -602,9 +645,27 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
             _ => 2,
         };
         kinds[kind].visit(visitor, bounce, e, conv);
-        let b = series.entry(q.bucket_of(started)).or_default();
-        b.0 += 1;
-        b.1.insert(visitor);
+        if want_via {
+            key.clear();
+            for (k, i) in [7, 8, 13].into_iter().enumerate() {
+                if k > 0 {
+                    key.push('\t');
+                }
+                key.push_str(text(i)?);
+            }
+            if !place_key.contains_key(&key) {
+                let p = sources::place_of(text(7)?, text(8)?, text(13)?);
+                place_key.insert(key.clone(), format!("{}\t{}", p.kind, p.name));
+            }
+            get(&mut via, &place_key[&key]).visit(visitor, bounce, e, conv);
+        }
+        let bucket = q.bucket_of(started);
+        let b = series.entry(bucket).or_default();
+        b.visits += 1;
+        b.visitors.insert(visitor);
+        if conv {
+            doers.insert(r.get(15)?, bucket);
+        }
         if !breakdowns {
             continue;
         }
@@ -688,6 +749,41 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
             out.insert((*part).into(), Json::Array(top(&dims[i], limit).into_iter().map(|(v, a)| a.visit_json(key, &v)).collect()));
         }
     }
+    if want_via {
+        // by kind, each with its places (sites, apps, `utm_source`s), most visits first
+        let mut by_kind: Map<String, (Agg, Map<String, Agg>)> = Map::default();
+        for (k, a) in &via {
+            let (kind, name) = k.split_once('\t').unwrap_or((k, ""));
+            let e = by_kind.entry(kind.to_owned()).or_default();
+            e.0.n += a.n;
+            e.0.visitors.extend(a.visitors.iter().copied());
+            e.0.bounces += a.bounces;
+            e.0.engaged += a.engaged;
+            e.0.converted += a.converted;
+            if !name.is_empty() {
+                let p = get(&mut e.1, name);
+                p.n += a.n;
+                p.visitors.extend(a.visitors.iter().copied());
+                p.bounces += a.bounces;
+                p.engaged += a.engaged;
+                p.converted += a.converted;
+            }
+        }
+        let mut list: Vec<_> = by_kind.into_iter().collect();
+        list.sort_by(|a, b| b.1.0.n.cmp(&a.1.0.n).then_with(|| a.0.cmp(&b.0)));
+        out.insert(
+            "via".into(),
+            Json::Array(
+                list.iter()
+                    .map(|(kind, (a, places))| {
+                        let mut j = a.visit_json("via", kind);
+                        j["places"] = Json::Array(top(places, limit.min(100)).into_iter().map(|(name, p)| p.visit_json("name", &name)).collect());
+                        j
+                    })
+                    .collect(),
+            ),
+        );
+    }
     if q.wants("visitors") {
         let names = ["new", "returning", "unknown"];
         out.insert(
@@ -713,12 +809,27 @@ fn visits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Js
     t.visitors = visitors.len() as i64;
     t.new = kinds[0].visitors.len() as i64;
     t.returning = kinds[1].visitors.len() as i64;
+    let ids: Vec<i64> = doers.keys().copied().collect();
+    for (visit, n) in goal_events(c, &q.site, &q.goal, &ids)? {
+        t.goals += n;
+        if let Some(bucket) = doers.get(&visit) {
+            series.entry(*bucket).or_default().goals += n;
+        }
+    }
     Ok(t)
+}
+
+/// A point of the chart: the visits that started in it and their visitors and target actions.
+#[derive(Default)]
+pub(super) struct Bucket {
+    visits: i64,
+    visitors: Ids,
+    goals: i64,
 }
 
 /// One pass over the page views and events of the period: page views, pages with their
 /// languages, languages, missing pages, events.
-fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json>, series: &mut Map<i64, (i64, i64)>) -> rusqlite::Result<(i64, i64)> {
+fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json>, series: &mut Map<i64, i64>) -> rusqlite::Result<i64> {
     let q = s.q;
     let (from, p) = s.hits("0, 1, 2");
     let mut stmt = c.prepare_cached(&format!("SELECT h.ts, h.kind, h.page, h.lang, h.visitor, h.name, h.detail, h.engaged, h.scroll, h.session {from}"))?;
@@ -727,9 +838,8 @@ fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json
     let mut pages: Map<String, (Agg, Map<String, Agg>)> = Map::default();
     let (mut langs, mut missing): (Map<String, Agg>, Map<String, Agg>) = Default::default();
     let mut events: Map<(String, String), Agg> = Map::default();
-    // target actions by page and language, and in all
+    // target actions by the page and language they were done on, in the period
     let mut goals_at: Map<(String, String), i64> = Map::default();
-    let mut goals = 0i64;
     let breakdowns = q.wants("pages") || q.wants("langs") || q.wants("missing") || q.wants("events");
     while let Some(r) = rows.next()? {
         if s.hits_in.as_ref().is_some_and(|only| r.get::<_, i64>(9).is_ok_and(|id| !only.contains(&id))) {
@@ -737,24 +847,20 @@ fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json
         }
         let ts: i64 = r.get(0)?;
         let kind: i64 = r.get(1)?;
-        let is_goal = kind == 1 && r.get_ref(5)?.as_str().unwrap_or("") == q.goal;
-        if is_goal {
-            goals += 1;
-            series.entry(q.bucket_of(ts)).or_default().1 += 1;
-        }
         if !breakdowns {
             if kind != 1 {
                 pageviews += 1;
-                series.entry(q.bucket_of(ts)).or_default().0 += 1;
+                *series.entry(q.bucket_of(ts)).or_default() += 1;
             }
             continue;
         }
+        let is_goal = kind == 1 && r.get_ref(5)?.as_str().unwrap_or("") == q.goal;
         let visitor: i64 = r.get(4)?;
         let text = |i: usize| -> rusqlite::Result<&str> { Ok(r.get_ref(i)?.as_str().unwrap_or("")) };
         match kind {
             0 => {
                 pageviews += 1;
-                series.entry(q.bucket_of(ts)).or_default().0 += 1;
+                *series.entry(q.bucket_of(ts)).or_default() += 1;
                 let (e, y): (i64, i64) = (r.get(7)?, r.get(8)?);
                 let (page, lang) = (text(2)?, text(3)?);
                 if !pages.contains_key(page) {
@@ -767,7 +873,7 @@ fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json
             }
             2 => {
                 pageviews += 1;
-                series.entry(q.bucket_of(ts)).or_default().0 += 1;
+                *series.entry(q.bucket_of(ts)).or_default() += 1;
                 let a = get(&mut missing, text(2)?);
                 a.view(visitor, 0, 0);
                 a.last = a.last.max(ts);
@@ -833,7 +939,7 @@ fn hits_report(c: &Connection, s: &Scope, out: &mut serde_json::Map<String, Json
             ),
         );
     }
-    Ok((pageviews, goals))
+    Ok(pageviews)
 }
 
 /// Where visits went from page to page: after the page they came on (or that they left from it),
@@ -1021,7 +1127,7 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
         let refs = origins_for(c0, q, pfrom, q.to)?;
         let cur = Scope::new(c0, q, q.from, q.to, refs.as_deref())?;
         let (mut out_v, mut out_h) = (serde_json::Map::new(), serde_json::Map::new());
-        let (mut series_v, mut series_h): (Map<i64, (i64, Ids)>, Map<i64, (i64, i64)>) = Default::default();
+        let (mut series_v, mut series_h): (Map<i64, Bucket>, Map<i64, i64>) = Default::default();
         let (visits, hits, previous, (more, extra)) = std::thread::scope(|t| {
             let v = t.spawn(|| visits_report(&lock(1), &cur, &mut out_v, &mut series_v));
             let h = t.spawn(|| hits_report(&lock(2), &cur, &mut out_h, &mut series_h));
@@ -1047,7 +1153,7 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
             (v.join().expect("visits report"), h.join().expect("page view report"), p, (more, extra))
         });
         let mut tot = visits?;
-        (tot.pageviews, tot.goals) = hits?;
+        tot.pageviews = hits?;
         extra?;
         let mut out = serde_json::Map::new();
         out.insert("site".into(), json!(q.site));
@@ -1056,6 +1162,9 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
         out.insert("step".into(), json!(match q.step { Step::Hour => "hour", Step::Day => "day", Step::Month => "month" }));
         out.insert("geo".into(), json!(stats.geo_kind()));
         out.insert("goal".into(), json!(q.goal));
+        // the target actions of the totals and the chart are those of the period's visits
+        // (an older server counted those done in the period, on the filter's pages)
+        out.insert("goalsBy".into(), json!("visit"));
         out.extend(out_v);
         out.extend(out_h);
         out.extend(more);
@@ -1064,15 +1173,23 @@ pub fn report(stats: &Stats, q: &Query) -> rusqlite::Result<std::sync::Arc<Json>
             out.insert("previous".into(), previous?);
         }
         if q.wants("series") {
-            let mut list = Vec::new();
+            // (t, visitors, visits, page views, target actions)
+            let mut list: Vec<(i64, usize, i64, i64, i64)> = Vec::new();
             let (mut k, last) = (q.bucket_of(q.from), q.bucket_of(q.to - 1));
             while k <= last && list.len() < 5000 {
-                let (visits, visitors) = series_v.get(&k).map_or((0, 0), |b| (b.0, b.1.len()));
-                let (pageviews, goals) = series_h.get(&k).copied().unwrap_or((0, 0));
-                list.push(json!({ "t": q.bucket_start(k), "visitors": visitors, "visits": visits, "pageviews": pageviews, "goals": goals }));
+                let t = q.bucket_start(k);
+                let b = series_v.get(&k);
+                let (visitors, visits, goals) = b.map_or((0, 0, 0), |b| (b.visitors.len(), b.visits, b.goals));
+                let pageviews = series_h.get(&k).copied().unwrap_or(0);
+                match list.last_mut() {
+                    // the hour summer time skips begins when the next one does: one point
+                    Some(p) if p.0 == t => (p.1, p.2, p.3, p.4) = (p.1 + visitors, p.2 + visits, p.3 + pageviews, p.4 + goals),
+                    _ => list.push((t, visitors, visits, pageviews, goals)),
+                }
                 k = q.next_bucket(k);
             }
-            out.insert("series".into(), Json::Array(list));
+            let list = list.into_iter().map(|(t, visitors, visits, pageviews, goals)| json!({ "t": t, "visitors": visitors, "visits": visits, "pageviews": pageviews, "goals": goals }));
+            out.insert("series".into(), Json::Array(list.collect()));
         }
         Ok(Json::Object(out))
     })()?;
@@ -1087,7 +1204,7 @@ mod tests {
 
     #[test]
     fn buckets() {
-        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, tz, step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new(), cohort: super::super::retention::Unit::Day, prev_from: None };
+        let q = |step, tz| Query { site: "x".into(), from: 0, to: 1, zone: crate::stats::zone::Zone::fixed(tz), step, filters: Filters::default(), limit: 10, parts: BTreeSet::new(), goal: "download".into(), steps: Vec::new(), cohort: super::super::retention::Unit::Day, prev_from: None };
         // 2026-12-04 21:30 UTC is 2026-12-05 00:30 in Moscow (+3)
         let t = 1_796_419_800;
         let msk = q(Step::Day, 3 * 3600);

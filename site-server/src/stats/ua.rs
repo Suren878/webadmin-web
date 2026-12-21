@@ -20,8 +20,21 @@ pub fn browser(ua: &str) -> (&'static str, u32) {
         ("UCBrowser/", "UC Browser"),
         ("MiuiBrowser/", "Mi Browser"),
         ("HuaweiBrowser/", "Huawei Browser"),
+        // the browsers of apps, which open a link inside the app (see IN_APP)
         ("FBAV/", "Facebook"),
+        ("FBAN/", "Facebook"),
         ("Instagram ", "Instagram"),
+        ("BytedanceWebview", "TikTok"),
+        ("musical_ly", "TikTok"),
+        ("Telegram-Android/", "Telegram"),
+        ("LinkedInApp", "LinkedIn"),
+        ("Snapchat/", "Snapchat"),
+        ("Pinterest/", "Pinterest"),
+        ("MicroMessenger/", "WeChat"),
+        ("KAKAOTALK", "KakaoTalk"),
+        (" Line/", "LINE"),
+        ("TwitterAndroid", "X"),
+        ("GSA/", "Google App"),
         ("FxiOS/", "Firefox"),
         ("Firefox/", "Firefox"),
         ("CriOS/", "Chrome"),
@@ -42,6 +55,9 @@ pub fn browser(ua: &str) -> (&'static str, u32) {
     }
     ("Other", 0)
 }
+
+/// The apps whose own browser [`browser`] names: a visit in one came by a link in that app.
+pub const IN_APP: &[&str] = &["Facebook", "Instagram", "TikTok", "Telegram", "LinkedIn", "Snapchat", "Pinterest", "WeChat", "KakaoTalk", "LINE", "X", "Google App"];
 
 pub fn os(ua: &str) -> &'static str {
     if ua.contains("Windows") {
@@ -143,6 +159,14 @@ mod tests {
         assert_eq!(browser(EDGE), ("Edge", 141));
         assert_eq!(browser(FIREFOX), ("Firefox", 144));
         assert_eq!(browser("Mozilla/5.0 something else entirely"), ("Other", 0));
+        // apps' own browsers
+        let tiktok = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 musical_ly_39.5.0 JsSdk/2.0 NetType/WIFI Channel/App Store ByteLocale/en Region/US BytedanceWebview/d8a21c6";
+        let telegram = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36 Telegram-Android/11.14.1 (Google Pixel 8; Android 14; SDK 34; HIGH)";
+        let google = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/389.0.809578419 Mobile/15E148 Safari/604.1";
+        let facebook = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/520.0.0.38.101;FBBV/123]";
+        assert_eq!([tiktok, telegram, google, facebook].map(|u| browser(u).0), ["TikTok", "Telegram", "Google App", "Facebook"]);
+        assert!(["TikTok", "Telegram", "Google App", "Facebook"].iter().all(|b| IN_APP.contains(b)));
+        assert!(!IN_APP.contains(&browser(SAFARI_IPHONE).0) && !IN_APP.contains(&browser(CHROME_MAC).0));
         assert_eq!((os(CHROME_MAC), os(SAFARI_IPHONE), os(YANDEX), os(ANDROID), os(FIREFOX)), ("macOS", "iOS", "Windows", "Android", "Linux"));
         assert_eq!(device(SAFARI_IPHONE, 390, true), "phone");
         assert_eq!(device(ANDROID, 412, true), "phone");

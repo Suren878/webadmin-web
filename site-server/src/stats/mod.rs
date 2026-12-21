@@ -24,6 +24,7 @@ pub mod geo;
 mod ip;
 mod query;
 mod retention;
+pub mod zone;
 pub mod sources;
 pub mod ua;
 

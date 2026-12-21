@@ -15,6 +15,7 @@ use rusqlite::{Connection, params_from_iter, types::Value};
 use serde_json::{Value as Json, json};
 
 use super::query::{Ids, Map, Scope, converted, days_from_civil};
+use super::zone::Zone;
 
 /// What a cohort and each step after it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,8 +54,8 @@ impl Unit {
 
     /// The number of the day, week (from Monday) or month a time falls in, in the reader's time
     /// zone; numbers of the same unit follow one another.
-    fn of(self, t: i64, tz: i64) -> i64 {
-        let day = (t + tz).div_euclid(86_400);
+    fn of(self, t: i64, zone: &Zone) -> i64 {
+        let day = zone.local(t).div_euclid(86_400);
         match self {
             Self::Day => day,
             // 1970-01-01 was a Thursday: day -3 is the Monday its week began on
@@ -67,13 +68,13 @@ impl Unit {
     }
 
     /// When a numbered day, week or month begins (unix seconds).
-    fn start(self, n: i64, tz: i64) -> i64 {
+    fn start(self, n: i64, zone: &Zone) -> i64 {
         let day = match self {
             Self::Day => n,
             Self::Week => n * 7 - 3,
             Self::Month => days_from_civil(n.div_euclid(12), n.rem_euclid(12) + 1, 1),
         };
-        day * 86_400 - tz
+        zone.moment(day * 86_400)
     }
 }
 
@@ -104,7 +105,7 @@ fn bin(n: i64) -> usize {
 
 pub fn report(c: &Connection, s: &Scope, unit: Unit, now: i64) -> rusqlite::Result<Json> {
     let q = s.q;
-    let tz = q.tz;
+    let tz = &q.zone;
     // the visits of the period that pass the filters
     let (from, p) = s.sessions();
     let mut stmt = c.prepare_cached(&format!("SELECT s.id, s.visitor, s.started, s.visit_no {from}"))?;
@@ -230,15 +231,22 @@ mod tests {
     fn units() {
         // 2026-12-07 10:00 UTC, a Monday
         let t = 1_796_637_600;
-        let w = Unit::Week.of(t, 0);
-        assert_eq!(Unit::Week.start(w, 0), 1_796_601_600, "Monday 00:00");
-        assert_eq!(Unit::Week.of(t - 11 * 3600, 0), w - 1, "Sunday 23:00 is the week before");
-        assert_eq!(Unit::Week.of(t - 11 * 3600, 3 * 3600), w, "but in Moscow it is Monday 02:00");
-        let m = Unit::Month.of(t, 0);
-        assert_eq!(Unit::Month.start(m, 0), 1_796_083_200, "2026-12-01");
-        assert_eq!(Unit::Month.start(m + 1, 0), 1_798_761_600, "2027-01-01");
-        assert_eq!(Unit::Month.of(1_798_761_600, 0) - m, 1);
-        assert_eq!(Unit::Day.start(Unit::Day.of(t, 0), 0), 1_796_601_600);
+        let utc = Zone::fixed(0);
+        let w = Unit::Week.of(t, &utc);
+        assert_eq!(Unit::Week.start(w, &utc), 1_796_601_600, "Monday 00:00");
+        assert_eq!(Unit::Week.of(t - 11 * 3600, &utc), w - 1, "Sunday 23:00 is the week before");
+        assert_eq!(Unit::Week.of(t - 11 * 3600, &Zone::fixed(3 * 3600)), w, "but in Moscow it is Monday 02:00");
+        let m = Unit::Month.of(t, &utc);
+        assert_eq!(Unit::Month.start(m, &utc), 1_796_083_200, "2026-12-01");
+        assert_eq!(Unit::Month.start(m + 1, &utc), 1_798_761_600, "2027-01-01");
+        assert_eq!(Unit::Month.of(1_798_761_600, &utc) - m, 1);
+        assert_eq!(Unit::Day.start(Unit::Day.of(t, &utc), &utc), 1_796_601_600);
+        // a week of a zone with summer time begins at its own midnight: Monday 2026-03-30 in Berlin
+        // is 2026-03-29 22:00 UTC (summer time since the day before)
+        let berlin = Zone::named("Europe/Berlin", 1_774_000_000, 1_775_000_000).unwrap();
+        let monday = 1_774_821_600;
+        assert_eq!(Unit::Week.start(Unit::Week.of(monday + 3600, &berlin), &berlin), monday);
+        assert_eq!(Unit::Week.of(monday - 60, &berlin), Unit::Week.of(monday, &berlin) - 1, "Sunday 23:59 there");
         assert_eq!(Unit::for_length(7 * 86_400), Unit::Day);
         assert_eq!(Unit::for_length(90 * 86_400), Unit::Week);
         assert_eq!(Unit::for_length(365 * 86_400), Unit::Month);
@@ -289,7 +297,7 @@ mod tests {
             site: "x".into(),
             from: w0,
             to: w0 + 14 * day,
-            tz: 0,
+            zone: Zone::fixed(0),
             step: Step::Day,
             filters: Filters::default(),
             limit: 10,

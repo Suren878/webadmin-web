@@ -13,6 +13,20 @@ export const PERIODS = [
 export const tz = () => -new Date().getTimezoneOffset();
 
 /**
+ * The reader's time zone for a visits report: its name (`Europe/Berlin`), so that days stay
+ * theirs across summer time, and the offset now, which an older site server reads instead.
+ */
+export function timeZone() {
+	let zone = '';
+	try {
+		zone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+	} catch {
+		/* an old browser: the offset only */
+	}
+	return zone ? { tz: String(tz()), zone } : { tz: String(tz()) };
+}
+
+/**
  * The period and the one it is compared with: `prevFrom` is where that one starts (as long as
  * this one); for a period that runs until now, the same hours of the period before — "today
  * until 10:00" against yesterday until 10:00, not against yesterday's last ten hours.

@@ -7,7 +7,7 @@
 	import { onMount } from 'svelte';
 	import { app, allSites, loadSites, loadGsc, loadSeo, isAdmin } from '../lib/state.svelte.js';
 	import { api, serverApi } from '../lib/api.js';
-	import { tz } from '../lib/period.js';
+	import { timeZone } from '../lib/period.js';
 	import { num, pct, plural, country, flag } from '../lib/format.js';
 	import { position, share } from '../lib/seo.js';
 	import Spark from '../components/Spark.svelte';
@@ -63,7 +63,7 @@
 	/** when the 30 days were last asked for: they hardly change in a minute */
 	let monthAt = 0;
 	async function report(s, from, to, step, parts = 'totals,series') {
-		const p = withGoal(new URLSearchParams({ site: s.id, from: String(from), to: String(to), tz: String(tz()), step, parts, limit: '5' }), s);
+		const p = withGoal(new URLSearchParams({ site: s.id, from: String(from), to: String(to), ...timeZone(), step, parts, limit: '5' }), s);
 		return serverApi(s.serverId, `stats?${p}`, { quiet: quietRefresh });
 	}
 

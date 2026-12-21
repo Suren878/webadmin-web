@@ -19,6 +19,7 @@ ring = "0.17"
 maxminddb = "0.33"
 ureq = "3"
 flate2 = "1"
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [profile.release]
 opt-level = "z"

@@ -5,7 +5,7 @@
 	import { onMount } from 'svelte';
 	import { api, serverApi } from '../lib/api.js';
 	import { route, setQuery, query } from '../lib/router.svelte.js';
-	import { PERIODS, range, tz } from '../lib/period.js';
+	import { PERIODS, range, timeZone } from '../lib/period.js';
 	import { num, pct, dur, durShort, plural, country, flag, langName, DEVICE, CHANNEL } from '../lib/format.js';
 	import Chart from '../components/Chart.svelte';
 	import Funnel from './traffic/Funnel.svelte';
@@ -50,7 +50,7 @@
 		ctl?.abort();
 		ctl = new AbortController();
 		const r = range(period);
-		const p = withGoal(new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), tz: String(tz()), step: r.step, limit: String(ROWS) }), site);
+		const p = withGoal(new URLSearchParams({ site: site.id, from: String(r.from), to: String(r.to), ...timeZone(), step: r.step, limit: String(ROWS) }), site);
 		// a period that runs until now is compared with the same hours of the one before
 		if (r.prevFrom != null) p.set('prevFrom', String(r.prevFrom));
 		for (const [k, v] of Object.entries(filters)) p.set(k, v);
@@ -217,6 +217,13 @@
 	const maxOf = (list, k) => Math.max(1, ...list.map((r) => r[k] ?? 0));
 
 	let sourcesTab = $state('channels');
+	/** where the links were (`via`): its name, what it is, what a row inside it is */
+	const VIA = {
+		site: ['С сайтов', 'ссылка на другом сайте', 'Сайт, с которого перешли'],
+		app: ['Из приложений', 'Telegram, Facebook, Gmail…', 'Приложение, из которого перешли'],
+		tagged: ['По ссылкам с меткой', 'адреса нет, есть utm_source', 'utm_source ссылки'],
+		direct: ['Без источника', 'ввели адрес, закладка, мессенджер', '']
+	};
 	let devicesTab = $state('devices');
 	let eventsTab = $state('');
 	const eventNames = $derived([...new Set((data?.events ?? []).map((e) => e.name))]);
@@ -315,8 +322,11 @@
 					{#if k.id === 'visitors' && data.totals.returningVisitors}
 						<span class="k-sub faint" title="Новых {num(data.totals.newVisitors)}, вернулись {num(data.totals.returningVisitors)}">{num(data.totals.returningVisitors)} вернулись</span>
 					{:else if k.id === 'goals'}
-						{#if filters.page || filters.lang}
-							<!-- the actions are counted on the pages of the filter, the conversion is of whole visits -->
+						{#if (filters.page || filters.lang) && data.goalsBy === 'visit'}
+							<!-- the actions and the conversion are both of the visits with the filter's pages -->
+							<span class="k-sub faint" title="Целевые действия и конверсия — визитов, в которых были страницы фильтра; цель могла быть достигнута на любой странице сайта">в визитах с этими страницами · конверсия {pct(data.totals.conversion, 1)}</span>
+						{:else if filters.page || filters.lang}
+							<!-- an older site server: the actions are counted on the pages of the filter, the conversion is of whole visits -->
 							<span class="k-sub faint" title="Целевые действия — только сделанные на страницах фильтра; конверсия — доля визитов с этими страницами, в которых цель достигнута где угодно на сайте">на этих страницах · визитов с целью {pct(data.totals.conversion, 1)}</span>
 						{:else}
 							<span class="k-sub faint">конверсия {pct(data.totals.conversion, 1)}</span>
@@ -430,6 +440,7 @@
 						<button class:on={sourcesTab === 'channels'} onclick={() => (sourcesTab = 'channels')}>Каналы</button>
 						<button class:on={sourcesTab === 'sources'} onclick={() => (sourcesTab = 'sources')}>Источники</button>
 						<button class:on={sourcesTab === 'campaigns'} onclick={() => (sourcesTab = 'campaigns')}>Кампании</button>
+						{#if data.via}<button class:on={sourcesTab === 'via'} onclick={() => (sourcesTab = 'via')} title="Где была ссылка: на сайте, в приложении, в письме с меткой">Сайт или приложение</button>{/if}
 					</div>
 				</div>
 				<div class="panel-body">
@@ -465,6 +476,28 @@
 						{#if (data.sources?.length ?? 0) > LIMIT}
 							<button class="more" onclick={() => (showAll.sources = !showAll.sources)}>{moreText('sources', data.sources.length)}</button>
 						{/if}
+					{:else if sourcesTab === 'via' && data.via}
+						{#each data.via as v (v.via)}
+							{@const key = 'via:' + v.via}
+							{@const toggle = v.places?.length ? () => (open[key] = !open[key]) : undefined}
+							<BarRow frac={v.visitors / maxOf(data.via, 'visitors')} values={[num(v.visitors), pct(v.conversion, 1)]} onclick={toggle} open={!!open[key]} ontoggle={toggle ?? null}>
+								{#snippet label()}
+									<span class="ellipsis">{VIA[v.via]?.[0] ?? v.via}</span>
+									<span class="faint small ellipsis">{VIA[v.via]?.[1] ?? ''}</span>
+								{/snippet}
+								{#snippet children()}
+									{#each v.places as p (p.name)}
+										<BarRow sub frac={p.visits / Math.max(1, v.places[0].visits)} values={[`${num(p.visits)} виз.`, pct(p.conversion, 1)]} title={VIA[v.via]?.[2] ?? ''}>
+											{#snippet label()}<span class="ellipsis">{p.name}</span>{/snippet}
+										</BarRow>
+									{/each}
+								{/snippet}
+							</BarRow>
+						{:else}<div class="empty">Нет данных</div>{/each}
+						<p class="hint small-top">
+							Приложение видно, когда оно само сообщает о себе (приложения на Android) или открывает ссылку в своём браузере (Facebook, Instagram, TikTok, Telegram на Android…).
+							Почта, мессенджеры на iPhone и документы обычно не сообщают ничего — такие переходы попадают в «Без источника», если у ссылки нет метки utm.
+						</p>
 					{:else}
 						{#each data.campaigns ?? [] as c (c.source + c.medium + c.campaign)}
 							<BarRow frac={c.visitors / maxOf(data.campaigns, 'visitors')} values={[num(c.visitors), pct(c.conversion, 1)]} onclick={() => c.campaign && filter('campaign', c.campaign)}>
