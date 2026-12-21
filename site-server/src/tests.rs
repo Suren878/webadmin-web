@@ -300,6 +300,17 @@ fn private_paths() {
 }
 
 #[tokio::test]
+async fn healthy_while_its_databases_answer() {
+    let f = fixture(false);
+    let res = get(&f.st, "pdfmx.com", "/healthz").await;
+    assert_eq!((res.status(), text_of(res).await.as_str()), (StatusCode::OK, "ok"));
+    f.st.db.with(|c| c.execute_batch("ALTER TABLE articles RENAME TO articles_gone")).unwrap();
+    let res = get(&f.st, "pdfmx.com", "/healthz").await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(text_of(res).await.starts_with("articles: "));
+}
+
+#[tokio::test]
 async fn each_host_gets_its_own_site() {
     let f = fixture(false);
     let res = get(&f.st, "pdfmx.com", "/").await;

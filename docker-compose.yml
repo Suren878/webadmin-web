@@ -1,5 +1,5 @@
 # WebAdmin in Docker. ./install.sh <domain> writes .env and starts it; by hand:
-#   .env:  ADMIN_HOST=pdfmx.com  BASE_PATH=/webadmin  (+ the lines of one of the ways below)
+#   .env:  ADMIN_HOST=admin.pdfmx.com  BASE_PATH=/  (+ the lines of one of the ways below)
 #   docker compose up -d --build
 #   docker compose logs webadmin      # the one-time link that makes the first passkey
 #
@@ -10,17 +10,19 @@
 #   - behind a Caddy without Docker:  COMPOSE_FILE=docker-compose.yml:deploy/on-host.yml
 #
 # Updates from the admin's settings («Обновления») need the updater (COMPOSE_PROFILES=updater and
-# WEBADMIN_DIR=<this folder>); install.sh turns it on unless .env has UPDATER=off.
+# WEBADMIN_DIR=<this folder>); install.sh turns it on unless .env has UPDATER=off. UPDATER_REPO
+# is the only repository it takes them from (install.sh puts this folder's origin there).
 name: webadmin
 
 services:
   webadmin:
+    # built here (install.sh), or a release's image the updater took from the registry and named so
     build:
       context: .
-      args:
-        BASE_PATH: ${BASE_PATH:-/webadmin}
     environment:
       ADMIN_HOST: "${ADMIN_HOST:?ADMIN_HOST is not set, run ./install.sh <domain> or put it in .env}"
+      # the path it is under; one image works under any (an .env from before has it)
+      BASE_PATH: ${BASE_PATH:-/webadmin}
       # the commit it was built from and its release (git describe: v1.2.3), shown in the
       # settings (install.sh and the updater set them)
       WEBADMIN_COMMIT: ${WEBADMIN_COMMIT:-}
@@ -46,6 +48,10 @@ services:
       WEBADMIN_DIR: ${WEBADMIN_DIR:-/opt/webadmin}
       BASE_PATH: ${BASE_PATH:-/webadmin}
       UPDATE_DIR: /data/update
+      # the only repository updates come from (install.sh puts the folder's origin here)
+      UPDATER_REPO: ${UPDATER_REPO:-}
+      # where the releases' images are (by default that repository's on ghcr.io); off: build here
+      UPDATER_IMAGE: ${UPDATER_IMAGE:-}
     volumes:
       - webadmin_data:/data
       # the folder at the same path as on the server: Compose finds its files where they are

@@ -22,6 +22,8 @@
 	const repo = $derived(u?.repo ?? null);
 	const st = $derived(u?.state ?? null);
 	const managed = $derived(u?.updater?.managedRepo ?? null);
+	/** the repository fixed on the server (UPDATER_REPO): the page may change how it is followed, not which one */
+	const pinned = $derived(u?.updater?.pinnedRepo ?? '');
 	const needsSource = $derived(!!managed && (repo?.url !== managed.url || repo?.branch !== managed.branch));
 	/** the last check is of the repository given now (it changes when the address does) */
 	const fresh = $derived(updateChecked(u));
@@ -64,7 +66,7 @@
 	onDestroy(() => clearTimeout(timer));
 
 	function edit() {
-		form = { url: repo?.url ?? '', branch: repo?.branch ?? '', track: u?.track ?? 'releases' };
+		form = { url: pinned || repo?.url || '', branch: repo?.branch ?? '', track: u?.track ?? 'releases' };
 		editing = true;
 	}
 
@@ -114,12 +116,14 @@
 
 	/** Why a job failed, in words; `detail` is what the updater saw. */
 	const FAILED = {
+		pinned: 'Обновления этой админки берутся только из репозитория, закреплённого на сервере (UPDATER_REPO в .env), а эта версия не из него.',
 		dirty: 'В папке админки на сервере есть свои изменения — обновлять поверх них обновлятель не стал. Уберите их там (git status покажет какие) и попробуйте снова.',
 		fetch: 'Не удалось скачать репозиторий.',
 		missing: 'В репозитории нет этой версии. Проверьте обновления ещё раз.',
 		checkout: 'Не удалось переключить папку админки на новую версию.',
 		build: 'Сборка не удалась — работает та версия, что была.',
 		health: 'Админка из этой версии не запустилась — обновлятель вернул ту, что работала.',
+		'health-back': 'Админка из этой версии не запустилась, и прежняя после возврата тоже не отвечает — админка может не работать. Смотрите журнал обновлятеля на сервере (docker compose logs updater).',
 		'no-previous': 'Нет прежней версии, к которой можно вернуться.',
 		interrupted: 'Обновление прервалось: обновлятель перезапустили посреди работы. Проверьте версию и запустите снова.'
 	};
@@ -185,17 +189,21 @@
 					</div>
 				</div>
 			{:else if !repo || (editing && !managed)}
-				<form class="form" onsubmit={(e) => { e.preventDefault(); save(form); }}>
-					<p class="muted small">Вставьте ссылку на git-репозиторий админки — свой форк или основной. Админка раз в день проверяет, что в нём нового, и обновляется по кнопке.</p>
+				<form class="form" onsubmit={(e) => { e.preventDefault(); save(pinned ? { ...form, url: pinned } : form); }}>
+					{#if pinned}
+						<p class="muted small">Репозиторий закреплён на сервере (<span class="mono">UPDATER_REPO</span> в .env) — со страницы его не сменить, даже если кто-то завладеет входом в админку. Здесь выбирается только, что считать новой версией.</p>
+					{:else}
+						<p class="muted small">Вставьте ссылку на git-репозиторий админки — свой форк или основной. Админка раз в день проверяет, что в нём нового, и обновляется по кнопке.</p>
+					{/if}
 					<div class="pair">
-						<label class="field grow"><span class="label">Ссылка на репозиторий</span><input class="input" required inputmode="url" placeholder="https://github.com/Suren878/webadmin-web" bind:value={form.url} /></label>
+						<label class="field grow"><span class="label">Ссылка на репозиторий</span>{#if pinned}<input class="input" readonly value={pinned} />{:else}<input class="input" required inputmode="url" placeholder="https://github.com/Suren878/webadmin-web" bind:value={form.url} />{/if}</label>
 						{#if form.track === 'branch'}<label class="field branch"><span class="label">Ветка</span><input class="input mono" placeholder="main" bind:value={form.branch} /></label>{/if}
 					</div>
 					<div class="tracks" role="radiogroup" aria-label="Что считать новой версией">
 						<label class="track"><input type="radio" name="track" value="releases" bind:group={form.track} /><span><b>Релизы</b> <span class="faint">— выпущенные версии (теги v1.2.3). Рекомендуется</span></span></label>
 						<label class="track"><input type="radio" name="track" value="branch" bind:group={form.track} /><span><b>Ветка</b> <span class="faint">— каждый новый коммит, для тех, кто разрабатывает админку</span></span></label>
 					</div>
-					{#if !repo && st?.origin && /^https:\/\//.test(st.origin)}
+					{#if !pinned && !repo && st?.origin && /^https:\/\//.test(st.origin)}
 						<p class="faint small">
 							Админка на сервере скачана из <span class="mono">{st.origin}</span>{st.origin_branch ? ` (${st.origin_branch})` : ''}.
 							<button type="button" class="link" onclick={() => (form = { ...form, url: st.origin, branch: st.origin_branch || '' })}>Подставить</button>
@@ -211,7 +219,7 @@
 					<Icon d={I.link} size={16} />
 					<div class="grow ellipsis">
 						<a class="link ellipsis" href={repo.url} target="_blank" rel="noopener noreferrer">{repo.url.replace(/^https:\/\//, '')}</a>
-						<span class="faint small">{#if releases}релизы{:else}ветка <span class="mono">{repo.branch}</span>{/if}</span>
+						<span class="faint small">{#if releases}релизы{:else}ветка <span class="mono">{repo.branch}</span>{/if}{#if pinned} · закреплён на сервере{/if}</span>
 					</div>
 					{#if !managed}
 						<button class="btn ghost small" disabled={running} onclick={edit}>Изменить</button>

@@ -6,8 +6,14 @@ use rusqlite::Connection;
 
 pub const SCHEMA: &str = include_str!("../schema.sql");
 
+/// The tables of `admin.sqlite` (`dbkeep`): raise `version` with a change of them.
+/// 2: `sessions` (an admin of version 1 works with it: it does not know the table).
+pub const TABLES: crate::dbkeep::Schema = crate::dbkeep::Schema { name: "admin", version: 2, read_by: 1 };
+
 pub struct Db {
     conn: Mutex<Connection>,
+    /// The file (none in memory), for its daily copies.
+    path: Option<std::path::PathBuf>,
 }
 
 impl Db {
@@ -15,14 +21,22 @@ impl Db {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        // a copy before its tables change; never the tables of a newer admin (`dbkeep`)
+        let conn = crate::dbkeep::open(path, &TABLES, true)?;
         // the file holds the servers' API keys: readable by this user only
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        Self::init(conn).map_err(|e| e.to_string())
+        let mut db = Self::init(conn).map_err(|e| e.to_string())?;
+        db.path = Some(path.to_owned());
+        Ok(db)
+    }
+
+    /// Today's copy of the file, unless there is one (`dbkeep::daily`).
+    pub fn daily_copy(&self, keep: usize) -> Result<bool, String> {
+        self.path.as_deref().map_or(Ok(false), |p| crate::dbkeep::daily(p, TABLES.name, keep))
     }
 
     #[cfg(test)]
@@ -37,7 +51,8 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         add_columns(&conn)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        crate::dbkeep::stamp(&conn, &TABLES)?;
+        Ok(Self { conn: Mutex::new(conn), path: None })
     }
 
     /// Blocking: call from `spawn_blocking` (or for short work at start).

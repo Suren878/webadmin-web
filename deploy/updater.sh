@@ -22,6 +22,16 @@
 # new admin does not answer /healthz in two minutes, the folder goes back to the commit it had and
 # the admin is rebuilt from it. Once a day it checks the repository by itself.
 #
+# A release (a commit with a tag vX.Y.Z) is not built here when its image is in the registry: the
+# image .github/workflows/release.yml made of it (ghcr.io/<owner>/<repository>:vX.Y.Z of the
+# repository fixed in UPDATER_REPO, or UPDATER_IMAGE) is taken, when its label says it is of that
+# very commit; anything else is built. UPDATER_IMAGE=off always builds.
+#
+# UPDATER_REPO (in .env; install.sh puts the folder's own origin there) fixes the repository on
+# this server: a request for another one is refused, and an update goes only to a commit of that
+# repository, fetched from it again. The page cannot point the updater elsewhere, even in the
+# hands of someone who got hold of an admin's session. Changing it: .env, then ./install.sh.
+#
 # `updater.sh once` does one round and exits (for tests).
 set -uo pipefail
 
@@ -38,6 +48,22 @@ NAP="${UPDATER_NAP:-3}"
 # the files a version changes that `./install.sh` puts in place (an update here rebuilds the admin only)
 SETUP=(docker-compose.yml install.sh deploy/updater.Dockerfile deploy/behind-site.yml deploy/on-host.yml deploy/Caddyfile)
 export GIT_TERMINAL_PROMPT=0 HOME="${HOME:-/tmp}"
+# an address compared: no trailing slash or .git, any case
+same_repo() { local u="${1%/}"; u="${u%.git}"; printf '%s' "${u%/}" | tr '[:upper:]' '[:lower:]'; }
+PINNED="$(same_repo "${UPDATER_REPO:-}")"
+# whether updates may come from $1
+allowed() { [ -z "$PINNED" ] || [ "$(same_repo "$1")" = "$PINNED" ]; }
+# where the releases' images are: UPDATER_IMAGE, or the registry of the repository fixed on GitHub
+image_of() {
+	case "${UPDATER_IMAGE:-}" in
+	off) return ;;
+	?*) printf '%s' "$UPDATER_IMAGE" ;;
+	*) case "$PINNED" in https://github.com/?*/?*) printf 'ghcr.io/%s' "${PINNED#https://github.com/}" ;; esac ;;
+	esac
+}
+IMAGE="$(image_of)"
+# the name Compose gives the admin's image it builds (the project is `webadmin`)
+LOCAL_IMAGE="${UPDATER_LOCAL_IMAGE:-webadmin-$SERVICE}"
 
 state="$DIR/state.json"
 LOG="$DIR/log.txt"
@@ -75,10 +101,10 @@ own() {
 }
 
 # what the folder has now, and where it came from (a suggestion for the page; a login or token in
-# the remote's address stays out of it)
+# the remote's address stays out of it); the repository fixed here, if it is
 remember_head() {
-	put '.head = ($h | if . then . + {version: (if $v == "" then null else $v end)} else . end) | .origin = $o | .origin_branch = $b' \
-		--argjson h "$(commit_json HEAD)" --arg v "$(version_of HEAD)" \
+	put '.head = ($h | if . then . + {version: (if $v == "" then null else $v end)} else . end) | .origin = $o | .origin_branch = $b | .pinned = (if $p == "" then null else $p end)' \
+		--argjson h "$(commit_json HEAD)" --arg v "$(version_of HEAD)" --arg p "${UPDATER_REPO:-}" \
 		--arg o "$(g remote get-url origin 2>/dev/null | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@#\1#')" \
 		--arg b "$(g symbolic-ref --short -q HEAD)"
 }
@@ -156,7 +182,9 @@ check() {
 	local url="$1" branch="$2" track="$3"
 	put '.url = $u | .branch = $b | .track = $k | .checked = $t | .checking = true' \
 		--arg u "$url" --arg b "$branch" --arg k "$track" --argjson t "$(now)"
-	if [ "$track" = releases ]; then
+	if ! allowed "$url"; then
+		why="updates here come only from $UPDATER_REPO (UPDATER_REPO on the server)"
+	elif [ "$track" = releases ]; then
 		say "check the releases of $url"
 		if fetch_release "$url"; then
 			compare
@@ -179,10 +207,34 @@ check() {
 	say "check failed: $why"
 }
 
-# rebuild and restart the admin from the folder as it is now
+# the image $1 from the registry, when it is of commit $2 (its label says), as the admin's own
+pulled() {
+	local rev
+	if ! timeout 900 docker pull -q "$1" >>"$LOG" 2>&1; then
+		say "no image $1 to take: building here"
+		return 1
+	fi
+	rev="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null)"
+	if [ "$rev" != "$2" ]; then
+		say "the image $1 is of ${rev:-an unknown commit}, not of $2: building here"
+		return 1
+	fi
+	docker tag "$1" "$LOCAL_IMAGE" >>"$LOG" 2>&1
+}
+
+# restart the admin from the folder as it is now: a release from its image, the rest built here
 deploy() {
+	local commit version tag
+	commit="$(g rev-parse HEAD)"
+	version="$(version_of HEAD)"
+	tag="$(g describe --tags --exact-match --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD 2>/dev/null)"
+	if [ -n "$IMAGE" ] && [ -n "$tag" ] && pulled "$IMAGE:$tag" "$commit"; then
+		say "start $(g rev-parse --short HEAD) from the release's image $IMAGE:$tag"
+		(cd "$REPO" && WEBADMIN_COMMIT="$commit" WEBADMIN_VERSION="$version" docker compose up -d --no-build --no-deps "$SERVICE") >>"$LOG" 2>&1
+		return
+	fi
 	say "build $(g rev-parse --short HEAD) and restart $SERVICE"
-	(cd "$REPO" && WEBADMIN_COMMIT="$(g rev-parse HEAD)" WEBADMIN_VERSION="$(version_of HEAD)" docker compose up -d --build --no-deps "$SERVICE") >>"$LOG" 2>&1
+	(cd "$REPO" && WEBADMIN_COMMIT="$commit" WEBADMIN_VERSION="$version" docker compose up -d --build --no-deps "$SERVICE") >>"$LOG" 2>&1
 }
 
 healthy() {
@@ -194,8 +246,8 @@ healthy() {
 	return 1
 }
 
-# the job ends: ok, or one of the reasons the page knows (dirty, fetch, missing, checkout, build,
-# health, no-previous) with what went wrong
+# the job ends: ok, or one of the reasons the page knows (pinned, dirty, fetch, missing, checkout,
+# build, health, health-back, no-previous) with what went wrong
 finish() {
 	local code="$1" detail="${2:-}"
 	# the log first: the page stops asking once the job is over
@@ -218,8 +270,13 @@ update() {
 		put '.job.to = $to' --arg to "$target"
 	fi
 	say "$action: $(g rev-parse --short "$from") → ${target:0:12}"
-	# the commit was fetched by the check that showed it; else fetch now
-	if ! g cat-file -e "$target^{commit}" 2>/dev/null; then
+	if ! allowed "$url"; then
+		finish pinned "$url"
+		return
+	fi
+	# the commit was fetched by the check that showed it; else fetch now. With the repository fixed
+	# here, always: what is in the folder's store may have come from elsewhere before
+	if [ -n "$PINNED" ] && [ "$action" = update ] || ! g cat-file -e "$target^{commit}" 2>/dev/null; then
 		if [ "$track" = releases ]; then fetch_release "$url"; else fetch "$url" "$branch"; fi || {
 			finish fetch "$why"
 			return
@@ -229,6 +286,10 @@ update() {
 		finish missing "$3"
 		return
 	}
+	if [ -n "$PINNED" ] && [ "$action" = update ] && ! g merge-base --is-ancestor "$target" refs/webadmin/latest; then
+		finish pinned "${3:0:12} is not a commit of $UPDATER_REPO"
+		return
+	fi
 	dirty="$(g status --porcelain --untracked-files=no)"
 	if [ -n "$dirty" ]; then
 		finish dirty "$dirty"
@@ -249,8 +310,14 @@ update() {
 		say "the new admin does not answer $HEALTH: back to $(g rev-parse --short "$from")"
 		g reset -q --hard "$from"
 		own
-		deploy
-		finish health
+		# the version before must be up again: else the page (if it opens) and the log say the
+		# admin may be down
+		if deploy && healthy; then
+			finish health
+		else
+			say "the version before does not answer $HEALTH either"
+			finish health-back "the version before did not start again either"
+		fi
 		return
 	fi
 	put '.previous = $f' --arg f "$from"

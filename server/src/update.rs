@@ -121,10 +121,16 @@ impl Updates {
         if Self::managed_repo(&state).is_some() {
             return false;
         }
-        let Some(origin) = state["origin"].as_str() else { return false };
+        let Some(origin) = Self::pinned(&state).or(state["origin"].as_str()) else { return false };
         let branch = state["origin_branch"].as_str().unwrap_or_default();
         let Ok(repo) = checked_repo(&without_login(origin), branch) else { return false };
         self.save_source(&repo, TRACKS[0]).is_ok()
+    }
+
+    /// The repository updates may come from, fixed on the server (`UPDATER_REPO`, which the
+    /// updater refuses to go beyond): the page cannot give another.
+    fn pinned(state: &Value) -> Option<&str> {
+        state["pinned"].as_str().filter(|p| !p.is_empty())
     }
 
     /// A host-managed updater can advertise its allowed repository and branch.
@@ -172,7 +178,7 @@ impl Updates {
             "repo": repo,
             "running": self.commit,
             "version": self.version,
-            "updater": { "alive": alive, "seen": seen, "managedRepo": Self::managed_repo(&state) },
+            "updater": { "alive": alive, "seen": seen, "managedRepo": Self::managed_repo(&state), "pinnedRepo": Self::pinned(&state) },
             "pending": read_json::<Value>(&self.file("request.json")),
             "state": state,
             "log": lines[lines.len().saturating_sub(LOG_LINES)..].join("\n"),
@@ -186,6 +192,9 @@ impl Updates {
         let state = self.state();
         if Self::managed_repo(&state).is_some_and(|source| source != repo) {
             return Err((StatusCode::CONFLICT, "Восстановите источник обновлений WebAdmin в настройках.".into()));
+        }
+        if let Some(pinned) = Self::pinned(&state).filter(|p| !same_repo(p, &repo.url)) {
+            return Err((StatusCode::CONFLICT, pinned_elsewhere(pinned)));
         }
         if let Some(p) = read_json::<Value>(&self.file("request.json")) {
             if now_secs().saturating_sub(p["at"].as_i64().unwrap_or(0)) < STALE {
@@ -205,6 +214,20 @@ impl Updates {
         }
         self.write("request.json", &req).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("не удалось записать запрос обновлятелю в {}: {e}", self.dir.display())))
     }
+}
+
+/// Two addresses of one repository: without a trailing slash or `.git`, in any case (as the
+/// updater compares them).
+fn same_repo(a: &str, b: &str) -> bool {
+    let plain = |u: &str| {
+        let u = u.trim().trim_end_matches('/');
+        u.strip_suffix(".git").unwrap_or(u).trim_end_matches('/').to_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
+fn pinned_elsewhere(pinned: &str) -> String {
+    format!("Обновления этой админки берутся только из {pinned}: так задано на сервере (UPDATER_REPO в .env). Сменить репозиторий можно только там.")
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -319,7 +342,10 @@ pub async fn set_repo(State(st): State<Shared>, Extension(who): Extension<auth::
                     source.url.strip_suffix(".git").unwrap_or(&source.url) == repo.url.strip_suffix(".git").unwrap_or(&repo.url) => (source, "branch"),
                 Some(_) => return Err(error(StatusCode::CONFLICT,
                     "Источник обновлений WebAdmin задан на сервере. Сайты обновляются отдельно.")),
-                None => (repo, asked.unwrap_or(TRACKS[0])),
+                None => match Updates::pinned(&u.state()) {
+                    Some(pinned) if !same_repo(pinned, &repo.url) => return Err(error(StatusCode::CONFLICT, &pinned_elsewhere(pinned))),
+                    _ => (repo, asked.unwrap_or(TRACKS[0])),
+                },
             };
             let changed = u.repo().as_ref() != Some(&repo) || u.track() != track;
             u.save_source(&repo, track).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось сохранить в {}: {e}", u.dir.display())))?;
@@ -369,6 +395,10 @@ pub async fn act(State(st): State<Shared>, Extension(who): Extension<auth::Who>,
         },
         _ => return error(StatusCode::NOT_FOUND, "нет такого действия"),
     };
+    // putting a version in runs its code on the server: the passkey confirms it
+    if action != "check" && !who.fresh {
+        return auth::confirm_needed();
+    }
     let by = name_of(&st, &who).await;
     reply(
         blocking(move || {

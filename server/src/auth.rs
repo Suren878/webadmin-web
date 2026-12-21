@@ -3,7 +3,14 @@
 //! admin, makes their passkey with a one-time link the server prints at start while there is no
 //! key (`/webadmin/#setup=…`); an admin invites the others with a link of their own
 //! (`#invite=…`, `people.rs`), as an admin or a manager. A browser that signed in gets a session
-//! cookie for 30 days, kept in memory: after a restart one signs in again.
+//! cookie for 30 days, held in memory and kept in the database (`sessions`, only the SHA-256 of
+//! the cookie): a restart, an update of the admin, signs nobody out.
+//!
+//! A weighty action — what could hand the server, its keys or the admin to someone else: the
+//! source of updates and putting one in, the site servers, the people and their keys, the Google
+//! account, the AI runner's key — needs the passkey to have been used in the last ten minutes:
+//! at sign-in, or by confirming (`/api/auth/confirm`). A script that got into a signed-in page
+//! (another page of the same domain) cannot do one without the person touching their key.
 
 use std::{
     collections::HashMap,
@@ -45,6 +52,8 @@ const CHALLENGE_WAIT: Duration = Duration::from_secs(300);
 /// The signed part of a challenge: 16 random bytes, its end (seconds), its kind.
 const CHALLENGE_PART: usize = 25;
 const MAX_SESSIONS: usize = 200;
+/// How long after the passkey was last used a weighty action goes through.
+const FRESH: Duration = Duration::from_secs(10 * 60);
 /// The passkey user handle of the first admin (and of the keys made before there were people).
 const FIRST_HANDLE: &[u8] = b"admin";
 
@@ -57,12 +66,31 @@ pub struct Who {
     pub person: i64,
     /// An admin (servers, Google, people) or a manager.
     pub admin: bool,
+    /// The passkey was used in the last ten minutes: weighty actions go through.
+    pub fresh: bool,
 }
 
 struct Session {
     /// Removing the key or the person ends the session; a new role applies at once.
     who: Who,
     until: Instant,
+    /// When the passkey was last used (at sign-in, or confirming an action), if lately enough to
+    /// matter: a session brought back after a restart may have none.
+    confirmed: Option<Instant>,
+}
+
+impl Session {
+    fn fresh(&self) -> bool {
+        self.confirmed.is_some_and(|c| c.elapsed() < FRESH)
+    }
+}
+
+/// What a challenge is for: it cannot be used for another.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    SignIn = 0,
+    Make = 1,
+    Confirm = 2,
 }
 
 pub struct Auth {
@@ -72,6 +100,8 @@ pub struct Auth {
     base: String,
     /// SHA-256 of the cookie value → session.
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    /// The database the sessions are kept in (`keep_in`); none in tests.
+    store: Mutex<Option<Connection>>,
     /// Challenges are signed with this key (of this run) and carry their kind and end: nothing
     /// is kept for one given out, so no number of strangers asking for challenges can push out
     /// the one a person is signing (a list of them could be flooded).
@@ -91,6 +121,7 @@ impl Auth {
             host,
             base: String::new(),
             sessions: Mutex::new(HashMap::new()),
+            store: Mutex::new(None),
             challenge_key: hmac::Key::generate(hmac::HMAC_SHA256, &rng).expect("system random"),
             spent: Mutex::new(HashMap::new()),
             setup: Mutex::new(None),
@@ -102,6 +133,50 @@ impl Auth {
     pub fn under(mut self, base: &str) -> Self {
         self.base = base.to_owned();
         self
+    }
+
+    /// Sessions kept in the admin's database (its table `sessions`), on a connection of their own:
+    /// the open ones come back, with the role their person has now; those of a key or a person
+    /// removed meanwhile do not.
+    pub fn keep_in(self, path: &std::path::Path) -> Result<Self, String> {
+        let c = Connection::open(path).map_err(|e| e.to_string())?;
+        let now = now_secs();
+        let rows = (|| -> rusqlite::Result<Vec<(Vec<u8>, Who, i64, i64)>> {
+            c.busy_timeout(Duration::from_secs(5))?;
+            c.execute("DELETE FROM sessions WHERE until <= ?1 OR key NOT IN (SELECT id FROM keys)", [now])?;
+            let mut q = c.prepare(
+                "SELECT s.hash, s.key, s.person, p.role, s.until, s.confirmed FROM sessions s
+                   JOIN keys k ON k.id = s.key AND k.owner = s.person JOIN people p ON p.id = s.person",
+            )?;
+            q.query_map([], |r| {
+                let who = Who { key: r.get(1)?, person: r.get(2)?, admin: r.get::<_, String>(3)? == "admin", fresh: false };
+                Ok((r.get(0)?, who, r.get(4)?, r.get(5)?))
+            })?
+            .collect()
+        })()
+        .map_err(|e| e.to_string())?;
+        {
+            let at = Instant::now();
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            for (hash, who, until, confirmed) in rows {
+                let Ok(hash) = <[u8; 32]>::try_from(hash) else { continue };
+                let ago = Duration::from_secs(now.saturating_sub(confirmed).max(0) as u64);
+                let confirmed = (ago < FRESH).then(|| at.checked_sub(ago)).flatten();
+                sessions.insert(hash, Session { who, until: at + Duration::from_secs(until.saturating_sub(now).max(0) as u64), confirmed });
+            }
+        }
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+        Ok(self)
+    }
+
+    /// A change of the sessions, in the database too (when they are kept there). A failure is
+    /// logged: the session still works until a restart.
+    fn keep(&self, sql: &str, args: impl rusqlite::Params) {
+        if let Some(c) = self.store.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && let Err(e) = c.execute(sql, args)
+        {
+            eprintln!("admin sessions: cannot save a change: {e}");
+        }
     }
 
     /// The path the admin is served under, or empty.
@@ -157,37 +232,60 @@ impl Auth {
     pub fn who(&self, headers: &HeaderMap) -> Option<Who> {
         let hash = self.session_of(headers).map(hash)?;
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.get(&hash).filter(|s| s.until > Instant::now()).map(|s| s.who.clone())
+        sessions.get(&hash).filter(|s| s.until > Instant::now()).map(|s| Who { fresh: s.fresh(), ..s.who.clone() })
+    }
+
+    /// The person of this browser's session has just used their passkey.
+    fn confirm(&self, headers: &HeaderMap) {
+        let Some(hash) = self.session_of(headers).map(hash) else { return };
+        if let Some(s) = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&hash) {
+            s.confirmed = Some(Instant::now());
+        }
+        self.keep("UPDATE sessions SET confirmed = ?2 WHERE hash = ?1", params![hash.as_slice(), now_secs()]);
     }
 
     /// A new session; returns the cookie value.
     fn start(&self, who: Who) -> String {
         let token = self.token(32);
         let now = Instant::now();
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain(|_, s| s.until > now);
-        if sessions.len() >= MAX_SESSIONS
-            && let Some(oldest) = sessions.iter().min_by_key(|(_, s)| s.until).map(|(k, _)| *k)
-        {
-            sessions.remove(&oldest);
+        let (secs, days) = (now_secs(), SESSION_DAYS * 86_400);
+        let (oldest, key, person) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.retain(|_, s| s.until > now);
+            let oldest = (sessions.len() >= MAX_SESSIONS).then(|| sessions.iter().min_by_key(|(_, s)| s.until).map(|(k, _)| *k)).flatten();
+            if let Some(o) = &oldest {
+                sessions.remove(o);
+            }
+            let (key, person) = (who.key.clone(), who.person);
+            sessions.insert(hash(&token), Session { who, until: now + Duration::from_secs(days), confirmed: Some(now) });
+            (oldest, key, person)
+        };
+        self.keep("DELETE FROM sessions WHERE until <= ?1", [secs]);
+        if let Some(o) = oldest {
+            self.keep("DELETE FROM sessions WHERE hash = ?1", [o.as_slice()]);
         }
-        let until = now + Duration::from_secs(SESSION_DAYS * 86_400);
-        sessions.insert(hash(&token), Session { who, until });
+        self.keep(
+            "INSERT OR REPLACE INTO sessions (hash, key, person, until, confirmed) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![hash(&token).as_slice(), key, person, secs + days as i64, secs],
+        );
         token
     }
 
     fn end(&self, headers: &HeaderMap) {
         let Some(h) = self.session_of(headers).map(hash) else { return };
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
+        self.keep("DELETE FROM sessions WHERE hash = ?1", [h.as_slice()]);
     }
 
     fn end_key(&self, key: &str) {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.who.key != key);
+        self.keep("DELETE FROM sessions WHERE key = ?1", [key]);
     }
 
     /// The person is gone: their sessions end.
     pub fn end_person(&self, person: i64) {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| s.who.person != person);
+        self.keep("DELETE FROM sessions WHERE person = ?1", [person]);
     }
 
     /// The person's new role, in their open sessions too.
@@ -199,13 +297,12 @@ impl Auth {
         }
     }
 
-    /// A challenge: 16 random bytes, when it ends, whether it is for making a key, and the
-    /// signature of the three.
-    fn new_challenge(&self, making: bool) -> String {
+    /// A challenge: 16 random bytes, when it ends, what it is for, and the signature of the three.
+    fn new_challenge(&self, kind: Kind) -> String {
         let mut part = [0u8; CHALLENGE_PART];
         self.rng.fill(&mut part[..16]).expect("system random");
         part[16..24].copy_from_slice(&(now_secs() + CHALLENGE_WAIT.as_secs() as i64).to_be_bytes());
-        part[24] = u8::from(making);
+        part[24] = kind as u8;
         let mut ch = part.to_vec();
         ch.extend_from_slice(hmac::sign(&self.challenge_key, &part).as_ref());
         URL_SAFE_NO_PAD.encode(ch)
@@ -213,13 +310,13 @@ impl Auth {
 
     /// The challenge a browser signed: ours, fresh, of this kind and not used yet. Its random
     /// part and end, for `spend_challenge` once the key has checked out.
-    fn check_challenge(&self, ch: &str, making: bool) -> Option<([u8; 16], i64)> {
+    fn check_challenge(&self, ch: &str, kind: Kind) -> Option<([u8; 16], i64)> {
         let raw = URL_SAFE_NO_PAD.decode(ch).ok()?;
         let (part, tag) = raw.split_at_checked(CHALLENGE_PART)?;
         hmac::verify(&self.challenge_key, part, tag).ok()?;
         let until = i64::from_be_bytes(part[16..24].try_into().ok()?);
         let id: [u8; 16] = part[..16].try_into().ok()?;
-        let fresh = until >= now_secs() && part[24] == u8::from(making);
+        let fresh = until >= now_secs() && part[24] == kind as u8;
         (fresh && !self.spent.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)).then_some((id, until))
     }
 
@@ -250,7 +347,15 @@ impl Auth {
 
     #[cfg(test)]
     pub fn test_session_as(&self, person: i64, admin: bool) -> String {
-        self.start(Who { key: format!("test-key-{person}"), person, admin })
+        self.start(Who { key: format!("test-key-{person}"), person, admin, fresh: true })
+    }
+
+    /// Every session as if its passkey was last used `ago`.
+    #[cfg(test)]
+    pub fn test_age(&self, ago: Duration) {
+        for s in self.sessions.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            s.confirmed = Instant::now().checked_sub(ago);
+        }
     }
 }
 
@@ -392,7 +497,7 @@ pub async fn sign_in_options(State(st): State<Shared>, headers: HeaderMap) -> Re
         Ok(x) => x,
         Err(r) => return r,
     };
-    json_ok(&json!({ "challenge": auth.new_challenge(false), "rpId": rp, "timeout": CHALLENGE_WAIT.as_millis() as u64 }))
+    json_ok(&json!({ "challenge": auth.new_challenge(Kind::SignIn), "rpId": rp, "timeout": CHALLENGE_WAIT.as_millis() as u64 }))
 }
 
 #[derive(Deserialize)]
@@ -415,7 +520,7 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         let input: SignInIn = parse(&body)?;
         let (cd, ad, sig) = (b64(&input.client_data_json)?, b64(&input.authenticator_data)?, b64(&input.signature)?);
         let ch = passkey::challenge_of(&cd).unwrap_or_default();
-        let Some(spend) = auth.check_challenge(&ch, false) else {
+        let Some(spend) = auth.check_challenge(&ch, Kind::SignIn) else {
             return Err(error(StatusCode::BAD_REQUEST, "вход устарел: попробуйте ещё раз"));
         };
         Ok((input, cd, ad, sig, ch, spend))
@@ -443,8 +548,76 @@ pub async fn sign_in(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
     let (st2, id) = (st.clone(), input.id.clone());
     let _ = blocking(move || st2.db.with(|c| c.execute("UPDATE keys SET used = ?2 WHERE id = ?1", params![id, now_rfc3339()])))
         .await;
-    let token = auth.start(Who { key: input.id, person, admin: role == "admin" });
+    let token = auth.start(Who { key: input.id, person, admin: role == "admin", fresh: true });
     with_cookies(json_ok(&json!({ "ok": true })), &auth.session_cookie(&headers, Some(&token)))
+}
+
+/// The answer to a weighty action when the passkey was not used in the last ten minutes: the
+/// page asks for it (`/api/auth/confirm`) and sends the action again.
+pub fn confirm_needed() -> Response {
+    use axum::response::IntoResponse;
+    let body = json!({ "error": "Это действие нужно подтвердить ключом входа", "confirm": true });
+    crate::util::private((StatusCode::FORBIDDEN, axum::Json(body)).into_response())
+}
+
+/// `POST /api/auth/confirm-options`: a challenge for confirming a weighty action, with the keys
+/// of the person signed in.
+pub async fn confirm_options(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let (auth, rp, _) = match begin(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some(who) = auth.who(&headers) else { return error(StatusCode::UNAUTHORIZED, "нужно войти") };
+    let (st2, rp2) = (st.clone(), rp.clone());
+    let keys = match blocking(move || st2.db.with(|c| key_ids(c, &rp2, who.person))).await {
+        Ok(Ok(k)) => k,
+        Ok(Err(e)) => return db_error(e),
+        Err(r) => return r,
+    };
+    json_ok(&json!({ "challenge": auth.new_challenge(Kind::Confirm), "rpId": rp, "timeout": CHALLENGE_WAIT.as_millis() as u64, "allow": keys }))
+}
+
+/// `POST /api/auth/confirm`: the challenge signed by a key of the person signed in; their
+/// weighty actions go through for the next ten minutes.
+pub async fn confirm(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let (auth, rp, origin) = match begin(&st, &headers).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let Some(who) = auth.who(&headers) else { return error(StatusCode::UNAUTHORIZED, "нужно войти") };
+    let checked = (|| -> Result<(SignInIn, Vec<u8>, Vec<u8>, Vec<u8>, String, ([u8; 16], i64)), Response> {
+        let input: SignInIn = parse(&body)?;
+        let (cd, ad, sig) = (b64(&input.client_data_json)?, b64(&input.authenticator_data)?, b64(&input.signature)?);
+        let ch = passkey::challenge_of(&cd).unwrap_or_default();
+        let Some(spend) = auth.check_challenge(&ch, Kind::Confirm) else {
+            return Err(error(StatusCode::BAD_REQUEST, "подтверждение устарело: попробуйте ещё раз"));
+        };
+        Ok((input, cd, ad, sig, ch, spend))
+    })();
+    let (input, cd, ad, sig, ch, spend) = match checked {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let (st2, id, rp2) = (st.clone(), input.id.clone(), rp.clone());
+    let key = match blocking(move || st2.db.with(|c| public_key(c, &id, &rp2))).await {
+        Ok(Ok(k)) => k,
+        Ok(Err(e)) => return db_error(e),
+        Err(r) => return r,
+    };
+    let Some((key, _, _)) = key.filter(|(_, person, _)| *person == who.person) else {
+        return error(StatusCode::UNAUTHORIZED, "это не ваш ключ: подтвердите своим");
+    };
+    if let Err(e) = passkey::check_sign_in(&cd, &ad, &sig, &key, &ch, &Place { rp_id: &rp, origin: &origin }) {
+        eprintln!("admin confirmation refused: {e}");
+        return error(StatusCode::UNAUTHORIZED, "ключ не подошёл");
+    }
+    if !auth.spend_challenge(spend) {
+        return error(StatusCode::BAD_REQUEST, "подтверждение устарело: попробуйте ещё раз");
+    }
+    auth.confirm(&headers);
+    let (st2, id) = (st.clone(), input.id.clone());
+    let _ = blocking(move || st2.db.with(|c| c.execute("UPDATE keys SET used = ?2 WHERE id = ?1", params![id, now_rfc3339()]))).await;
+    json_ok(&json!({ "ok": true }))
 }
 
 /// `POST /admin/logout`
@@ -504,8 +677,10 @@ async fn may_make(st: &Shared, headers: &HeaderMap, input: &MakeIn) -> Result<Fo
             Err(r) => Err(r),
         };
     }
+    // a key for oneself is a way in for good: the passkey confirms it
     match st.auth.who(headers) {
-        Some(w) => Ok(For::Me(w.person)),
+        Some(w) if w.fresh => Ok(For::Me(w.person)),
+        Some(_) => Err(confirm_needed()),
         None => Err(error(StatusCode::UNAUTHORIZED, "сначала войдите")),
     }
 }
@@ -569,7 +744,7 @@ pub async fn new_key_options(State(st): State<Shared>, headers: HeaderMap, body:
         Err(r) => return r,
     };
     json_ok(&json!({
-        "challenge": auth.new_challenge(true),
+        "challenge": auth.new_challenge(Kind::Make),
         "rp": { "id": rp, "name": "WebAdmin" },
         "user": { "id": URL_SAFE_NO_PAD.encode(handle), "name": name, "displayName": name },
         "timeout": CHALLENGE_WAIT.as_millis() as u64,
@@ -614,7 +789,7 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
         Err(r) => return r,
     };
     let ch = passkey::challenge_of(&cd).unwrap_or_default();
-    let Some(spend) = auth.check_challenge(&ch, true) else {
+    let Some(spend) = auth.check_challenge(&ch, Kind::Make) else {
         return error(StatusCode::BAD_REQUEST, "создание ключа устарело: попробуйте ещё раз");
     };
     let key = match passkey::check_new_key(&cd, &ad, &spki, input.alg, &raw_id, &ch, &Place { rp_id: &rp, origin: &origin }) {
@@ -679,7 +854,7 @@ pub async fn new_key(State(st): State<Shared>, headers: HeaderMap, body: Bytes) 
     if !input.make.setup.is_empty() {
         auth.close_setup();
     }
-    let token = auth.start(Who { key: id, person, admin: role == "admin" });
+    let token = auth.start(Who { key: id, person, admin: role == "admin", fresh: true });
     with_cookies(json_ok(&json!({ "ok": true, "name": name })), &auth.session_cookie(&headers, Some(&token)))
 }
 
@@ -789,29 +964,30 @@ mod tests {
     #[test]
     fn challenges_cannot_be_flooded_forged_or_used_twice() {
         let auth = Auth::new(None);
-        let mine = auth.new_challenge(false);
+        let mine = auth.new_challenge(Kind::SignIn);
         // strangers asking for any number of challenges do not push out the one being signed
         for _ in 0..5_000 {
-            auth.new_challenge(false);
+            auth.new_challenge(Kind::SignIn);
         }
-        let spend = auth.check_challenge(&mine, false).expect("still good");
+        let spend = auth.check_challenge(&mine, Kind::SignIn).expect("still good");
         // of its kind only, and ours only
-        assert!(auth.check_challenge(&mine, true).is_none());
-        assert!(Auth::new(None).check_challenge(&mine, false).is_none());
+        assert!(auth.check_challenge(&mine, Kind::Make).is_none());
+        assert!(auth.check_challenge(&mine, Kind::Confirm).is_none());
+        assert!(Auth::new(None).check_challenge(&mine, Kind::SignIn).is_none());
         let mut forged = URL_SAFE_NO_PAD.decode(&mine).unwrap();
-        forged[24] = 1;
-        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(&forged), true).is_none());
-        assert!(auth.check_challenge("", false).is_none() && auth.check_challenge("not base64!", false).is_none());
+        forged[24] = Kind::Confirm as u8;
+        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(&forged), Kind::Confirm).is_none());
+        assert!(auth.check_challenge("", Kind::SignIn).is_none() && auth.check_challenge("not base64!", Kind::SignIn).is_none());
         // once a key has signed it, it is used up
         assert!(auth.spend_challenge(spend));
         assert!(!auth.spend_challenge(spend));
-        assert!(auth.check_challenge(&mine, false).is_none());
+        assert!(auth.check_challenge(&mine, Kind::SignIn).is_none());
         // and one that has ended is refused
         let mut old = [0u8; CHALLENGE_PART];
         old[16..24].copy_from_slice(&(now_secs() - 1).to_be_bytes());
         let mut ch = old.to_vec();
         ch.extend_from_slice(hmac::sign(&auth.challenge_key, &old).as_ref());
-        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(ch), false).is_none());
+        assert!(auth.check_challenge(&URL_SAFE_NO_PAD.encode(ch), Kind::SignIn).is_none());
     }
 
     #[test]

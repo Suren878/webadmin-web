@@ -73,8 +73,13 @@ pub fn today() -> i64 {
 
 // ---------------------------------------------------------------- the store
 
+/// The tables of `search.sqlite` (`dbkeep`): raise `version` with a change of them.
+pub const TABLES: crate::dbkeep::Schema = crate::dbkeep::Schema { name: "search", version: 1, read_by: 1 };
+
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The file (none in memory), for its daily copies.
+    path: Option<std::path::PathBuf>,
     /// for reports, so that they neither wait for a load nor hold it up (WAL lets both be); a
     /// few, so that one long report (a year of a big site) does not hold up the others
     read: Vec<Mutex<Connection>>,
@@ -89,13 +94,15 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        // a copy before its tables change; never the tables of a newer admin (`dbkeep`)
+        let conn = crate::dbkeep::open(path, &TABLES, true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         let mut store = Self::init(conn).map_err(|e| e.to_string())?;
+        store.path = Some(path.to_owned());
         for _ in 0..READERS {
             let read = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| e.to_string())?;
             read.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
@@ -116,11 +123,17 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         // columns added after the first release
         let _ = conn.execute("ALTER TABLE sites ADD COLUMN final INTEGER", []);
-        Ok(Self { conn: Mutex::new(conn), read: Vec::new(), next_read: Default::default() })
+        crate::dbkeep::stamp(&conn, &TABLES)?;
+        Ok(Self { conn: Mutex::new(conn), path: None, read: Vec::new(), next_read: Default::default() })
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> rusqlite::Result<R> {
         f(&mut lock(&self.conn))
+    }
+
+    /// Today's copy of the file, unless there is one (`dbkeep::daily`).
+    pub fn daily_copy(&self, keep: usize) -> Result<bool, String> {
+        self.path.as_deref().map_or(Ok(false), |p| crate::dbkeep::daily(p, TABLES.name, keep))
     }
 
     /// Reading only (reports): on a connection of their own where there are some, a free one
@@ -751,14 +764,27 @@ pub async fn changes(State(st): State<Shared>, Path((server, site)): Path<(i64, 
 /// that takes an hour to walk, Google answering slowly) never holds up the others: Search
 /// Console's new days and indexing every quarter of an hour (new sites once an hour), the SEO
 /// walks due once an hour, the AI helper's round once an hour, the sites' daily look for a new
-/// version (`update::sites::daily`).
+/// version (`update::sites::daily`), the daily copies of the admin's files (`dbkeep`).
 pub fn start(st: Shared) {
     every(st.clone(), "search console: the round", Duration::from_secs(20), Duration::from_secs(15 * 60), |st, tick| async move { sync::round(&st, tick % 4 == 0).await });
     every(st.clone(), "seo: the daily walks", Duration::from_secs(60), Duration::from_secs(3600), |st, _| async move { crate::seo::auto(&st).await });
     every(st.clone(), "site updates: the daily checks", Duration::from_secs(120), Duration::from_secs(3600), |st, _| async move {
         let _ = crate::util::blocking(move || crate::update::sites::daily(&st)).await;
     });
+    every(st.clone(), "backups: the daily copies", Duration::from_secs(300), Duration::from_secs(3600), |st, _| async move {
+        let _ = crate::util::blocking(move || backups(&st)).await;
+    });
     every(st, "ai: the hourly round", Duration::from_secs(90), Duration::from_secs(3600), |st, _| async move { crate::ai::hourly(&st).await });
+}
+
+/// Today's copies of the admin's files (`BACKUP_KEEP` of them kept, 7 by default; 0: none).
+fn backups(st: &Shared) {
+    let keep = crate::dbkeep::keep("BACKUP_KEEP", 7);
+    for (name, made) in [("admin.sqlite", st.db.daily_copy(keep)), ("search.sqlite", st.gsc.store.daily_copy(keep))] {
+        if let Err(e) = made {
+            eprintln!("backups: cannot copy {name}: {e}");
+        }
+    }
 }
 
 /// Runs `job` after `first`, then `pause` after each run ends (its runs never overlap); each run

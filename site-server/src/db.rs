@@ -11,6 +11,9 @@ use crate::dates::now_rfc3339;
 
 pub const SCHEMA: &str = include_str!("../schema.sql");
 
+/// The tables of `sites.sqlite` (`dbkeep`): raise `version` with a change of them.
+pub const TABLES: crate::dbkeep::Schema = crate::dbkeep::Schema { name: "sites", version: 1, read_by: 1 };
+
 pub struct Db {
     conn: Mutex<Connection>,
 }
@@ -20,7 +23,9 @@ impl Db {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        // a copy before its tables change; never the tables of a newer server (`dbkeep`); a copy
+        // that cannot be made does not keep the sites down
+        let conn = crate::dbkeep::open(path, &TABLES, false)?;
         Self::init(conn).map_err(|e| e.to_string())
     }
 
@@ -31,6 +36,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        crate::dbkeep::stamp(&conn, &TABLES)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 

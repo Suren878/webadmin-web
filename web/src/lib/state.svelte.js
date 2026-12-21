@@ -22,6 +22,8 @@ export const app = $state({
 	toast: /** @type {{ text: string, kind: string } | null} */ (null),
 	/** requests in flight (the loading bar) */
 	busy: 0,
+	/** a weighty action waits for the passkey (`ConfirmKey.svelte`): how to let it go on or stop it */
+	confirming: /** @type {{ resolve: () => void, reject: () => void } | null} */ (null),
 	/** the settings dialog: null closed, else its tab ('' — the last one opened; 'servers', 'google', 'people', 'ai', 'updates', 'keys') */
 	settings: /** @type {string | null} */ (null),
 	/** the open page's own name, for the breadcrumbs (an article's title) */

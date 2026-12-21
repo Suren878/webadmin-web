@@ -9,9 +9,11 @@
 mod ai;
 mod auth;
 mod db;
+mod dbkeep;
 mod editorial;
 mod gsc;
 mod marks;
+mod page;
 mod passkey;
 mod people;
 mod proxy;
@@ -34,13 +36,10 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, any, get, post},
 };
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    set_header::SetResponseHeaderLayer,
-};
+use tower_http::set_header::SetResponseHeaderLayer;
 
 pub struct AppState {
     pub db: db::Db,
@@ -143,7 +142,7 @@ fn reset_keys(cfg: &Config) -> i32 {
         db.with(|c| {
             let tx = c.transaction()?;
             let n = tx.execute("DELETE FROM keys", [])?;
-            tx.execute_batch("DELETE FROM invites; DELETE FROM people;")?;
+            tx.execute_batch("DELETE FROM invites; DELETE FROM people; DELETE FROM sessions;")?;
             tx.commit()?;
             Ok(n)
         })
@@ -182,9 +181,10 @@ pub fn http_client() -> reqwest::Client {
 async fn run(cfg: Config) -> Result<(), String> {
     let db = db::Db::open(&cfg.db_path).map_err(|e| format!("cannot open database {}: {e}", cfg.db_path.display()))?;
     let search = gsc::Store::open(&cfg.search_path).map_err(|e| format!("cannot open database {}: {e}", cfg.search_path.display()))?;
+    let auth = auth::Auth::new(cfg.admin_host.clone()).under(&cfg.base).keep_in(&cfg.db_path).map_err(|e| format!("cannot read the sessions in {}: {e}", cfg.db_path.display()))?;
     let state: Shared = Arc::new(AppState {
         db,
-        auth: auth::Auth::new(cfg.admin_host.clone()).under(&cfg.base),
+        auth,
         http: http_client(),
         seo: seo::Runs::default(),
         gsc: gsc::Gsc::new(search, gsc::google::API),
@@ -220,7 +220,9 @@ async fn run(cfg: Config) -> Result<(), String> {
         cfg.web_dir.display(),
         match std::fs::read_to_string(cfg.web_dir.join("index.html")) {
             Err(_) => " (not built yet: npm run build in web/)".to_owned(),
-            // the page's own addresses are fixed when it is built
+            // built without a fixed path, the page takes BASE_PATH now (`page.rs`); built for one
+            // path, it works under that one only
+            Ok(page) if page.contains(page::PLACEHOLDER) => String::new(),
             Ok(page) if !page.contains(&format!("\"{base}/assets/")) => {
                 format!(" (built for another BASE_PATH: BASE_PATH={} npm run build in web/)", if base.is_empty() { "\"\"" } else { base })
             }
@@ -272,15 +274,42 @@ fn admin(m: MethodRouter<Shared>) -> MethodRouter<Shared> {
     }))
 }
 
+/// `GET /healthz`: `ok` when the admin's databases answer within five seconds (the updater waits
+/// for it after an update); 503 and the reason otherwise.
+async fn healthz(axum::extract::State(st): axum::extract::State<Shared>) -> Response {
+    let check = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        st.db.with(|c| c.query_row("SELECT count(*) FROM people", [], |r| r.get::<_, i64>(0))).map_err(|e| format!("admin.sqlite: {e}"))?;
+        st.gsc.store.read(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))).map_err(|e| format!("search.sqlite: {e}"))?;
+        Ok(())
+    });
+    match tokio::time::timeout(Duration::from_secs(5), check).await {
+        Ok(Ok(Ok(()))) => "ok".into_response(),
+        Ok(Ok(Err(e))) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+        Ok(Err(_)) => (StatusCode::SERVICE_UNAVAILABLE, "the check failed").into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "the database does not answer in 5 seconds").into_response(),
+    }
+}
+
+/// A weighty action (it could hand the server, its keys or the admin to someone else): the
+/// passkey must have been used in the last ten minutes, else the page asks for it (`auth.rs`).
+fn fresh(m: MethodRouter<Shared>) -> MethodRouter<Shared> {
+    m.route_layer(middleware::from_fn(|req: Request, next: Next| async move {
+        match req.extensions().get::<auth::Who>() {
+            Some(w) if w.fresh => next.run(req).await,
+            _ => auth::confirm_needed(),
+        }
+    }))
+}
+
 pub fn router(state: Shared) -> Router {
     let private = Router::new()
         .route("/api/keys", get(auth::keys))
-        .route("/api/keys/{id}", post(auth::update_key).delete(auth::remove_key))
-        .route("/api/people", admin(get(people::list).post(people::add)))
-        .route("/api/people/{id}", admin(post(people::update).delete(people::remove)))
-        .route("/api/people/{id}/invite", admin(post(people::reinvite).delete(people::cancel_invite)))
-        .route("/api/servers", get(servers::list).merge(admin(post(servers::add))))
-        .route("/api/servers/{id}", admin(post(servers::update).delete(servers::remove)))
+        .route("/api/keys/{id}", post(auth::update_key).merge(fresh(axum::routing::delete(auth::remove_key))))
+        .route("/api/people", admin(get(people::list).merge(fresh(post(people::add)))))
+        .route("/api/people/{id}", admin(fresh(post(people::update).delete(people::remove))))
+        .route("/api/people/{id}/invite", admin(fresh(post(people::reinvite)).delete(people::cancel_invite)))
+        .route("/api/servers", get(servers::list).merge(admin(fresh(post(servers::add)))))
+        .route("/api/servers/{id}", admin(fresh(post(servers::update).delete(servers::remove))))
         .route("/api/sites", get(servers::sites))
         .route("/api/marks/{server}/{site}", get(marks::list).post(marks::add))
         .route("/api/marks/note/{id}", axum::routing::delete(marks::remove))
@@ -288,8 +317,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/seo", get(seo::summary))
         .route("/api/seo/{server}/{site}", get(seo::get_report))
         .route("/api/seo/{server}/{site}/run", post(seo::run))
-        .route("/api/ai", get(ai::status).merge(admin(post(ai::update))))
-        .route("/api/ai/token", admin(post(ai::new_token)))
+        .route("/api/ai", get(ai::status).merge(admin(fresh(post(ai::update)))))
+        .route("/api/ai/token", admin(fresh(post(ai::new_token))))
         .route("/api/ai/check", admin(post(ai::check)))
         .route("/api/ai/jobs/{server}/{site}", get(ai::jobs))
         .route("/api/ai/plan/{server}/{site}", admin(post(ai::plan_now)))
@@ -297,14 +326,14 @@ pub fn router(state: Shared) -> Router {
         .route("/api/site-updates", admin(get(update::sites::list)))
         .route("/api/site-updates/{server}/{site}", admin(post(update::sites::act)))
         .route("/api/update", admin(get(update::status)))
-        .route("/api/update/repo", admin(post(update::set_repo).delete(update::forget_repo)))
+        .route("/api/update/repo", admin(fresh(post(update::set_repo).delete(update::forget_repo))))
         .route("/api/update/{act}", admin(post(update::act)))
         .route("/api/gsc", get(gsc::status))
         .route("/api/editorial/{server}/{site}", get(editorial::show).merge(admin(post(editorial::edit))))
         .route("/api/editorial/{server}/{site}/publications", admin(get(publications::show).post(publications::edit)))
         .route("/api/editorial/{server}/{site}/keywords", admin(post(editorial::import_metrics)))
         .route("/api/editorial/{server}/{site}/draft/{id}", admin(get(editorial::draft)))
-        .route("/api/gsc/account", admin(post(gsc::connect).delete(gsc::disconnect)))
+        .route("/api/gsc/account", admin(fresh(post(gsc::connect).delete(gsc::disconnect))))
         .route("/api/gsc/{server}/{site}", get(gsc::report).merge(admin(post(gsc::set_property))))
         .route("/api/gsc/{server}/{site}/sync", post(gsc::sync_now))
         .route("/api/gsc/{server}/{site}/opportunities", get(gsc::opportunities))
@@ -313,10 +342,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/gsc/{server}/{site}/changes", get(gsc::changes))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), signed_in));
-    let web = ServeDir::new(&state.web_dir).append_index_html_on_directories(true).precompressed_br().precompressed_gzip();
-    let index = ServeFile::new(state.web_dir.join("index.html"));
+    let page = page::Page::load(&state.web_dir, state.auth.base());
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/api/auth/state", get(auth::state))
         .route("/api/auth/options", post(auth::sign_in_options))
         .route("/api/auth/sign-in", post(auth::sign_in))
@@ -324,13 +352,15 @@ pub fn router(state: Shared) -> Router {
         .route("/api/auth/new", post(auth::new_key))
         .route("/api/auth/invite", post(auth::invite_info))
         .route("/api/auth/logout", post(auth::logout))
+        .route("/api/auth/confirm-options", post(auth::confirm_options))
+        .route("/api/auth/confirm", post(auth::confirm))
         // the AI helper's runner, with its own key
         .route("/api/ai/runner/next", post(ai::next))
         .route("/api/ai/runner/done", post(ai::done))
         .merge(private)
         .route("/api/{*rest}", any(|| async { util::error(StatusCode::NOT_FOUND, "нет такого адреса") }))
         // the page: built files, and index.html for every address of the page's own router
-        .fallback_service(web.fallback(index))
+        .fallback(move |req: Request| page.clone().serve(req))
         .with_state(state)
         .layer(middleware::from_fn(cache_rules))
         .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))

@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # WebAdmin on this server, in one go:
 #
-#   ./install.sh pdfmx.com             the admin at https://pdfmx.com/webadmin/
-#   BASE_PATH=/ ./install.sh admin.example.com    at the root of a domain of its own
+#   ./install.sh admin.pdfmx.com                   the admin at https://admin.pdfmx.com/
+#   BASE_PATH=/webadmin ./install.sh pdfmx.com     under a path of a site's own domain
+#
+# A domain of its own is safer: on a site's domain the admin shares the site's origin, so a script
+# on the site's pages could act in the admin for whoever is signed in there (weighty actions ask
+# for the passkey again, the rest does not). The script refuses the root of a site's domain, and
+# warns about a path on it.
 #
 # It looks at what answers HTTPS here (a site's Caddy in Docker, a Caddy on the server, or
 # nothing), writes .env, builds and starts the container and prints the one-time link that makes
 # the first passkey. Run it again after `git pull` to update: the data stays in its volume.
 # It also starts the updater, which lets an admin update the admin from git in its settings
-# («Обновления»); UPDATER=off ./install.sh (or UPDATER=off in .env) leaves it out.
+# («Обновления»); UPDATER=off ./install.sh (or UPDATER=off in .env) leaves it out. Updates come
+# only from the repository this folder was cloned from (UPDATER_REPO in .env; another one:
+# UPDATER_REPO=https://github.com/you/fork ./install.sh): the page cannot change it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -29,12 +36,15 @@ configured_base="$(was BASE_PATH)"
 configured_updater="$(was UPDATER)"
 domain="${1:-$configured_host}"
 if [ -z "$domain" ] && [ -t 0 ]; then
-	read -rp "The domain the admin will be on (for example pdfmx.com): " domain
+	read -rp "The domain the admin will be on (for example admin.pdfmx.com): " domain
 fi
 domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
-[ -n "$domain" ] || die "give a domain: ./install.sh pdfmx.com"
+[ -n "$domain" ] || die "give a domain: ./install.sh admin.pdfmx.com"
 base="${BASE_PATH:-$configured_base}"
-base="${base:-/webadmin}"
+# a new installation: the root of its domain; one from before keeps the path it had
+if [ -z "$base" ]; then
+	[ -n "$configured_host" ] && base=/webadmin || base=/
+fi
 base="/$(printf '%s' "$base" | sed -E 's#^/+##; s#/+$##')"
 [ "$base" = "/" ] && shown="" || shown="$base"
 
@@ -50,6 +60,18 @@ configure_proxy() {
 
 	if [ -z "$site_caddy" ] && [ -z "$own_caddy" ] && command -v ss >/dev/null 2>&1 && ss -ltnH 'sport = :443' 2>/dev/null | grep -q .; then
 		host_proxy="yes"
+	fi
+
+	# a site's domain: its Caddy has a block for it
+	local proxy_file=""
+	if [ -n "$site_caddy" ]; then
+		proxy_file="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' "$site_caddy")"
+	elif [ -n "$host_proxy" ]; then
+		proxy_file=/etc/caddy/Caddyfile
+	fi
+	if [ -n "$proxy_file" ] && grep -qE "(^|[ ,])${domain//./\\.}([ ,{:]|$)" "$proxy_file" 2>/dev/null; then
+		[ "$base" = / ] && die "$domain is a site's domain here ($proxy_file): give the admin a domain of its own, ./install.sh admin.$domain (point it at this server first), or a path on this one, BASE_PATH=/webadmin ./install.sh $domain"
+		say "Note: https://$domain$shown/ shares its origin with the site $domain. A script on the site's pages could act in the admin for whoever is signed in there; weighty actions ask for the passkey again, the rest does not. A domain of its own is safer: ./install.sh admin.$domain"
 	fi
 
 	{
@@ -99,6 +121,17 @@ profiles="$(was COMPOSE_PROFILES | tr ',' '\n' | grep -vx -e updater -e '' | pas
 [ "$updater" = on ] && profiles="${profiles:+$profiles,}updater"
 put_env UPDATER "$updater"
 put_env WEBADMIN_DIR "$PWD"
+# the only repository updates come from: given, kept from before, or the folder's own origin (an
+# https address, without a login or token in it)
+updater_repo="${UPDATER_REPO:-$(was UPDATER_REPO)}"
+if [ -z "$updater_repo" ]; then
+	updater_repo="$(git remote get-url origin 2>/dev/null | sed -E 's#^(https://)[^/@]*@#\1#' || true)"
+	case "$updater_repo" in https://*) ;; *) updater_repo="" ;; esac
+fi
+if [ -n "$updater_repo" ]; then
+	put_env UPDATER_REPO "$updater_repo"
+	export UPDATER_REPO="$updater_repo"
+fi
 if [ -n "$profiles" ]; then
 	put_env COMPOSE_PROFILES "$profiles"
 else
@@ -114,7 +147,7 @@ WEBADMIN_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
 WEBADMIN_VERSION="$(git describe --tags --match 'v[0-9]*' HEAD 2>/dev/null || true)"
 export WEBADMIN_COMMIT WEBADMIN_VERSION
 docker compose up -d --build --remove-orphans
-[ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)"
+[ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)${updater_repo:+, only from $updater_repo}"
 
 # ---- the site's Caddy forwards to the admin ----------------------------------------------------
 # What to add to that Caddy's Caddyfile: a part of the site's block (pdfmx.com/webadmin), or a

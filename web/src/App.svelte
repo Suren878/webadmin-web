@@ -17,6 +17,7 @@
 	import SeoPart from './pages/SeoPart.svelte';
 	import { SECTION_IDS, MOVED_TABS } from './lib/sections.js';
 	import SettingsDialog from './components/SettingsDialog.svelte';
+	import ConfirmKey from './components/ConfirmKey.svelte';
 	import Topbar from './components/Topbar.svelte';
 	import { startMarks, reduced } from './lib/motion.js';
 
@@ -171,6 +172,7 @@
 	</div>
 {/if}
 {#if app.signedIn && app.settings !== null}<SettingsDialog part={app.settings} onclose={() => (app.settings = null)} />{/if}
+{#if app.confirming}<ConfirmKey />{/if}
 <Toast />
 
 <style>

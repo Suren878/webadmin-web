@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY AUTOINCREMENT, name TE
 -- Passkeys that open the admin, each of one person (`owner`).
 CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, owner INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, used TEXT);
 
+-- Signed-in browsers: the SHA-256 of the session cookie, the key it signed in with and its person,
+-- its end and when the passkey was last used (unix seconds). Kept so that a restart (an update)
+-- signs nobody out; the role is the person's (`people`). `auth.rs` holds the same in memory.
+CREATE TABLE IF NOT EXISTS sessions (hash BLOB PRIMARY KEY, key TEXT NOT NULL, person INTEGER NOT NULL, until INTEGER NOT NULL, confirmed INTEGER NOT NULL);
+
 -- Invitations: the SHA-256 of the code in a person's link (`#invite=…`), which makes their
 -- passkey once, until `until` (unix seconds).
 CREATE TABLE IF NOT EXISTS invites (person INTEGER PRIMARY KEY, code BLOB NOT NULL UNIQUE, until INTEGER NOT NULL);

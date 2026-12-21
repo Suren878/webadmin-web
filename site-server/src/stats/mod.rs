@@ -241,8 +241,14 @@ fn random<const N: usize>() -> [u8; N] {
     b
 }
 
+/// The tables of `visits.sqlite` (`dbkeep`): raise `version` with a change of them.
+pub const TABLES: crate::dbkeep::Schema = crate::dbkeep::Schema { name: "visits", version: 1, read_by: 1 };
+
 fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
-    let c = Connection::open(path)?;
+    tune(Connection::open(path)?)
+}
+
+fn tune(c: Connection) -> rusqlite::Result<Connection> {
     c.busy_timeout(Duration::from_secs(5))?;
     c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
     c.pragma_update(None, "synchronous", "NORMAL")?;
@@ -257,7 +263,8 @@ impl Stats {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         let err = |e: rusqlite::Error| format!("{}: {e}", path.display());
-        let writer = open_conn(path).map_err(err)?;
+        // a copy before its tables change; never the tables of a newer server (`dbkeep`)
+        let writer = tune(crate::dbkeep::open(path, &TABLES, false)?).map_err(err)?;
         // a file of another counter (an older one kept its own `hits`): not ours to change
         let cols: Vec<String> = writer.prepare("SELECT name FROM pragma_table_info('hits')").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).map_err(err)?;
         if !cols.is_empty() && !cols.iter().any(|c| c == "session") {
@@ -271,6 +278,7 @@ impl Stats {
                 writer.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} {def}")).map_err(err)?;
             }
         }
+        crate::dbkeep::stamp(&writer, &TABLES).map_err(err)?;
         let reader = || -> Result<Mutex<Connection>, String> {
             let c = open_conn(path).map_err(err)?;
             c.pragma_update(None, "query_only", "ON").map_err(err)?;

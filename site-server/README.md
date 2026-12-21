@@ -48,6 +48,9 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 | `INDEXNOW`       | —                           | `off`: the server tells no search engine about its articles. Otherwise it does for every site whose `_site.json` has `indexNowKey` (it needs outgoing internet access) |
 | `INDEXNOW_URL`   | `https://api.indexnow.org/indexnow` | where the IndexNow requests go (the shared endpoint passes them on to Bing, Yandex, Naver, Seznam and the others) |
 | `WORKERS`        | `2`                         | the number of tokio worker threads |
+| `BACKUP_DIR`     | `backups` next to `DB_PATH` | where the copies of the databases go (see below) |
+| `BACKUP_KEEP`    | `7`                         | how many daily copies of `sites.sqlite` are kept |
+| `BACKUP_VISITS_KEEP` | `2`                     | how many daily copies of `visits.sqlite` are kept (it is the big one) |
 
 ## Admin
 
@@ -79,7 +82,7 @@ A scheduled article goes out only with the texts it had when it was scheduled: a
 
 IndexNow: with `indexNowKey` in `_site.json` (the kit writes it from the site's `site.config.js`; the build also serves `/<key>.txt`), the server sends the addresses that changed to IndexNow (`src/indexnow.rs`): an article published (by hand or at its time) or taken down — its address in every language it has a text in and the first page of its type's list in those languages; a text edited — that language's address (and the list, for a new language); a new address or tool — the old addresses and the new ones; an article deleted — its old addresses. It is in the background and never holds up a save: the addresses wait in a set, each once, a request goes out about 5 seconds after the first one with at most 10,000 of them, and at most one request every 30 seconds. A refusal (400, 403, 422) drops its addresses; no answer, 429 or 5xx keeps them and tries again later, waiting twice as long each time, up to an hour. Up to 100,000 addresses wait per site; the sitemap has the rest. The kit's `site-indexnow` script still sends every address of the sitemap after a deploy.
 
-The database is the only place where the articles live (the `data/` folder is not in git): make backups, for example `sqlite3 data/sites.sqlite ".backup sites-backup.sqlite"`.
+The database is the only place where the articles live (the `data/` folder is not in git). The server copies it once a day to `backups/sites-YYYY-MM-DD.sqlite` next to it (`visits.sqlite` too), and before a new version changes its tables to `backups/sites-schema<N>-<time>.sqlite`; a version older than the tables puts back the newest copy it can read and moves the newer file aside (`<file>.newer-<time>`), so going back to a version does not break the database. The tables' version is in the table `db_version`. The copies are on the same disk: copy them elsewhere too.
 
 ## Which site answers
 
@@ -128,7 +131,7 @@ Rendered pages are cached in memory; the cache is cleared on any write from the 
 | `GET /_api/articles?type=&tool=&lang=&limit=` | the latest published articles: `[{href, title, description, date, type, tool, lang}]`; `tool`: only the articles about that tool; `limit` 1–50 (6 by default) |
 | `GET /_api/search?q=&lang=&limit=` | the site's search (the kit's header uses it): its pages from `_search.json` and its published articles, in `lang` only, best first: `[{href, title, description, type, tool?, snippet?}]`; `snippet` is a piece of the text around the words when they are not in the title or description; `limit` 1–20 (8 by default). See `src/search.rs` for how texts are found and ranked |
 | `/_site.json`, `/_search.json`, `…/_shell/*` | always 404 on all hosts, in any spelling (`/%5Fshell/`, `//_site.json`, `.br` copies, any letter case) |
-| `GET /healthz` | `ok` |
+| `GET /healthz` | `ok` when the articles' database and the visits' answer within 5 seconds; 503 and the reason otherwise |
 | `POST /api/e` | a counter beacon from a site's page; always 204 (400 if it is not a counter beacon) |
 | `GET /api/e.js` | the counter's script for the pages (empty with `STATS=off`) |
 | `GET /admin/api/sites` | the sites' manifests and the article counts by type, status and language |

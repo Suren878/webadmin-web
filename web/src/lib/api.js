@@ -24,7 +24,23 @@ export async function api(path, { method = 'GET', body, signal, quiet = false } 
 	}
 }
 
-async function request(path, method, body, signal) {
+/**
+ * A weighty action the server wants confirmed with the passkey (`confirm` in its answer): one
+ * dialog for all that wait (`ConfirmKey.svelte` answers `app.confirming`), then they are sent again.
+ * @type {Promise<void> | null}
+ */
+let confirming = null;
+function confirmed() {
+	confirming ??= new Promise((resolve, reject) => {
+		app.confirming = { resolve: () => resolve(), reject: () => reject(new ApiError(403, 'Действие не подтверждено ключом входа')) };
+	}).finally(() => {
+		confirming = null;
+		app.confirming = null;
+	});
+	return confirming;
+}
+
+async function request(path, method, body, signal, again = true) {
 	let res;
 	try {
 		res = await fetch(BASE + '/api' + path, {
@@ -46,6 +62,10 @@ async function request(path, method, body, signal) {
 		data = null;
 	}
 	if (res.status === 401 && !path.startsWith('/auth/')) app.signedIn = false;
+	if (res.status === 403 && data?.confirm && again) {
+		await confirmed();
+		return request(path, method, body, signal, false);
+	}
 	if (!res.ok) throw new ApiError(res.status, data?.error || `Сервер ответил ${res.status}`);
 	return data;
 }

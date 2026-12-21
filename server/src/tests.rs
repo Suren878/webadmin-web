@@ -264,6 +264,42 @@ async fn managed_update_source_preserves_working_config_and_pending_checks() {
 }
 
 #[tokio::test]
+async fn a_repository_fixed_on_the_server_is_not_changed_from_the_page() {
+    let dir = test_dir("pinned-updates");
+    let st = Arc::new(AppState { updates: crate::update::Updates::new(dir.clone(), "0123abc".into()), ..Arc::into_inner(state()).unwrap() });
+    let ours = "https://github.com/Suren878/webadmin-web";
+    // the updater says which one; it is followed by its releases at once
+    std::fs::write(dir.join("state.json"), json!({ "pinned": ours, "origin": "https://github.com/someone/else", "origin_branch": "main" }).to_string()).unwrap();
+    let v = json_of(call(&st, Method::GET, "/api/update", None, true).await).await;
+    assert_eq!((v["updater"]["pinnedRepo"].as_str(), v["repo"]["url"].as_str(), v["track"].as_str()), (Some(ours), Some(ours), Some("releases")));
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    // another one is refused, and nothing is asked of the updater; the same one written otherwise,
+    // or another way of following it, is fine
+    let res = call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "https://github.com/attacker/webadmin", "branch": "main" })), true).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert!(json_of(res).await["error"].as_str().unwrap().contains("UPDATER_REPO"));
+    assert!(!dir.join("request.json").exists());
+    let v = json_of(call(&st, Method::POST, "/api/update/repo", Some(json!({ "url": "github.com/suren878/webadmin-web.git", "branch": "dev", "track": "branch" })), true).await).await;
+    assert_eq!((v["repo"]["branch"].as_str(), v["track"].as_str()), (Some("dev"), Some("branch")));
+    std::fs::remove_file(dir.join("request.json")).unwrap();
+    // a source saved before the repository was fixed is not used
+    std::fs::write(dir.join("config.json"), json!({ "url": "https://github.com/attacker/webadmin", "branch": "main" }).to_string()).unwrap();
+    assert_eq!(call(&st, Method::POST, "/api/update/apply", Some(json!({ "commit": "89abcdef" })), true).await.status(), StatusCode::CONFLICT);
+    assert!(!dir.join("request.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn healthy_while_its_databases_answer() {
+    let st = state();
+    let res = call(&st, Method::GET, "/healthz", None, false).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    st.db.with(|c| c.execute_batch("ALTER TABLE people RENAME TO gone")).unwrap();
+    let res = call(&st, Method::GET, "/healthz", None, false).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn needs_signing_in() {
     let st = state();
     for path in ["/api/servers", "/api/sites", "/api/keys", "/api/seo", "/api/s/1/sites"] {
@@ -585,6 +621,108 @@ async fn under_a_path_of_the_sites_domain() {
     let res = me.post(st, "/api/auth/logout", &json!({})).await;
     assert!(set_cookies(&res).iter().any(|c| c.starts_with("__Secure-admin=;") && c.contains("Path=/webadmin") && c.contains("Max-Age=0")), "{:?}", set_cookies(&res));
     assert_eq!(me.get(st, "/api/servers").await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn weighty_actions_need_the_passkey_used_lately() {
+    let st = &tls_state();
+    let nobody = Page { cookie: None };
+    let mac = Authenticator::new(b"mac-key");
+    let res = nobody.make_key(st, &mac, &st.auth.open_setup()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let me = session_of(&res);
+    let server = json!({ "url": "http://127.0.0.1:9", "key": "k" });
+    let weighty = || me.post(st, "/api/servers", &server);
+    let asked = |res: Response| async move { res.status() == StatusCode::FORBIDDEN && json_of(res).await["confirm"] == true };
+    // just signed in: it goes through (and is refused for the server not answering, not for the key)
+    assert!(!asked(weighty().await).await);
+    // ten minutes on, the passkey is asked for; reading and checking are not weighty
+    st.auth.test_age(std::time::Duration::from_secs(11 * 60));
+    assert!(asked(weighty().await).await);
+    assert_eq!(me.get(st, "/api/servers").await.status(), StatusCode::OK);
+    assert!(asked(me.post(st, "/api/update/apply", &json!({ "commit": "abcdef1" })).await).await);
+    assert!(!asked(me.post(st, "/api/update/check", &json!({})).await).await);
+    assert!(asked(me.post(st, "/api/update/repo", &json!({ "url": "https://github.com/someone/else" })).await).await);
+    assert!(asked(me.make_key_by(st, &Authenticator::new(b"phone-key"), json!({})).await).await, "a key for oneself");
+    // confirming: with a key of the person signed in, a challenge for confirming, once
+    assert_eq!(nobody.post(st, "/api/auth/confirm-options", &json!({})).await.status(), StatusCode::UNAUTHORIZED);
+    let o = json_of(me.post(st, "/api/auth/confirm-options", &json!({})).await).await;
+    assert_eq!(o["allow"].as_array().map(Vec::len), Some(1));
+    let ch = o["challenge"].as_str().unwrap().to_owned();
+    let stranger = Authenticator::new(b"other-key").sign_in_json(&ch, RP, ORIGIN);
+    assert_eq!(me.post(st, "/api/auth/confirm", &stranger).await.status(), StatusCode::UNAUTHORIZED);
+    let sign_in = json_of(nobody.post(st, "/api/auth/options", &json!({})).await).await;
+    let wrong_kind = mac.sign_in_json(sign_in["challenge"].as_str().unwrap(), RP, ORIGIN);
+    assert_eq!(me.post(st, "/api/auth/confirm", &wrong_kind).await.status(), StatusCode::BAD_REQUEST, "a sign-in's challenge does not confirm");
+    let answer = mac.sign_in_json(&ch, RP, ORIGIN);
+    assert_eq!(me.post(st, "/api/auth/confirm", &answer).await.status(), StatusCode::OK);
+    assert_eq!(me.post(st, "/api/auth/confirm", &answer).await.status(), StatusCode::BAD_REQUEST, "once");
+    assert!(!asked(weighty().await).await);
+    // a confirmation counts for its own session only
+    let other = session_of(&nobody.sign_in(st, &mac).await);
+    st.auth.test_age(std::time::Duration::from_secs(11 * 60));
+    let o = json_of(other.post(st, "/api/auth/confirm-options", &json!({})).await).await;
+    assert_eq!(other.post(st, "/api/auth/confirm", &mac.sign_in_json(o["challenge"].as_str().unwrap(), RP, ORIGIN)).await.status(), StatusCode::OK);
+    assert!(!asked(other.post(st, "/api/servers", &server).await).await);
+    assert!(asked(weighty().await).await);
+}
+
+#[tokio::test]
+async fn sessions_outlive_a_restart() {
+    let dir = test_dir("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("admin.sqlite");
+    // the admin started on its file, as after an update
+    let start = || {
+        let db = db::Db::open(&file).unwrap();
+        let auth = auth::Auth::new(Some(RP.into())).keep_in(&file).unwrap();
+        Arc::new(AppState { db, auth, ..Arc::into_inner(tls_state()).unwrap() })
+    };
+    let st = &start();
+    let nobody = Page { cookie: None };
+    let mac = Authenticator::new(b"mac-key");
+    let me = session_of(&nobody.make_key(st, &mac, &st.auth.open_setup()).await);
+    let phone = Authenticator::new(b"phone-key");
+    assert_eq!(me.make_key_by(st, &phone, json!({})).await.status(), StatusCode::OK);
+    let on_phone = session_of(&nobody.sign_in(st, &phone).await);
+    let leaving = session_of(&nobody.sign_in(st, &mac).await);
+    assert_eq!(leaving.post(st, "/api/auth/logout", &json!({})).await.status(), StatusCode::OK);
+    // a colleague, a manager, signed in too
+    let invite = json_of(me.post(st, "/api/people", &json!({ "name": "Ира", "role": "manager" })).await).await;
+    let code = invite["code"].as_str().unwrap().to_owned();
+    let ira = session_of(&nobody.make_key_by(st, &Authenticator::new(b"ira-key"), json!({ "invite": code })).await);
+    assert_eq!(ira.get(st, "/api/servers").await.status(), StatusCode::OK);
+    let ira_id = json_of(ira.get(st, "/api/auth/state").await).await["personId"].as_i64().unwrap();
+
+    // after the restart: still signed in, with the role of now; signed out stays out
+    let st = &start();
+    assert_eq!(me.get(st, "/api/keys").await.status(), StatusCode::OK);
+    assert_eq!(on_phone.get(st, "/api/keys").await.status(), StatusCode::OK);
+    assert_eq!(leaving.get(st, "/api/keys").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(Page { cookie: Some("__Host-admin=forged".into()) }.get(st, "/api/keys").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ira.get(st, "/api/people").await.status(), StatusCode::FORBIDDEN, "a manager");
+    // the passkey of before the restart does not count for a weighty action: it is asked again
+    let res = me.post(st, "/api/servers", &json!({ "url": "http://127.0.0.1:9", "key": "k" })).await;
+    assert!(res.status() != StatusCode::FORBIDDEN, "signed in a moment ago: fresh");
+    st.auth.test_age(std::time::Duration::from_secs(11 * 60));
+    let res = me.post(st, "/api/servers", &json!({ "url": "http://127.0.0.1:9", "key": "k" })).await;
+    assert_eq!(json_of(res).await["confirm"], true);
+    let o = json_of(me.post(st, "/api/auth/confirm-options", &json!({})).await).await;
+    assert_eq!(me.post(st, "/api/auth/confirm", &mac.sign_in_json(o["challenge"].as_str().unwrap(), RP, ORIGIN)).await.status(), StatusCode::OK);
+    // a key removed, a person removed: their sessions end, and do not come back after a restart
+    let keys = json_of(me.get(st, "/api/keys").await).await;
+    let phone_id = keys["keys"].as_array().unwrap().iter().find(|k| k["id"] != json!(mac.id_b64())).unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(me.send(st, Method::DELETE, &format!("/api/keys/{phone_id}"), &json!({})).await.status(), StatusCode::OK);
+    assert_eq!(me.send(st, Method::DELETE, &format!("/api/people/{ira_id}"), &json!({})).await.status(), StatusCode::OK);
+    let st = &start();
+    assert_eq!(me.get(st, "/api/keys").await.status(), StatusCode::OK);
+    assert_eq!(on_phone.get(st, "/api/keys").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ira.get(st, "/api/servers").await.status(), StatusCode::UNAUTHORIZED);
+    // only the SHA-256 of a cookie is kept
+    let cookie = me.cookie.as_deref().unwrap().split('=').nth(1).unwrap().to_owned();
+    let kept: Vec<Vec<u8>> = st.db.with(|c| c.prepare("SELECT hash FROM sessions")?.query_map([], |r| r.get(0))?.collect()).unwrap();
+    assert!(kept.contains(&crate::auth::hash(&cookie).to_vec()) && !kept.iter().any(|h| h == cookie.as_bytes()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The cookie of a session from a response that signed someone in.

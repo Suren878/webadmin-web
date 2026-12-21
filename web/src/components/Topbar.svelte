@@ -99,6 +99,10 @@
 	/** What needs attention, from what the admin already knows. */
 	const notes = $derived.by(() => {
 		const out = [];
+		// the admin on a site's own domain shares its origin: a script of the site could act here
+		const here = location.hostname;
+		const shared = isAdmin() && sites.some((s) => s.host.replace(/:\d+$/, '').toLowerCase() === here);
+		if (shared) out.push({ id: `shared-origin:${here}`, kind: 'warn', icon: I.key, text: `Админка открыта на домене сайта ${here}`, sub: `скрипт сайта может действовать от имени вошедших — надёжнее свой поддомен, например admin.${here.replace(/^www\./, '')}`, href: '/settings#updates' });
 		for (const srv of app.servers ?? []) {
 			if (srv.error) out.push({ id: `srv:${srv.id}:${srv.error}`, kind: 'danger', icon: I.server, text: `Сервер «${srv.name}» не отвечает`, sub: srv.error, href: '/settings#servers' });
 		}

@@ -10,6 +10,7 @@ mod articles;
 mod autolink;
 mod dates;
 mod db;
+mod dbkeep;
 mod imagesize;
 mod indexnow;
 mod manifest;
@@ -32,8 +33,9 @@ use std::{
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{HeaderName, HeaderValue, header},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderName, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{any, get, post},
 };
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -229,6 +231,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     }
 
     spawn_cache_watcher(state.clone());
+    spawn_backups(cfg.db_path.clone(), cfg.stats_path.clone());
     schedule::spawn(state.clone());
     indexnow::spawn(state.clone());
     axum::serve(listener, router(state.clone()).into_make_service_with_connect_info::<SocketAddr>())
@@ -242,6 +245,30 @@ async fn run(cfg: Config) -> Result<(), String> {
     state.db.checkpoint();
     eprintln!("bye");
     Ok(())
+}
+
+/// Once an hour, today's copies of the files unless they are made (`dbkeep::daily`): the
+/// articles (`BACKUP_KEEP` kept, 7 by default) and the visits (`BACKUP_VISITS_KEEP`, 2: the
+/// biggest file); 0 makes none.
+fn spawn_backups(db: PathBuf, visits: Option<PathBuf>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        loop {
+            let (db, visits) = (db.clone(), visits.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                let files = [(Some(db), db::TABLES.name, dbkeep::keep("BACKUP_KEEP", 7)), (visits, stats::TABLES.name, dbkeep::keep("BACKUP_VISITS_KEEP", 2))];
+                for (path, name, keep) in files {
+                    if let Some(p) = path
+                        && let Err(e) = dbkeep::daily(&p, name, keep)
+                    {
+                        eprintln!("backups: cannot copy {}: {e}", p.display());
+                    }
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
 }
 
 /// Every 2 s: drop the rendered pages when the DB was written by another process (the Node
@@ -262,6 +289,24 @@ fn spawn_cache_watcher(st: Shared) {
     });
 }
 
+/// `GET /healthz`: `ok` when the articles' database and the visits' answer within five seconds
+/// (a deploy waits for it); 503 and the reason otherwise.
+async fn healthz(State(st): State<Shared>) -> Response {
+    let check = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        st.db.with(|c| c.query_row("SELECT EXISTS (SELECT 1 FROM articles)", [], |r| r.get::<_, bool>(0))).map_err(|e| format!("articles: {e}"))?;
+        if let Some(stats) = &st.stats {
+            stats.with_read(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))).map_err(|e| format!("visits: {e}"))?;
+        }
+        Ok(())
+    });
+    match tokio::time::timeout(Duration::from_secs(5), check).await {
+        Ok(Ok(Ok(()))) => "ok".into_response(),
+        Ok(Ok(Err(e))) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+        Ok(Err(_)) => (StatusCode::SERVICE_UNAVAILABLE, "the check failed").into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "the database does not answer in 5 seconds").into_response(),
+    }
+}
+
 fn router(state: Shared) -> Router {
     // the admin API (the admin app calls it with the key) and signed draft previews
     let admin = Router::new()
@@ -279,7 +324,7 @@ fn router(state: Shared) -> Router {
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .route("/admin/{*rest}", any(admin::not_found));
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         // the visit counter's beacons, from the sites' own pages
         .route("/api/e", post(stats::collect))
         // and the script that sends them: `<script defer src="/api/e.js">` on any page

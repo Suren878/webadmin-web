@@ -28,6 +28,21 @@ export async function signIn() {
 }
 
 /**
+ * Confirms a weighty action with a passkey of the person signed in (the server asks for it when
+ * the key was not used in the last ten minutes): see `ConfirmKey.svelte`.
+ */
+export async function confirmKey() {
+	const o = await api('/auth/confirm-options', { method: 'POST', body: {} });
+	const allowCredentials = (o.allow ?? []).map((id) => ({ type: 'public-key', id: dec(id) }));
+	const cred = /** @type {any} */ (await navigator.credentials.get({ publicKey: { challenge: dec(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: 'required', allowCredentials } }));
+	const r = cred.response;
+	await api('/auth/confirm', {
+		method: 'POST',
+		body: { id: enc(cred.rawId), clientDataJSON: enc(r.clientDataJSON), authenticatorData: enc(r.authenticatorData), signature: enc(r.signature) }
+	});
+}
+
+/**
  * A new passkey: for oneself (signed in), by the first admin's link, or by an invitation.
  * @param {{ setup?: string, invite?: string, who?: string }} [how] who — the first admin's name
  */

@@ -224,6 +224,10 @@ pub async fn act(
     {
         return error(StatusCode::BAD_REQUEST, "Проверьте проект и действие");
     }
+    // installing a version of a site runs its build on the server: the passkey confirms it
+    if req.action != "check" && !who.fresh {
+        return auth::confirm_needed();
+    }
     let srv = match servers::find(&st, server).await {
         Ok(s) => s,
         Err(r) => return r,

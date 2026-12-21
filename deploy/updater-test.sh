@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The updater (deploy/updater.sh) against real git repositories, with Docker and the admin's
 # /healthz played by stand-ins: a check, an update, a folder with changes of its own, a failed
-# build, a new version that does not start, a rollback, a job cut short, releases.
+# build, a new version that does not start, a rollback, a job cut short, releases, the repository
+# fixed on the server, a release's image from the registry.
 #   bash deploy/updater-test.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -19,13 +20,22 @@ is() { [ "$2" = "$3" ] && ok "$1" || bad "$1: got «$2», want «$3»"; }
 mkdir -p "$t/bin"
 cat >"$t/bin/docker" <<'X'
 #!/usr/bin/env bash
-echo "WEBADMIN_COMMIT=$WEBADMIN_COMMIT docker $*" >>"$CALLS"
+echo "WEBADMIN_COMMIT=${WEBADMIN_COMMIT:-} docker $*" >>"$CALLS"
+# the registry: an image of IMAGE_COMMIT, or none
+case "$1" in
+pull) [ -n "${IMAGE_COMMIT:-}" ] || exit 1; exit 0 ;;
+image) echo "${IMAGE_COMMIT:-}"; exit 0 ;;
+tag) exit 0 ;;
+esac
 echo "${WEBADMIN_VERSION:-}" >>"$CALLS.version"
 [ -z "${BUILD_FAILS:-}" ]
 X
 cat >"$t/bin/wget" <<'X'
 #!/usr/bin/env bash
-[ -n "${UNHEALTHY:-}" ] || echo ok
+# UNHEALTHY: no version answers; UNHEALTHY_AT: the one built last answers when it is not this commit
+[ -n "${UNHEALTHY:-}" ] && exit 0
+[ -n "${UNHEALTHY_AT:-}" ] && tail -n1 "$CALLS" | grep -q "WEBADMIN_COMMIT=$UNHEALTHY_AT " && exit 0
+echo ok
 X
 printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' >"$t/bin/timeout"
 chmod +x "$t/bin/"*
@@ -87,10 +97,17 @@ is "the folder went back" "$(head_)" "$C"
 echo "the new version does not start"
 : >"$CALLS"
 ask "{\"id\":\"6\",\"action\":\"update\",\"commit\":\"$D\",\"url\":\"$t/upstream\",\"branch\":\"main\"}"
-UNHEALTHY=1 run
+UNHEALTHY_AT="$D" run
 is "failed" "$(st .job.error)" health
 is "the folder went back" "$(head_)" "$C"
 is "rebuilt the new, then the old" "$(cut -d' ' -f1 "$CALLS" | tr '\n' ' ')" "WEBADMIN_COMMIT=$D WEBADMIN_COMMIT=$C "
+
+echo "neither the new version nor the one before starts"
+: >"$CALLS"
+ask "{\"id\":\"6b\",\"action\":\"update\",\"commit\":\"$D\",\"url\":\"$t/upstream\",\"branch\":\"main\"}"
+UNHEALTHY=1 run
+is "failed, and said so" "$(st .job.error)" health-back
+is "the folder went back" "$(head_)" "$C"
 
 echo "a commit the check has not seen is fetched"
 E="$(commit README.md four 'Fifth version')"
@@ -163,6 +180,47 @@ git init -q -b main "$t/bare-history"
 ask "{\"id\":\"12\",\"action\":\"check\",\"url\":\"$t/bare-history\",\"branch\":\"main\",\"track\":\"releases\"}"
 run
 is "says so" "$(st .error) $(st .release)" "the repository has no releases yet (tags like v1.2.3) null"
+
+echo "the repository fixed on the server (UPDATER_REPO)"
+git -C "$t/admin" reset -q --hard "$E"
+git clone -q "$t/upstream" "$t/stranger"
+S="$(cd "$t/stranger" && echo evil >>README.md && git commit -qam 'Not ours' && git rev-parse HEAD)"
+# the stranger's commit was in the folder's store before the repository was fixed
+git -C "$t/admin" fetch -q "$t/stranger" main
+export UPDATER_REPO="$t/upstream.git/"
+ask "{\"id\":\"p1\",\"action\":\"check\",\"url\":\"$t/stranger\",\"branch\":\"main\"}"
+run
+is "another repository is not checked" "$(st .error)" "updates here come only from $t/upstream.git/ (UPDATER_REPO on the server)"
+is "and the page hears which one is" "$(st .pinned)" "$t/upstream.git/"
+ask "{\"id\":\"p2\",\"action\":\"update\",\"commit\":\"$S\",\"url\":\"$t/stranger\",\"branch\":\"main\"}"
+run
+is "nor updated from" "$(st .job.error) $(head_)" "pinned $E"
+ask "{\"id\":\"p3\",\"action\":\"update\",\"commit\":\"$S\",\"url\":\"$t/upstream\",\"branch\":\"main\"}"
+run
+is "a commit that is not the fixed repository's is refused" "$(st .job.error) $(head_)" "pinned $E"
+ask "{\"id\":\"p4\",\"action\":\"update\",\"commit\":\"$(git -C "$t/upstream" rev-parse main)\",\"url\":\"$t/upstream/\",\"branch\":\"main\"}"
+run
+is "its own commits go in (its address written another way)" "$(st .job.phase) $(head_)" "done $(git -C "$t/upstream" rev-parse main)"
+unset UPDATER_REPO
+
+echo "a release's image from the registry"
+export UPDATER_IMAGE=ghcr.io/someone/admin
+R="$(commit README.md r1 'Release two')"
+git -C "$t/upstream" tag -a v2.0.0 -m "Release 2.0.0" "$R"
+ask "{\"id\":\"i1\",\"action\":\"update\",\"commit\":\"$R\",\"url\":\"$t/upstream\",\"branch\":\"main\",\"track\":\"releases\"}"
+IMAGE_COMMIT="$R" run
+is "taken, not built" "$(st .job.phase) $(head_) $(grep -c 'docker pull -q ghcr.io/someone/admin:v2.0.0' "$CALLS") $(tail -n1 "$CALLS" | grep -c -- '--no-build')" "done $R 1 1"
+is "named as the admin's own" "$(grep -c "docker tag ghcr.io/someone/admin:v2.0.0 webadmin-webadmin" "$CALLS")" 1
+R2="$(commit README.md r2 'Release three')"
+git -C "$t/upstream" tag -a v2.0.1 -m "Release 2.0.1" "$R2"
+ask "{\"id\":\"i2\",\"action\":\"update\",\"commit\":\"$R2\",\"url\":\"$t/upstream\",\"branch\":\"main\",\"track\":\"releases\"}"
+IMAGE_COMMIT="$R" run
+is "an image of another commit is not used" "$(st .job.phase) $(head_) $(tail -n1 "$CALLS" | grep -c -- '--build')" "done $R2 1"
+is "and the log says why" "$(grep -c "is of $R, not of $R2" "$UPDATE_DIR/log.txt")" 1
+ask "{\"id\":\"i3\",\"action\":\"rollback\"}"
+run
+is "no image: built here" "$(st .job.phase) $(head_) $(tail -n1 "$CALLS" | grep -c -- '--build')" "done $R 1"
+unset UPDATER_IMAGE
 
 [ "$fails" = 0 ] && echo "all passed" || {
 	echo "$fails failed"
