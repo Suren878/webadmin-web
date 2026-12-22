@@ -68,20 +68,18 @@ export function isToolStep(site, id, report) {
 	return steps.includes(id) || !!report?.funnel?.steps?.includes(id);
 }
 
-/** names of the common steps short enough for a table's column */
-const SHORT = { file: 'Файл', tool_run: 'Запуск', download: 'Скачали' };
 const FUNNEL = { file: 'Выбрали файл', tool_run: 'Запустили', download: 'Скачали' };
 
 /**
  * The funnel's steps after "came", in the order the report counts them (`funnel.steps`), with
  * their names; a step the site never saw is left out.
- * @returns {{ i: number, id: string, name: string, short: string }[]}
+ * @returns {{ i: number, id: string, name: string }[]}
  */
 export function funnelSteps(site, report) {
 	const f = report?.funnel;
 	const named = (id) => text(report?.labels?.[id]) || text(own(site)?.events?.[id]);
 	return (f?.steps ?? [])
-		.map((id, k) => ({ i: k + 1, id, name: named(id) || FUNNEL[id] || EVENT[id] || id, short: named(id) || SHORT[id] || EVENT[id] || id, seen: f.seen?.[k] !== false }))
+		.map((id, k) => ({ i: k + 1, id, name: named(id) || FUNNEL[id] || EVENT[id] || id, seen: f.seen?.[k] !== false }))
 		.filter((s) => s.seen);
 }
 

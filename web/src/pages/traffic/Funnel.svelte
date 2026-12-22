@@ -6,7 +6,6 @@
 	// The site's own steps, named as it names them (`lib/actions.js`); the reading in
 	// `lib/funnel.js`. A row narrows the whole page to it.
 	import { num, pct, DEVICE } from '../../lib/format.js';
-	import BarRow from '../../components/BarRow.svelte';
 	import { funnelSteps } from '../../lib/actions.js';
 	import { summary, standouts, advice, pass, z, SURE, MIN_VISITS } from '../../lib/funnel.js';
 
@@ -19,13 +18,20 @@
 		{ id: 'source', label: 'Источники', one: 'Источник' },
 		{ id: 'device', label: 'Устройства', one: 'Устройство' }
 	];
+	/** what a row of each slice is, over the table */
+	const SLICES_SAY = {
+		page: 'По странице, с которой человек начал визит',
+		lang: 'По языку страницы',
+		source: 'По месту, откуда пришли',
+		device: 'По устройству'
+	};
 	let slice = $state('page');
 	let all = $state(false);
 	let moreFixes = $state(false);
 	const LIMIT = 12;
 
 	/** the steps this site has, named as it names them: a step never seen (a site without files to choose) is left out */
-	const steps = $derived([{ i: 0, id: '', name: 'Пришли', short: 'Визиты' }, ...funnelSteps(site, report)]);
+	const steps = $derived([{ i: 0, id: '', name: 'Пришли' }, ...funnelSteps(site, report)]);
 	const total = $derived(funnel?.total ?? [0]);
 	/** the period before, when the site server gives it in the same shape */
 	const prev = $derived(Array.isArray(report?.previous?.funnel) && report.previous.funnel.length === total.length ? report.previous.funnel : null);
@@ -35,7 +41,9 @@
 
 	const rows = $derived(funnel?.[slice] ?? []);
 	const shown = $derived(all ? rows : rows.slice(0, LIMIT));
-	const max = $derived(Math.max(1, ...rows.map((r) => r.n[0])));
+	/** the goal's place in a row's counts, and the share of the site's visits that reach it */
+	const goalAt = $derived(steps[steps.length - 1].i);
+	const usual = $derived(share(total, goalAt));
 	/** the rows of this slice that stand out, by key */
 	const marked = $derived(new Map([...found.worse, ...found.better].filter((o) => o.kind === slice).map((o) => [o.key, o])));
 
@@ -207,41 +215,51 @@
 
 			<!-- in detail -->
 			<div class="detail-head">
-				<h3>Подробно</h3>
+				<div>
+					<h3>Кто доходит до цели</h3>
+					<p class="faint small sub">{SLICES_SAY[slice]}: сколько визитов дошло до «{goalName}»</p>
+				</div>
 				<div class="tabs">
 					{#each SLICES as s (s.id)}
 						<button class:on={slice === s.id} onclick={() => ((slice = s.id), (all = false))}>{s.label}</button>
 					{/each}
 				</div>
 			</div>
-			<div class="cols">
-				<span>{kindOf(slice)?.label}</span>
-				{#each steps as s (s.i)}<span title={s.name}>{s.short}</span>{/each}
+			<!-- not the rows of the other tables (a bar of how many people): here a bar is the share that reached the goal -->
+			<div class="rates">
+				{#each shown as r (r.key)}
+					{@const o = marked.get(r.key)}
+					{@const few = r.n[0] < MIN_VISITS}
+					<button
+						class="rate"
+						class:few
+						disabled={!r.key}
+						onclick={() => filter(slice, r.key)}
+						title={steps.map((s, k) => `${s.name}: ${num(r.n[s.i] || 0)}${k ? ` (${p(share(r.n, s.i))} визитов)` : ''}`).join('\n')}
+					>
+						<span class="r-name">
+							<span class="ellipsis">{name(slice, r.key)}</span>
+							{#if slice === 'page' && title(r.key)}<span class="path ellipsis">{r.key}</span>{/if}
+							{#if o && o.z < 0}
+								<span class="pill danger" title="Доходят до цели заметно реже остального сайта">хуже{#if o.step > 0}<span class="r-step">: «{steps[o.step].name.toLowerCase()}»</span>{/if}</span>
+							{:else if o}
+								<span class="pill ok" title="Доходят до цели заметно чаще остального сайта">лучше</span>
+							{/if}
+						</span>
+						<span class="r-track" class:worse={o && o.z < 0} class:better={o && o.z > 0}>
+							<span class="r-fill" style:width="{share(r.n, goalAt) * 100}%"></span>
+							<span class="r-usual" style:left="{usual * 100}%"></span>
+						</span>
+						<b class="r-pct num">{pct(share(r.n, goalAt))}</b>
+						<span class="r-of num">{num(r.n[goalAt] || 0)} из {num(r.n[0])}</span>
+					</button>
+				{/each}
 			</div>
-			{#each shown as r (r.key)}
-				{@const o = marked.get(r.key)}
-				<BarRow
-					frac={r.n[0] / max}
-					values={steps.map((s, k) => (k ? p(share(r.n, s.i)) : num(r.n[0])))}
-					onclick={r.key ? () => filter(slice, r.key) : undefined}
-					title={steps.map((s, k) => `${s.name}: ${num(r.n[s.i] || 0)}${k ? ` (${p(pass(r.n, steps, k))} от прошлого шага)` : ''}`).join('\n')}
-				>
-					{#snippet label()}
-						<span class="ellipsis">{name(slice, r.key)}</span>
-						{#if slice === 'page' && title(r.key)}<span class="path ellipsis">{r.key}</span>{/if}
-						{#if o && o.z < 0}
-							<span class="pill danger" title="Доходят до цели заметно реже остального сайта">хуже{#if o.step > 0}: «{steps[o.step].name.toLowerCase()}»{/if}</span>
-						{:else if o}
-							<span class="pill ok" title="Доходят до цели заметно чаще остального сайта">лучше</span>
-						{/if}
-					{/snippet}
-				</BarRow>
-			{/each}
 			{#if rows.length > LIMIT}
 				<button class="more" onclick={() => (all = !all)}>{all ? 'Свернуть' : `Показать все ${rows.length}`}</button>
 			{/if}
 			<p class="hint">
-				Проценты — доля визитов, дошедших до шага. «Хуже» и «лучше» отмечены, только когда отличие от остального сайта надёжно, а не случайно: в строке хотя бы {MIN_VISITS} визитов, и разница слишком велика для случайности.
+				Черта на полосе — среднее по сайту ({pct(usual)}). Бледные строки — меньше {MIN_VISITS} визитов: по ним судить рано. Остальные шаги видны при наведении, а нажатие показывает всю статистику только по этой строке.
 			</p>
 		{/if}
 	</div>
@@ -415,6 +433,83 @@
 	.detail-head h3 {
 		margin: 0;
 	}
+	.sub {
+		margin: 2px 0 0;
+	}
+	.rates {
+		display: grid;
+		margin-top: 6px;
+	}
+	.rate {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(80px, 200px) 48px 96px;
+		align-items: center;
+		gap: 12px;
+		min-height: 38px;
+		padding: 0 8px;
+		border: 0;
+		border-bottom: 1px solid var(--hairline);
+		background: none;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.rate:last-child {
+		border-bottom: 0;
+	}
+	.rate:disabled {
+		cursor: default;
+	}
+	.rate:not(:disabled):hover {
+		background: var(--hover);
+	}
+	.rate.few > :not(.r-name),
+	.rate.few .r-name > :first-child {
+		opacity: 0.5;
+	}
+	.r-name {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+	.r-track {
+		position: relative;
+		height: 8px;
+		border-radius: 4px;
+		background: var(--fill);
+	}
+	.r-fill {
+		display: block;
+		height: 100%;
+		border-radius: 4px;
+		background: var(--accent);
+	}
+	.worse .r-fill {
+		background: var(--danger);
+	}
+	.better .r-fill {
+		background: var(--ok);
+	}
+	.r-usual {
+		position: absolute;
+		top: -3px;
+		bottom: -3px;
+		width: 2px;
+		margin-left: -1px;
+		border-radius: 1px;
+		background: var(--muted);
+	}
+	.r-pct {
+		text-align: right;
+	}
+	.r-of {
+		text-align: right;
+		white-space: nowrap;
+		font-size: 12.5px;
+		color: var(--muted);
+	}
 	.pill {
 		flex: none;
 		font-size: 11px;
@@ -425,6 +520,20 @@
 		}
 		.found {
 			grid-template-columns: minmax(0, 1fr);
+		}
+		.rate {
+			grid-template-columns: minmax(0, 1fr) 44px 84px;
+			gap: 4px 8px;
+			padding: 8px 4px;
+		}
+		/* the name before all: the address and the step are in the row's hint and above */
+		.r-name .path,
+		.r-step {
+			display: none;
+		}
+		.r-track {
+			grid-row: 2;
+			grid-column: 1 / -1;
 		}
 	}
 </style>

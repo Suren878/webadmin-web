@@ -346,11 +346,11 @@
 		<!-- pages -->
 		<section class="panel">
 			<div class="panel-head">
-				<h2>Страницы</h2>
+				<h2>Что смотрят на сайте</h2>
 				<div class="tabs">
-					<button class:on={pagesTab === 'top'} onclick={() => (pagesTab = 'top')}>Популярные</button>
-					<button class:on={pagesTab === 'entries'} onclick={() => (pagesTab = 'entries')}>Входа</button>
-					<button class:on={pagesTab === 'exits'} onclick={() => (pagesTab = 'exits')}>Выхода</button>
+					<button class:on={pagesTab === 'top'} onclick={() => (pagesTab = 'top')}>Все страницы</button>
+					<button class:on={pagesTab === 'entries'} onclick={() => (pagesTab = 'entries')}>Первые в визите</button>
+					<button class:on={pagesTab === 'exits'} onclick={() => (pagesTab = 'exits')}>Последние в визите</button>
 					<button class:on={pagesTab === 'missing'} onclick={() => (pagesTab = 'missing')}>Не найдены {#if data.missing?.length}<span class="pill danger">{data.missing.length}</span>{/if}</button>
 				</div>
 			</div>
