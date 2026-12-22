@@ -19,6 +19,7 @@ use crate::{
     AppState, Shared, access,
     articles::{self, Faq},
     db::{self, Article, TextInput},
+    dbkeep,
     manifest::Manifest,
     statics,
 };
@@ -93,6 +94,51 @@ fn valid_slug(s: &str) -> bool {
 /// A path on the same site: `/compress-pdf/`.
 fn valid_redirect(s: &str) -> bool {
     s.starts_with('/') && !s.starts_with("//") && s.len() <= 500 && !s.chars().any(|c| c.is_whitespace() || c == '\\')
+}
+
+// ---------------------------------------------------------------- copies of the databases
+
+const COPIED: [&str; 2] = [db::TABLES.name, crate::stats::TABLES.name];
+
+fn backups_json(st: &AppState) -> Result<serde_json::Value, String> {
+    let path = st.db.path().ok_or("the database is not a file")?;
+    Ok(json!({ "keep": dbkeep::keep(&path, "BACKUP_KEEP"), "max": dbkeep::KEEP_MAX, "copies": dbkeep::copies(&path, &COPIED) }))
+}
+
+/// `GET /admin/api/backups`: how many daily copies of the databases are kept, and those there are.
+pub async fn backups(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(r) = check(&st, &headers).await {
+        return r;
+    }
+    match blocking(move || backups_json(&st)).await {
+        Ok(Ok(v)) => json_ok(&v),
+        Ok(Err(e)) => db_error(e),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct BackupsIn {
+    keep: usize,
+}
+
+/// `POST /admin/api/backups` `{ keep }`: from 0 (none are made) to `max`; older ones are removed.
+pub async fn set_backups(State(st): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = check(&st, &headers).await {
+        return r;
+    }
+    let Some(input) = serde_json::from_slice::<BackupsIn>(&body).ok().filter(|i| i.keep <= dbkeep::KEEP_MAX) else {
+        return error(StatusCode::BAD_REQUEST, &format!("число копий: от 0 до {}", dbkeep::KEEP_MAX));
+    };
+    let set = move || {
+        dbkeep::set_keep(&st.db.path().ok_or("the database is not a file")?, input.keep, &COPIED)?;
+        backups_json(&st)
+    };
+    match blocking(set).await {
+        Ok(Ok(v)) => json_ok(&v),
+        Ok(Err(e)) => db_error(e),
+        Err(r) => r,
+    }
 }
 
 // ---------------------------------------------------------------- preview

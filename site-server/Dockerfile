@@ -15,6 +15,8 @@ RUN useradd --system --uid 10001 --home /app sites \
 	&& mkdir -p /app/sites /data && chown sites:sites /data
 COPY --from=build /src/target/release/site-server /app/server
 ENV PORT=8080 HOST=0.0.0.0 DB_PATH=/data/sites.sqlite
+# memory that is freed goes back to the system: glibc otherwise keeps it, in a heap per thread
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
 USER sites
 VOLUME ["/data"]
 EXPOSE 8080

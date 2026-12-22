@@ -9,6 +9,7 @@
 mod ai;
 mod auth;
 mod db;
+mod backups;
 mod dbkeep;
 mod editorial;
 mod gsc;
@@ -311,6 +312,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/servers", get(servers::list).merge(admin(fresh(post(servers::add)))))
         .route("/api/servers/{id}", admin(fresh(post(servers::update).delete(servers::remove))))
         .route("/api/sites", get(servers::sites))
+        .route("/api/backups", admin(get(backups::show).merge(fresh(post(backups::set)))))
         .route("/api/marks/{server}/{site}", get(marks::list).post(marks::add))
         .route("/api/marks/note/{id}", axum::routing::delete(marks::remove))
         .route("/api/s/{server}/{*rest}", any(proxy::forward))

@@ -29,7 +29,7 @@ pub enum Source {
 
 pub struct Geo {
     source: Source,
-    reader: RwLock<Option<Arc<Reader<Vec<u8>>>>>,
+    reader: RwLock<Option<Arc<Reader<Bytes>>>>,
     /// The file's change time when it was read.
     loaded: Mutex<Option<SystemTime>>,
 }
@@ -48,8 +48,37 @@ fn unix(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The database's bytes. The server's own file is mapped, not read: only the pages looked up are
+/// in memory, and the system may take them back. A file of the operator's own is read whole: it
+/// may be written over in place, which a mapped file does not survive.
+enum Bytes {
+    Read(Vec<u8>),
+    Mapped(memmap2::Mmap),
+}
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Bytes::Read(b) => b,
+            Bytes::Mapped(m) => m,
+        }
+    }
+}
+
+impl Bytes {
+    fn of(source: &Source, p: &Path) -> std::io::Result<Self> {
+        if !matches!(source, Source::Auto { .. }) {
+            return std::fs::read(p).map(Bytes::Read);
+        }
+        let f = std::fs::File::open(p)?;
+        // SAFETY: `download` never writes over the file, it renames a whole new one into its
+        // place, and the mapping keeps the old one
+        unsafe { memmap2::Mmap::map(&f) }.map(Bytes::Mapped)
+    }
+}
+
 /// A country database that opens and answers.
-fn check(bytes: Vec<u8>) -> Result<Reader<Vec<u8>>, String> {
+fn check(bytes: Bytes) -> Result<Reader<Bytes>, String> {
     let r = Reader::from_source(bytes).map_err(|e| format!("not a country database: {e}"))?;
     r.lookup(IpAddr::from([8, 8, 8, 0])).map_err(|e| format!("lookups fail: {e}"))?;
     Ok(r)
@@ -92,7 +121,7 @@ impl Geo {
         if *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) == Some(m) {
             return;
         }
-        match std::fs::read(p).map_err(|e| e.to_string()).and_then(check) {
+        match Bytes::of(&self.source, p).map_err(|e| e.to_string()).and_then(check) {
             Ok(r) => {
                 *self.reader.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(r));
                 *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
@@ -119,8 +148,7 @@ impl Geo {
             let u = url.replace("{month}", &format!("{y:04}-{m:02}"));
             match fetch(&u) {
                 Ok(bytes) => {
-                    let reader = check(bytes.clone())?;
-                    drop(reader);
+                    drop(check(Bytes::Read(bytes.clone()))?);
                     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                     }
@@ -224,10 +252,30 @@ mod tests {
 
     #[test]
     fn a_test_database_answers() {
-        let r = check(test_database("DE")).unwrap();
+        let r = check(Bytes::Read(test_database("DE"))).unwrap();
         let c: maxminddb::geoip2::Country = r.lookup(IpAddr::from([203, 0, 113, 0])).unwrap().decode().unwrap().unwrap();
         assert_eq!(c.country.iso_code, Some("DE"));
-        assert!(check(b"not a database".to_vec()).is_err());
+        assert!(check(Bytes::Read(b"not a database".to_vec())).is_err());
+    }
+
+    #[test]
+    fn the_servers_own_file_is_mapped_and_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("geo-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.mmdb");
+        std::fs::write(&path, test_database("DE")).unwrap();
+        let g = Geo::new(Source::Auto { path: path.clone(), url: String::new() });
+        let ip = IpAddr::from([8, 8, 8, 0]);
+        assert_eq!(g.country(ip), "DE");
+        // a new month's file is renamed into the place of the one in use
+        let part = dir.join("c.part");
+        std::fs::write(&part, test_database("FR")).unwrap();
+        std::fs::File::options().write(true).open(&part).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        std::fs::rename(&part, &path).unwrap();
+        assert_eq!(g.country(ip), "DE");
+        g.reload();
+        assert_eq!(g.country(ip), "FR");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl Config {
         };
         let cache_mb = match var("CACHE_MB") {
             Some(c) => c.parse::<usize>().ok().filter(|c| (1..=4096).contains(c)).ok_or_else(|| format!("invalid CACHE_MB: {c}"))?,
-            None => 32,
+            None => 16,
         };
         let db_path = var("DB_PATH").map_or_else(default_db_path, PathBuf::from);
         let stats_off = matches!(var("STATS").map(|v| v.to_ascii_lowercase()).as_deref(), Some("off" | "0" | "false" | "no"));
@@ -248,15 +248,16 @@ async fn run(cfg: Config) -> Result<(), String> {
 }
 
 /// Once an hour, today's copies of the files unless they are made (`dbkeep::daily`): the
-/// articles (`BACKUP_KEEP` kept, 7 by default) and the visits (`BACKUP_VISITS_KEEP`, 2: the
-/// biggest file); 0 makes none.
+/// articles (`BACKUP_KEEP` kept) and the visits (`BACKUP_VISITS_KEEP`), unless the admin chose
+/// how many (`admin::set_backups`).
 fn spawn_backups(db: PathBuf, visits: Option<PathBuf>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(300)).await;
         loop {
             let (db, visits) = (db.clone(), visits.clone());
             let _ = tokio::task::spawn_blocking(move || {
-                let files = [(Some(db), db::TABLES.name, dbkeep::keep("BACKUP_KEEP", 7)), (visits, stats::TABLES.name, dbkeep::keep("BACKUP_VISITS_KEEP", 2))];
+                let (keep, keep_visits) = (dbkeep::keep(&db, "BACKUP_KEEP"), dbkeep::keep(&db, "BACKUP_VISITS_KEEP"));
+                let files = [(Some(db), db::TABLES.name, keep), (visits, stats::TABLES.name, keep_visits)];
                 for (path, name, keep) in files {
                     if let Some(p) = path
                         && let Err(e) = dbkeep::daily(&p, name, keep)
@@ -272,7 +273,8 @@ fn spawn_backups(db: PathBuf, visits: Option<PathBuf>) {
 }
 
 /// Every 2 s: drop the rendered pages when the DB was written by another process (the Node
-/// tools) or a site's `_site.json`/shells changed. Admin writes clear the cache themselves.
+/// tools) or a site's `_site.json`/shells changed. Admin writes clear the cache themselves. And
+/// let go of the search's texts nobody uses.
 fn spawn_cache_watcher(st: Shared) {
     tokio::spawn(async move {
         let mut last: Option<u64> = None;
@@ -285,8 +287,23 @@ fn spawn_cache_watcher(st: Shared) {
                 st.pages.clear();
             }
             last = Some(now);
+            if st.pages.drop_idle(std::time::Instant::now()) {
+                give_back();
+            }
         }
     });
+}
+
+/// Gives the memory freed so far back to the system: glibc keeps small pieces for itself.
+fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: a function of the glibc the program is linked with; it may be called at any time
+        unsafe { malloc_trim(0) };
+    }
 }
 
 /// `GET /healthz`: `ok` when the articles' database and the visits' answer within five seconds
@@ -313,6 +330,7 @@ fn router(state: Shared) -> Router {
         .route("/admin/api/sites", get(admin::sites))
         .route("/admin/api/stats", get(admin::stats))
         .route("/admin/api/marks", get(admin::marks))
+        .route("/admin/api/backups", get(admin::backups).post(admin::set_backups))
         .route("/admin/api/articles", get(admin::list).post(admin::create))
         .route(
             "/admin/api/articles/{id}",

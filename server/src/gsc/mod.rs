@@ -777,9 +777,9 @@ pub fn start(st: Shared) {
     every(st, "ai: the hourly round", Duration::from_secs(90), Duration::from_secs(3600), |st, _| async move { crate::ai::hourly(&st).await });
 }
 
-/// Today's copies of the admin's files (`BACKUP_KEEP` of them kept, 7 by default; 0: none).
+/// Today's copies of the admin's files, as many kept as the settings say (`backups.rs`).
 fn backups(st: &Shared) {
-    let keep = crate::dbkeep::keep("BACKUP_KEEP", 7);
+    let keep = crate::backups::keep(st);
     for (name, made) in [("admin.sqlite", st.db.daily_copy(keep)), ("search.sqlite", st.gsc.store.daily_copy(keep))] {
         if let Err(e) = made {
             eprintln!("backups: cannot copy {name}: {e}");

@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 ring = "0.17"
 maxminddb = "0.33"
+memmap2 = "0.9"
 ureq = "3"
 flate2 = "1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }

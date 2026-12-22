@@ -210,7 +210,8 @@ struct Live {
 }
 
 pub struct Stats {
-    tx: SyncSender<Op>,
+    /// Boxed: the queue takes the room of all its places at once, 8 bytes and a mark each.
+    tx: SyncSender<Box<Op>>,
     live: Mutex<Live>,
     /// Connections for the reports: one for the period's set-up and the period before, one for
     /// the visits and one for the page views, which are read at the same time.
@@ -348,7 +349,7 @@ impl Stats {
     /// Waits until everything sent so far is saved (at shutdown, and in tests).
     pub fn flush(&self) {
         let (ack, done) = mpsc::sync_channel(1);
-        if self.tx.send(Op::Flush(ack)).is_ok() {
+        if self.tx.send(Box::new(Op::Flush(ack))).is_ok() {
             let _ = done.recv_timeout(Duration::from_secs(10));
         }
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -463,10 +464,10 @@ impl Stats {
 /// A beacon's row is dropped when the writer is that far behind; what keeps the counter right
 /// waits for room instead: a lost salt would make another one for the same day after a restart
 /// (every visitor of the day counted twice), a lost prune would keep old rows.
-fn queue(tx: &SyncSender<Op>, dropped: &AtomicU64, op: Op) {
+fn queue(tx: &SyncSender<Box<Op>>, dropped: &AtomicU64, op: Op) {
     if matches!(op, Op::Salt(..) | Op::Prune { .. }) {
-        let _ = tx.send(op);
-    } else if let Err(TrySendError::Full(_)) = tx.try_send(op) {
+        let _ = tx.send(Box::new(op));
+    } else if let Err(TrySendError::Full(_)) = tx.try_send(Box::new(op)) {
         dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -506,14 +507,14 @@ impl Batch {
     }
 }
 
-fn write_loop(mut conn: Connection, rx: Receiver<Op>) {
+fn write_loop(mut conn: Connection, rx: Receiver<Box<Op>>) {
     while let Ok(first) = rx.recv() {
         let mut batch = Batch::default();
-        batch.add(first);
+        batch.add(*first);
         let until = Instant::now() + Duration::from_millis(500);
         while batch.ops < 2000 && batch.acks.is_empty() {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(op) => batch.add(op),
+                Ok(op) => batch.add(*op),
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -1082,9 +1083,9 @@ mod tests {
             queue(&tx2, &d2, Op::Salt(7, [7; 16]));
             queue(&tx2, &d2, Op::Prune { day: 6, before: None });
         });
-        assert!(matches!(rx.recv().unwrap(), Op::Engage { .. }));
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Salt(7, _)));
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Prune { day: 6, .. }));
+        assert!(matches!(*rx.recv().unwrap(), Op::Engage { .. }));
+        assert!(matches!(*rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Salt(7, _)));
+        assert!(matches!(*rx.recv_timeout(Duration::from_secs(5)).unwrap(), Op::Prune { day: 6, .. }));
         salt.join().unwrap();
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }

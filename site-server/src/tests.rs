@@ -311,6 +311,23 @@ async fn healthy_while_its_databases_answer() {
 }
 
 #[tokio::test]
+async fn the_admin_chooses_how_many_copies() {
+    let f = fixture(true);
+    let dir = f.db_path.parent().unwrap().join("backups");
+    for old in ["sites-2020-01-01", "sites-2020-01-02", "visits-2020-01-01", "visits-2020-01-02"] {
+        write(&dir, &format!("{old}.sqlite"), "copy");
+    }
+    assert_eq!(send(&f.st, Req::get("pdfmx.com", "/admin/api/backups")).await.status(), StatusCode::UNAUTHORIZED);
+    let v: Value = serde_json::from_str(&text_of(send(&f.st, Req::get("pdfmx.com", "/admin/api/backups").auth()).await).await).unwrap();
+    assert_eq!((v["keep"].as_i64(), v["max"].as_i64(), v["copies"].as_array().unwrap().len()), (Some(2), Some(2), 4));
+    let set = |n: i64| Req::write(Method::POST, "/admin/api/backups", serde_json::json!({ "keep": n }));
+    assert_eq!(send(&f.st, set(3)).await.status(), StatusCode::BAD_REQUEST);
+    let v: Value = serde_json::from_str(&text_of(send(&f.st, set(1)).await).await).unwrap();
+    assert_eq!((v["keep"].as_i64(), v["copies"].as_array().unwrap().len()), (Some(1), 2));
+    assert!(dir.join("sites-2020-01-02.sqlite").exists() && !dir.join("sites-2020-01-01.sqlite").exists());
+}
+
+#[tokio::test]
 async fn each_host_gets_its_own_site() {
     let f = fixture(false);
     let res = get(&f.st, "pdfmx.com", "/").await;
@@ -877,6 +894,40 @@ async fn removed_articles_redirect_or_are_gone() {
     redirects("/guides/index.html", "/guides/").await;
     let res = get(&f.st, "pdfmx.com", "/index.html?x=1").await;
     assert_eq!(location(&res), "/?x=1");
+}
+
+/// A big site's sitemaps: files of a few megabytes, each made once and kept (gzipped), never one
+/// of tens of megabytes made again for every request.
+#[tokio::test]
+async fn a_big_sites_sitemaps_are_small_and_kept() {
+    let f = fixture(false);
+    f.st.db
+        .with(|c| {
+            c.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+                 INSERT INTO articles (id, site, type, slug, status, created, published) SELECT i, 'pdf', 'guides', 'a-long-enough-address-' || i, 'published', '2026-11-01', '2026-11-01' FROM n;
+                 INSERT INTO texts (article_id, lang, title, description, h1, body, updated)
+                 SELECT a.id, l.column1, 'T', 'D', 'H', 'Text ![pic](/img/' || a.id || '.png)', '2026-11-02' FROM articles a, (VALUES ('en'), ('ru')) l;",
+            )
+        })
+        .unwrap();
+    let index = text_of(get(&f.st, "pdfmx.com", "/sitemap.xml").await).await;
+    let files = index.matches("/sitemap-articles-").count();
+    assert!(files > 1, "{files}");
+    let (mut urls, mut first) = (0, String::new());
+    for n in 1..=files {
+        let x = text_of(get(&f.st, "pdfmx.com", &format!("/sitemap-articles-{n}.xml")).await).await;
+        assert!(x.len() as i64 <= crate::articles::SITEMAP_MAX_BYTES, "{}", x.len());
+        assert!(x.contains(".png</image:loc>"));
+        urls += x.matches("/guides/a-long-enough-address-").count() / 4; // its own address, two languages, x-default
+        if n == 1 {
+            first = x;
+        }
+    }
+    assert_eq!(urls, 10_000);
+    assert_eq!(f.st.pages.len(crate::articles::Shelf::Pages), files + 1, "all of them are kept");
+    // from the cache, the same
+    assert_eq!(text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await, first);
 }
 
 #[tokio::test]

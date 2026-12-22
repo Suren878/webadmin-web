@@ -13,19 +13,89 @@
 //!   match inside a longer word; in Chinese, Japanese, Thai and the like, three characters or more,
 //!   with or without the spaces the phrase has;
 //! - case and `ё`/`е` do not matter, nor how many spaces there are.
+//!
+//! A site may have tens of thousands of articles: their phrases are gathered once per language
+//! (`Phrases`, kept in `PageCache`) as hashes, and a text is walked once, asking at each word
+//! whether a phrase starts there, instead of looking for every phrase in it.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 /// The most links a site may ask for per page.
 pub const MAX: usize = 10;
 /// What `autoLinks: true` means.
 pub const DEFAULT: usize = 3;
 
-pub struct AutoLinks {
-    /// Where each target article is.
+/// The search phrases of a site's published articles in one language.
+pub struct Phrases {
+    /// Where each article is.
     hrefs: Vec<String>,
-    /// `(phrase as matched, target)`, longer phrases first.
-    phrases: Vec<(String, usize)>,
+    /// The article at an address (the hash of its `bare` form).
+    at: HashMap<u64, u32>,
+    /// The article a phrase means (the phrase's hash), or `SHARED`.
+    means: HashMap<u64, u32>,
+    /// How long (in bytes) the phrases starting with these two characters are.
+    lengths: HashMap<[char; 2], Vec<u16>>,
+}
+
+/// A phrase of two articles or more.
+const SHARED: u32 = u32::MAX;
+
+fn hash(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// An address without `#…` and a trailing `/`.
+fn bare(href: &str) -> &str {
+    href.split('#').next().unwrap_or("").trim_end_matches('/')
+}
+
+fn first_two(s: &str) -> Option<[char; 2]> {
+    let mut c = s.chars();
+    Some([c.next()?, c.next()?])
+}
+
+impl Phrases {
+    /// `targets`: the published articles, `(address, keywords)`.
+    pub fn new<'a>(targets: impl IntoIterator<Item = (String, &'a str)>) -> Self {
+        let mut p = Self { hrefs: Vec::new(), at: HashMap::new(), means: HashMap::new(), lengths: HashMap::new() };
+        for (href, keywords) in targets {
+            let t = *p.at.entry(hash(bare(&href))).or_insert_with(|| {
+                p.hrefs.push(href);
+                p.hrefs.len() as u32 - 1
+            });
+            for f in split_keywords(keywords).flat_map(forms) {
+                let (Some(two), Ok(len)) = (first_two(&f), u16::try_from(f.len())) else { continue };
+                p.means.entry(hash(&f)).and_modify(|m| if *m != t { *m = SHARED }).or_insert(t);
+                let l = p.lengths.entry(two).or_default();
+                if !l.contains(&len) {
+                    l.push(len);
+                }
+            }
+        }
+        p
+    }
+
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        let hrefs: usize = self.hrefs.iter().map(|h| h.len() + size_of::<String>()).sum();
+        let lengths: usize = self.lengths.values().map(|l| l.capacity() * 2 + 40).sum();
+        size_of::<Self>() + hrefs + lengths + (self.at.capacity() + self.means.capacity()) * 17
+    }
+}
+
+/// The phrases as one page links them.
+pub struct AutoLinks {
+    phrases: Arc<Phrases>,
+    /// The page's own keywords (their hashes): they link nowhere.
+    own: HashSet<u64>,
+    /// The page itself.
+    this: Option<usize>,
     /// The most links a page gets.
     pub max: usize,
 }
@@ -117,69 +187,52 @@ fn split_keywords(keywords: &str) -> impl Iterator<Item = &str> {
 }
 
 impl AutoLinks {
-    /// `targets`: the other published articles, `(address, keywords)`; `own`: the page's own
-    /// keywords.
-    pub fn new<'a>(max: usize, own: &str, targets: impl IntoIterator<Item = (String, &'a str)>) -> Self {
-        let own: HashSet<String> = split_keywords(own).flat_map(forms).collect();
-        let mut hrefs = Vec::new();
-        let mut by_phrase: HashMap<String, HashSet<usize>> = HashMap::new();
-        for (href, keywords) in targets {
-            let t = match hrefs.iter().position(|h| *h == href) {
-                Some(t) => t,
-                None => {
-                    hrefs.push(href);
-                    hrefs.len() - 1
-                }
-            };
-            for f in split_keywords(keywords).flat_map(forms) {
-                by_phrase.entry(f).or_default().insert(t);
-            }
-        }
-        let mut phrases: Vec<(String, usize)> = by_phrase
-            .into_iter()
-            .filter(|(p, ts)| ts.len() == 1 && !own.contains(p))
-            .map(|(p, ts)| (p, ts.into_iter().next().expect("one")))
-            .collect();
-        // longer first: at one place `сжать pdf онлайн` wins over `сжать pdf`
-        phrases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()).then_with(|| a.0.cmp(&b.0)));
-        Self { hrefs, phrases, max: max.min(MAX) }
+    /// For the page at `href` with the keywords `own`.
+    pub fn new(max: usize, href: &str, own: &str, phrases: Arc<Phrases>) -> Self {
+        let mut a = Self { phrases, own: split_keywords(own).flat_map(forms).map(|f| hash(&f)).collect(), this: None, max: max.min(MAX) };
+        a.this = a.target_of(href);
+        a
     }
 
     pub fn is_empty(&self) -> bool {
-        self.phrases.is_empty() || self.max == 0
+        self.phrases.means.is_empty() || self.max == 0
     }
 
     pub fn href(&self, target: usize) -> &str {
-        &self.hrefs[target]
+        &self.phrases.hrefs[target]
     }
 
     /// The target at `href`, if any (ignoring `#…` and a trailing `/`).
     pub fn target_of(&self, href: &str) -> Option<usize> {
-        let bare = |h: &str| h.split('#').next().unwrap_or("").trim_end_matches('/').to_owned();
-        let h = bare(href);
-        self.hrefs.iter().position(|t| bare(t) == h)
+        self.phrases.at.get(&hash(bare(href))).map(|t| *t as usize)
     }
 
     /// Where `text` has a phrase of an article not in `used`, at most `room` of them, in order and
     /// not overlapping; one per article.
     pub fn find(&self, text: &str, used: &HashSet<usize>, room: usize) -> Vec<Found> {
-        if room == 0 || self.phrases.is_empty() {
+        if room == 0 || self.is_empty() {
             return Vec::new();
         }
         let (folded, map) = fold(text);
         let mut found: Vec<(usize, usize, usize)> = Vec::new();
-        for (p, t) in &self.phrases {
-            if used.contains(t) {
+        let mut before = None;
+        for (s, c) in folded.char_indices() {
+            // inside a word of a script with spaces no phrase starts
+            let inside = before.replace(c).is_some_and(spaced_word) && spaced_word(c);
+            if inside {
                 continue;
             }
-            let mut from = 0;
-            while let Some(i) = folded[from..].find(p.as_str()) {
-                let (s, e) = (from + i, from + i + p.len());
-                if let Some((start, end)) = whole(text, &map, s, e) {
-                    found.push((start, end, *t));
-                    break;
+            let Some(lengths) = first_two(&folded[s..]).and_then(|two| self.phrases.lengths.get(&two)) else { continue };
+            for len in lengths {
+                let e = s + *len as usize;
+                let Some(h) = folded.get(s..e).map(hash) else { continue };
+                let Some(t) = self.phrases.means.get(&h).filter(|t| **t != SHARED).map(|t| *t as usize) else { continue };
+                if used.contains(&t) || self.this == Some(t) || self.own.contains(&h) {
+                    continue;
                 }
-                from = s + folded[s..].chars().next().map_or(1, char::len_utf8);
+                if let Some((start, end)) = whole(text, &map, s, e) {
+                    found.push((start, end, t));
+                }
             }
         }
         // the earliest first, the longest of those
@@ -223,7 +276,7 @@ mod tests {
     use super::*;
 
     fn links(max: usize, own: &str, targets: &[(&str, &str)]) -> AutoLinks {
-        AutoLinks::new(max, own, targets.iter().map(|(h, k)| (h.to_string(), *k)))
+        AutoLinks::new(max, "/this/", own, Arc::new(Phrases::new(targets.iter().map(|(h, k)| (h.to_string(), *k)))))
     }
 
     fn texts<'a>(a: &AutoLinks, text: &'a str) -> Vec<(&'a str, String)> {
@@ -251,6 +304,16 @@ mod tests {
         // the second time a phrase of the same article comes, no link
         let a = links(3, "", &[("/a/", "compress pdf, shrink a pdf")]);
         assert_eq!(texts(&a, "compress pdf or shrink a pdf").len(), 1);
+    }
+
+    #[test]
+    fn never_to_the_page_itself() {
+        // the phrases are gathered once for all the pages, this one's among them
+        let all = Arc::new(Phrases::new([("/a/".to_owned(), "merge pdf files, split pdf"), ("/b/".to_owned(), "split pdf, sign pdf")]));
+        let t = "merge pdf files, split pdf, sign pdf";
+        assert_eq!(texts(&AutoLinks::new(3, "/a/", "merge pdf files, split pdf", all.clone()), t), [("sign pdf", "/b/".into())]);
+        assert_eq!(texts(&AutoLinks::new(3, "/b/", "split pdf, sign pdf", all.clone()), t), [("merge pdf files", "/a/".into())]);
+        assert!(all.bytes() > 0);
     }
 
     #[test]

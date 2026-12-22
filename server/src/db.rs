@@ -34,6 +34,11 @@ impl Db {
         Ok(db)
     }
 
+    /// The file (none in memory).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// Today's copy of the file, unless there is one (`dbkeep::daily`).
     pub fn daily_copy(&self, keep: usize) -> Result<bool, String> {
         self.path.as_deref().map_or(Ok(false), |p| crate::dbkeep::daily(p, TABLES.name, keep))

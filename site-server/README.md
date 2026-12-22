@@ -35,7 +35,7 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 | `SITES`          | —                           | the sites, separated by commas, as `host=folder`: `pdfmx.com=/app/sites/pdf,tagwipe.com=/app/sites/tagwipe`. The host has no port, and its case does not matter |
 | `STATIC_DIR`     | `build`                     | when `SITES` is not set: one folder, which answers for any host |
 | `DB_PATH`        | `data/sites.sqlite`         | the SQLite file with the articles (the folder is created automatically), relative to where the server is started: a site's repository root, where the kit's Node scripts write to the same file |
-| `CACHE_MB`       | `32`                        | how much memory to keep for rendered article pages, lists and sitemaps; an eighth of it goes to the answers of `/_api/*`, so they never push the pages out |
+| `CACHE_MB`       | `16`                        | how much memory to keep for rendered article pages, lists and sitemaps (gzipped, so it holds several times more of them); an eighth of it goes to the answers of `/_api/*`, so they never push the pages out. The search keeps the texts of the languages searched last within as much again, for ten minutes after the last search (with more than 1000 articles in a language, only their names, descriptions and search phrases) |
 | `PORT`           | `8080`                      | the port |
 | `HOST`           | `0.0.0.0`                   | the address (`127.0.0.1` when the server is behind a proxy) |
 | `ADMIN_API_KEY`  | —                           | the key the shared admin uses to call `/admin/api/*` (at least 24 characters: `openssl rand -hex 32`). Without it there is no admin API: every `/admin*` answers 404 |
@@ -49,8 +49,8 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 | `INDEXNOW_URL`   | `https://api.indexnow.org/indexnow` | where the IndexNow requests go (the shared endpoint passes them on to Bing, Yandex, Naver, Seznam and the others) |
 | `WORKERS`        | `2`                         | the number of tokio worker threads |
 | `BACKUP_DIR`     | `backups` next to `DB_PATH` | where the copies of the databases go (see below) |
-| `BACKUP_KEEP`    | `7`                         | how many daily copies of `sites.sqlite` are kept |
-| `BACKUP_VISITS_KEEP` | `2`                     | how many daily copies of `visits.sqlite` are kept (it is the big one) |
+| `BACKUP_KEEP`    | `2`                         | how many daily copies of `sites.sqlite` are kept: 0, 1 or 2; a choice made in the admin (Настройки → Копии, `POST /admin/api/backups` `{ keep }`) comes before it, for both files |
+| `BACKUP_VISITS_KEEP` | `2`                     | the same for `visits.sqlite` |
 
 ## Admin
 

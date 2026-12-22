@@ -46,6 +46,11 @@ impl Db {
         f(&mut conn)
     }
 
+    /// The file.
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).path().filter(|p| !p.is_empty()).map(Into::into)
+    }
+
     /// Changes whenever another connection (the Node tools) commits.
     pub fn data_version(&self) -> i64 {
         self.with(|c| c.query_row("PRAGMA data_version", [], |r| r.get(0))).unwrap_or(0)
@@ -299,9 +304,12 @@ pub struct ListQuery<'a> {
 /// Published articles with a text in `lang`, newest first.
 pub fn list_page(c: &Connection, site: &str, lang: &str, q: &ListQuery, limit: i64, offset: i64) -> rusqlite::Result<Vec<ListItem>> {
     let mut st = c.prepare(&format!(
-        "SELECT a.type, a.slug, COALESCE(a.published, a.created), t.title, t.description, t.body, a.tool {LIST_FROM} \
-         AND (?3 IS NULL OR a.type = ?3) AND (?4 IS NULL OR a.tool = ?4) AND (?5 IS NULL OR a.id <> ?5) \
-         ORDER BY a.published DESC, a.id DESC LIMIT ?6 OFFSET ?7"
+        // the page's articles are chosen first: the texts of all the others are not read
+        "SELECT a.type, a.slug, COALESCE(a.published, a.created), t.title, t.description, t.body, a.tool \
+         FROM (SELECT a.id {LIST_FROM} AND (?3 IS NULL OR a.type = ?3) AND (?4 IS NULL OR a.tool = ?4) AND (?5 IS NULL OR a.id <> ?5) \
+               ORDER BY a.published DESC, a.id DESC LIMIT ?6 OFFSET ?7) p \
+         JOIN articles a ON a.id = p.id JOIN texts t ON t.article_id = a.id AND t.lang = ?1 \
+         ORDER BY a.published DESC, a.id DESC"
     ))?;
     st.query_map(params![lang, site, q.kind, q.tool, q.exclude, limit, offset], list_item)?.collect()
 }
@@ -320,11 +328,16 @@ pub struct SearchText {
     pub keywords: String,
 }
 
-/// Every published article of a site with a text in `lang`.
-pub fn search_texts(c: &Connection, site: &str, lang: &str) -> rusqlite::Result<Vec<SearchText>> {
-    let mut st = c.prepare(&format!(
-        "SELECT a.type, a.slug, a.tool, t.title, t.description, t.h1, t.lead, t.body, t.faq, t.keywords {LIST_FROM}"
-    ))?;
+/// How many published articles of a site have a text in `lang`.
+pub fn published_count(c: &Connection, site: &str, lang: &str) -> rusqlite::Result<i64> {
+    c.query_row(&format!("SELECT COUNT(*) {LIST_FROM}"), params![lang, site], |r| r.get(0))
+}
+
+/// Every published article of a site with a text in `lang`; not `full`: without the lead, the
+/// body and the FAQ (empty).
+pub fn search_texts(c: &Connection, site: &str, lang: &str, full: bool) -> rusqlite::Result<Vec<SearchText>> {
+    let long = if full { "t.lead, t.body, t.faq" } else { "'', '', ''" };
+    let mut st = c.prepare(&format!("SELECT a.type, a.slug, a.tool, t.title, t.description, t.h1, {long}, t.keywords {LIST_FROM}"))?;
     st.query_map(params![lang, site], |r| {
         Ok(SearchText {
             kind: r.get(0)?,
@@ -437,28 +450,37 @@ pub fn sitemap_counts(c: &Connection, site: &str, langs: &[&str]) -> rusqlite::R
 }
 
 pub struct SitemapRow {
-    pub id: i64,
-    pub kind: String,
-    pub slug: String,
     pub lang: String,
     pub updated: String,
-    /// The text's Markdown (for its images).
+    /// The text's Markdown (for its images); empty when it has none.
     pub body: String,
 }
 
-/// Published articles with `from <= id <= to`, one row per live language with a text.
-pub fn sitemap_rows(c: &Connection, site: &str, langs: &[&str], from: i64, to: i64) -> rusqlite::Result<Vec<SitemapRow>> {
-    let mut st = c.prepare(&format!(
-        "SELECT a.id, a.type, a.slug, t.lang, t.updated, t.body FROM articles a JOIN texts t ON t.article_id = a.id \
-         WHERE a.site = ? AND a.status = 'published' AND a.id BETWEEN ? AND ? AND t.lang IN ({}) ORDER BY a.id",
-        placeholders(langs.len())
-    ))?;
-    let mut args: Vec<Value> = vec![site.to_owned().into(), from.into(), to.into()];
-    args.extend(langs.iter().map(|l| Value::from(l.to_string())));
-    st.query_map(params_from_iter(args), |r| {
-        Ok(SitemapRow { id: r.get(0)?, kind: r.get(1)?, slug: r.get(2)?, lang: r.get(3)?, updated: r.get(4)?, body: r.get(5)? })
-    })?
-    .collect()
+/// Published articles with `from <= id <= to`, by id: `each` gets an article's type, slug and
+/// its texts in the live languages. One article is in memory at a time: all the texts of a big
+/// site are hundreds of megabytes.
+pub fn sitemap_articles(
+    c: &Connection,
+    site: &str,
+    langs: &[&str],
+    (from, to): (i64, i64),
+    mut each: impl FnMut(&str, &str, Vec<SitemapRow>),
+) -> rusqlite::Result<()> {
+    let articles: Vec<(i64, String, String)> = c
+        .prepare("SELECT id, type, slug FROM articles WHERE site = ?1 AND status = 'published' AND id BETWEEN ?2 AND ?3 ORDER BY id")?
+        .query_map(params![site, from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut st = c.prepare("SELECT lang, updated, CASE WHEN instr(body, '![') > 0 THEN body ELSE '' END FROM texts WHERE article_id = ?1")?;
+    for (id, kind, slug) in articles {
+        let mut rows = st
+            .query_map([id], |r| Ok(SitemapRow { lang: r.get(0)?, updated: r.get(1)?, body: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|r| langs.contains(&r.lang.as_str()));
+        if !rows.is_empty() {
+            each(&kind, &slug, rows);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- admin

@@ -3,7 +3,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{Path, RawQuery, State},
+    extract::{Extension, Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -23,10 +23,25 @@ fn safe_path(p: &str) -> bool {
     !p.is_empty() && p.len() <= 300 && !p.split('/').any(|s| s.is_empty() || dots(s)) && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./%".contains(&b))
 }
 
+/// The copies of a server's databases (`backups`), in any spelling: for admins, and changing
+/// how many are kept (it removes copies) with the passkey used lately, as for the admin's own.
+fn is_backups(p: &str) -> bool {
+    let mut p = p.to_owned();
+    while p.contains('%') {
+        let d = percent_encoding::percent_decode_str(&p).decode_utf8_lossy().into_owned();
+        if d == p {
+            break;
+        }
+        p = d;
+    }
+    p.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case("backups"))
+}
+
 /// `GET|POST|DELETE /api/s/{server}/{*rest}`
 pub async fn forward(
     State(st): State<Shared>,
     Path((server, rest)): Path<(i64, String)>,
+    Extension(who): Extension<auth::Who>,
     method: Method,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
@@ -37,6 +52,14 @@ pub async fn forward(
     }
     if !safe_path(&rest) {
         return error(StatusCode::BAD_REQUEST, "неверный адрес");
+    }
+    if is_backups(&rest) {
+        if !who.admin {
+            return error(StatusCode::FORBIDDEN, "это может только админ");
+        }
+        if method != Method::GET && !who.fresh {
+            return auth::confirm_needed();
+        }
     }
     let s = match servers::find(&st, server).await {
         Ok(s) => s,
@@ -63,6 +86,13 @@ pub async fn forward(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backups_in_any_spelling() {
+        use super::is_backups;
+        assert!(is_backups("backups") && is_backups("%62ackups") && is_backups("%2562ackups") && is_backups("Backups/x"));
+        assert!(!is_backups("articles/backups") && !is_backups("stats") && !is_backups("50%"));
+    }
+
     #[test]
     fn paths() {
         use super::safe_path;

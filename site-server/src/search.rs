@@ -4,7 +4,8 @@
 //!
 //! A site has tens of pages and articles per language, so there is no index on disk: the texts of
 //! a language are folded once (lower case, no accents, words between single spaces), kept in
-//! memory until the page cache is cleared, and every query scores them all.
+//! memory while the language is among those searched last (`Corpora` in `articles.rs`: a budget,
+//! and the page cache's clearing), and every query scores them all.
 //!
 //! How a text is found:
 //! - a word of the query matches a word of the text that starts with it (`comp` finds `compress`),
@@ -14,17 +15,17 @@
 //! - the whole query found as a phrase, or equal to a name or a search phrase, counts most;
 //! - where a word is found matters: a search phrase (the main one most), the name, the title,
 //!   the description, a heading, the FAQ, the text;
+//! - in a language with more than `FULL_TEXTS` articles their texts are left out;
 //! - pages with every word of the query are shown; only when there are none, those with at least
 //!   half of them.
 
 use std::sync::Arc;
 
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
-    articles::{Answer, Page, Shelf},
+    articles::{Answer, Page, Shelf, gunzip, gzip},
     db,
     manifest::Manifest,
     markdown,
@@ -36,6 +37,9 @@ const MAX_QUERY: usize = 200;
 /// every page, so a 200-character run would cost 199 scans of the site.
 const MAX_GRAMS: usize = 24;
 const MAX_TOKENS: usize = 8;
+/// With more articles than this in a language, they are found by their search phrases, names and
+/// descriptions only: their whole texts would take gigabytes and seconds per query.
+const FULL_TEXTS: i64 = 1000;
 
 // ---------------------------------------------------------------- folding
 
@@ -257,8 +261,9 @@ impl Kind {
 struct Field {
     kind: Kind,
     folded: String,
-    /// The text itself, for snippets (empty for the fields the result shows anyway).
-    text: String,
+    /// The text itself, for snippets (empty for the fields that never make one); gzipped, as it
+    /// is only read for the few results shown.
+    text: Vec<u8>,
 }
 
 /// A page or an article in one language.
@@ -285,12 +290,24 @@ struct Source<'a> {
 }
 
 impl Doc {
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        let fields: usize = self.fields.iter().map(|f| f.folded.len() + f.text.len() + size_of::<Field>()).sum();
+        size_of::<Self>() + self.href.len() + self.title.len() + self.description.len() + fields
+    }
+
+    #[cfg(test)]
+    pub fn of_bytes(n: usize) -> Self {
+        Self::new("x".repeat(n), String::new(), None, false, Source { keywords: "", name: "", title: "", description: "", lead: "", headings: &[], faq: &[], text: "" })
+    }
+
     fn new(href: String, kind: String, tool: Option<String>, is_tool: bool, s: Source) -> Self {
         let mut fields = Vec::new();
         let mut add = |kind: Kind, text: &str| {
-            let folded = fold(text);
+            let mut folded = fold(text);
             if !folded.is_empty() {
-                fields.push(Field { kind, folded, text: if kind.shown() { String::new() } else { text.to_owned() } });
+                folded.shrink_to_fit();
+                fields.push(Field { kind, folded, text: if kind.snippet_rank() == 0 { Vec::new() } else { gzip(text.as_bytes()) } });
             }
         };
         for (i, k) in s.keywords.split(',').map(str::trim).filter(|k| !k.is_empty()).enumerate() {
@@ -371,7 +388,7 @@ struct ArticleQa {
 }
 
 /// The pages and published articles of a site in one language.
-fn corpus(c: &Connection, file: Option<&SearchFile>, m: &Manifest, lang: &str) -> rusqlite::Result<Vec<Doc>> {
+fn corpus(articles: Vec<db::SearchText>, file: Option<&SearchFile>, m: &Manifest, lang: &str) -> Vec<Doc> {
     let mut docs = Vec::new();
     for p in file.map(|f| f.pages.as_slice()).unwrap_or_default().iter().filter(|p| p.lang == lang && !p.href.is_empty()) {
         let faq: Vec<(String, String)> = p.faq.iter().map(|x| (x.q.clone(), x.a.clone())).collect();
@@ -393,7 +410,7 @@ fn corpus(c: &Connection, file: Option<&SearchFile>, m: &Manifest, lang: &str) -
             },
         ));
     }
-    for a in db::search_texts(c, &m.id, lang)? {
+    for a in articles {
         let Some(href) = m.article_path(&a.kind, &a.slug, lang) else { continue };
         let (headings, text) = markdown::plain(&a.body);
         let faq: Vec<(String, String)> = serde_json::from_str::<Vec<ArticleQa>>(&a.faq)
@@ -418,7 +435,7 @@ fn corpus(c: &Connection, file: Option<&SearchFile>, m: &Manifest, lang: &str) -
             },
         ));
     }
-    Ok(docs)
+    docs
 }
 
 // ---------------------------------------------------------------- matching
@@ -597,9 +614,11 @@ fn score<'a>(doc: &'a Doc, tokens: &'a [Token], phrase: &str) -> Option<Hit<'a>>
 
 /// About 160 characters of `field` around the token's first match, with `…` where it is cut.
 fn cut_snippet(field: &Field, t: &Token) -> Option<String> {
+    let text = String::from_utf8(gunzip(&field.text)).ok()?;
+    let text = text.as_str();
     let mut folded = String::new();
     let mut map = Vec::new();
-    fold_into(&field.text, &mut folded, Some(&mut map));
+    fold_into(text, &mut folded, Some(&mut map));
     let needle = match t {
         Token::Word { word, stem } => {
             let first = word.chars().next()?;
@@ -612,7 +631,6 @@ fn cut_snippet(field: &Field, t: &Token) -> Option<String> {
         }
         Token::Dense { run, grams } => folded.find(run.as_str()).or_else(|| grams.iter().find_map(|g| folded.find(g.as_str()))),
     }?;
-    let text = field.text.as_str();
     let at = *map.get(needle)?;
     // back up to 50 characters, to the start of a word
     let mut start = at;
@@ -715,7 +733,12 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, query: &str) -> Answ
     let site = &st.sites[site_idx];
     let docs = st.pages.corpus(&format!("{site_idx}\0{lang}"), generation, || {
         let file = site.search.get().ok();
-        st.db.with(|c| corpus(c, file.as_deref(), m, &lang)).map(Arc::new)
+        // the DB is let go before the texts are prepared: the pages do not wait for that
+        let articles = st.db.with(|c| {
+            let full = db::published_count(c, &m.id, &lang)? <= FULL_TEXTS;
+            db::search_texts(c, &m.id, &lang, full)
+        })?;
+        Ok::<_, rusqlite::Error>(Arc::new(corpus(articles, file.as_deref(), m, &lang)))
     });
     let items = match docs {
         Ok(docs) => search(&docs, &q, limit),
@@ -724,13 +747,7 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, query: &str) -> Answ
             return Answer::Pass;
         }
     };
-    let page = Arc::new(Page {
-        status: 200,
-        content_type: "application/json; charset=utf-8",
-        cache_control: "public, max-age=300",
-        location: None,
-        body: serde_json::to_vec(&items).unwrap_or_default().into(),
-    });
+    let page = Arc::new(Page::new(200, "application/json; charset=utf-8", "public, max-age=300", serde_json::to_vec(&items).unwrap_or_default()));
     st.pages.put(Shelf::Api, key, page.clone(), generation);
     Answer::Page(page)
 }

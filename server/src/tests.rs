@@ -122,6 +122,29 @@ fn test_dir(what: &str) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn how_many_copies_are_kept_is_the_admins_choice() {
+    let dir = test_dir("copies");
+    std::fs::create_dir_all(dir.join("backups")).unwrap();
+    let st = Arc::new(AppState { db: db::Db::open(&dir.join("admin.sqlite")).unwrap(), ..Arc::into_inner(state()).unwrap() });
+    for old in ["admin-2020-01-01", "admin-2020-01-02", "search-2020-01-01"] {
+        std::fs::write(dir.join("backups").join(format!("{old}.sqlite")), "copy").unwrap();
+    }
+    let v = json_of(call(&st, Method::GET, "/api/backups", None, true).await).await;
+    assert_eq!((v["keep"].as_i64(), v["copies"].as_array().unwrap().len()), (Some(2), 3));
+    assert_eq!(call(&st, Method::POST, "/api/backups", Some(json!({ "keep": 3 })), true).await.status(), StatusCode::BAD_REQUEST);
+    // a manager neither sees nor changes them, the admin's or a server's
+    let manager = format!("admin={}", st.auth.test_session_as(2, false));
+    for path in ["/api/backups", "/api/s/1/backups", "/api/s/1/%62ackups"] {
+        let req = Request::builder().uri(path).header(header::HOST, "localhost:8090").header(header::COOKIE, &manager).body(Body::empty()).unwrap();
+        assert_eq!(router(st.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let v = json_of(call(&st, Method::POST, "/api/backups", Some(json!({ "keep": 1 })), true).await).await;
+    assert_eq!((v["keep"].as_i64(), v["copies"].as_array().unwrap().len()), (Some(1), 2));
+    assert_eq!(crate::backups::keep(&st), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn updates_from_git() {
     let st = state();
     let dir = test_dir("updates");

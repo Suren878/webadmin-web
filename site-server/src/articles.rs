@@ -5,10 +5,12 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fmt::Write as _,
+    io::{Read as _, Write as _},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use axum::body::Bytes;
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
-    autolink::AutoLinks,
+    autolink::{AutoLinks, Phrases},
     db::{self, Article},
     imagesize,
     manifest::{Language, Manifest, Person, Route, shell_path},
@@ -34,16 +36,54 @@ pub struct Page {
     pub cache_control: &'static str,
     pub location: Option<String>,
     pub body: Bytes,
+    /// `body` is gzipped: a page in the cache (`packed`), never an answer.
+    gz: bool,
 }
 
 impl Page {
+    pub fn new(status: u16, content_type: &'static str, cache_control: &'static str, body: impl Into<Bytes>) -> Self {
+        Self { status, content_type, cache_control, location: None, body: body.into(), gz: false }
+    }
+
+    /// The same page for the cache: HTML is several times smaller gzipped, a sitemap (every
+    /// address in every language) tens of times, and unpacking takes a fraction of what rendering does.
+    fn packed(self: &Arc<Self>) -> Arc<Self> {
+        if self.body.len() < 1024 {
+            return self.clone();
+        }
+        Arc::new(Self { body: gzip(&self.body).into(), gz: true, location: self.location.clone(), ..**self })
+    }
+
+    fn unpacked(self: Arc<Self>) -> Arc<Self> {
+        if !self.gz {
+            return self;
+        }
+        Arc::new(Self { body: gunzip(&self.body).into(), gz: false, location: self.location.clone(), ..*self })
+    }
+
     fn html(body: String) -> Self {
-        Self { status: 200, content_type: HTML, cache_control: "no-cache", location: None, body: body.into() }
+        Self::new(200, HTML, "no-cache", body)
     }
 
     pub fn redirect(to: String) -> Self {
-        Self { status: 301, content_type: TEXT, cache_control: "no-cache", location: Some(to), body: Bytes::new() }
+        Self { location: Some(to), ..Self::new(301, TEXT, "no-cache", Bytes::new()) }
     }
+}
+
+/// For what is kept in memory (writing to memory does not fail).
+pub fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(bytes).and_then(|()| z.finish()).map(|mut v| {
+        v.shrink_to_fit();
+        v
+    }).expect("gzip to memory")
+}
+
+/// What `gzip` made.
+pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).expect("gzipped by this program");
+    out
 }
 
 const HTML: &str = "text/html; charset=utf-8";
@@ -58,8 +98,62 @@ pub struct PageCache {
     pages: Fifo,
     api: Fifo,
     /// The search's prepared texts per site and language, dropped with the pages.
-    corpora: Mutex<HashMap<String, Arc<Vec<crate::search::Doc>>>>,
+    corpora: Mutex<Recent<Vec<crate::search::Doc>>>,
+    /// The articles' phrases for the automatic links per site and language, dropped with the pages.
+    phrases: Mutex<Recent<Phrases>>,
+    /// Held while texts are prepared: one language at a time, once.
+    preparing: Mutex<()>,
     generation: AtomicU64,
+}
+
+type Corpus = Arc<Vec<crate::search::Doc>>;
+
+/// What was prepared for the languages used last, within a byte budget (the last one whatever its
+/// size): a big site has more of it than the server has memory, and preparing it again takes a
+/// fraction of a second.
+struct Recent<T> {
+    cap: usize,
+    /// The one used last at the end.
+    kept: Vec<Kept<T>>,
+}
+
+struct Kept<T> {
+    key: String,
+    value: Arc<T>,
+    bytes: usize,
+    used: Instant,
+}
+
+/// What was prepared for a language is let go when nobody has needed it for this long.
+const IDLE: Duration = Duration::from_secs(600);
+
+impl<T> Recent<T> {
+    fn new(cap: usize) -> Mutex<Self> {
+        Mutex::new(Self { cap, kept: Vec::new() })
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<T>> {
+        let i = self.kept.iter().position(|k| k.key == key)?;
+        let mut k = self.kept.remove(i);
+        k.used = Instant::now();
+        let value = k.value.clone();
+        self.kept.push(k);
+        Some(value)
+    }
+
+    fn put(&mut self, key: &str, value: Arc<T>, bytes: usize) {
+        self.kept.retain(|k| k.key != key);
+        self.kept.push(Kept { key: key.to_owned(), value, bytes, used: Instant::now() });
+        while self.kept.len() > 1 && self.kept.iter().map(|k| k.bytes).sum::<usize>() > self.cap {
+            self.kept.remove(0);
+        }
+    }
+
+    fn drop_idle(&mut self, now: Instant) -> bool {
+        let before = self.kept.len();
+        self.kept.retain(|k| now.saturating_duration_since(k.used) < IDLE);
+        self.kept.len() < before
+    }
 }
 
 /// Which budget an answer is kept in.
@@ -120,10 +214,11 @@ impl Fifo {
 }
 
 impl PageCache {
-    /// `cap_bytes` in all: an eighth for the API's answers, the rest for the pages.
+    /// `cap_bytes` for the answers: an eighth for the API's, the rest for the pages; and as much
+    /// again for the search's texts, and half of that for the automatic links' phrases.
     pub fn new(cap_bytes: usize) -> Self {
         let api = cap_bytes / 8;
-        Self { pages: Fifo::new(cap_bytes - api), api: Fifo::new(api), corpora: Mutex::default(), generation: AtomicU64::new(0) }
+        Self { pages: Fifo::new(cap_bytes - api), api: Fifo::new(api), corpora: Recent::new(cap_bytes), phrases: Recent::new(cap_bytes / 2), preparing: Mutex::default(), generation: AtomicU64::new(0) }
     }
 
     fn shelf(&self, shelf: Shelf) -> &Fifo {
@@ -139,12 +234,13 @@ impl PageCache {
     }
 
     pub(crate) fn get(&self, shelf: Shelf, key: &str) -> Option<Arc<Page>> {
-        self.shelf(shelf).lock().map.get(key).cloned()
+        let page = self.shelf(shelf).lock().map.get(key).cloned()?;
+        Some(page.unpacked())
     }
 
     /// Keeps `page` unless the cache was cleared after `generation` was taken.
     pub(crate) fn put(&self, shelf: Shelf, key: String, page: Arc<Page>, generation: u64) {
-        self.shelf(shelf).put(key, page, || self.generation() == generation);
+        self.shelf(shelf).put(key, page.packed(), || self.generation() == generation);
     }
 
     pub fn clear(&self) {
@@ -152,24 +248,56 @@ impl PageCache {
         self.generation.fetch_add(1, Ordering::SeqCst);
         *self.pages.lock() = CacheInner::default();
         *self.api.lock() = CacheInner::default();
-        self.corpora.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.corpora().kept.clear();
+        self.phrases().kept.clear();
     }
 
-    /// The search's texts for `key`, made by `make` the first time (and kept only if no `clear`
-    /// came after `generation`).
-    pub(crate) fn corpus<E>(
-        &self,
-        key: &str,
-        generation: u64,
-        make: impl FnOnce() -> Result<Arc<Vec<crate::search::Doc>>, E>,
-    ) -> Result<Arc<Vec<crate::search::Doc>>, E> {
-        if let Some(c) = self.corpora.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
-            return Ok(c.clone());
+    /// Lets go of what was prepared for languages not used for a while; whether there was any.
+    pub fn drop_idle(&self, now: Instant) -> bool {
+        let corpora = self.corpora().drop_idle(now);
+        self.phrases().drop_idle(now) || corpora
+    }
+
+    fn corpora(&self) -> std::sync::MutexGuard<'_, Recent<Vec<crate::search::Doc>>> {
+        self.corpora.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn phrases(&self) -> std::sync::MutexGuard<'_, Recent<Phrases>> {
+        self.phrases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The phrases of a site's articles in a language. Called with the DB's lock held, so they
+    /// are made once.
+    fn link_phrases(&self, c: &Connection, m: &Manifest, lang: &str, generation: u64) -> rusqlite::Result<Arc<Phrases>> {
+        let key = format!("{}\0{lang}", m.id);
+        if let Some(p) = self.phrases().get(&key) {
+            return Ok(p);
+        }
+        let rows = db::link_phrases(c, &m.id, lang)?;
+        let made = Arc::new(Phrases::new(rows.iter().filter_map(|(kind, slug, keywords)| Some((m.article_path(kind, slug, lang)?, keywords.as_str())))));
+        let mut kept = self.phrases();
+        if self.generation() == generation {
+            kept.put(&key, made.clone(), made.bytes());
+        }
+        Ok(made)
+    }
+
+    /// The search's texts for `key`, made by `make` when they are not kept (and kept only if no
+    /// `clear` came after `generation`).
+    pub(crate) fn corpus<E>(&self, key: &str, generation: u64, make: impl FnOnce() -> Result<Corpus, E>) -> Result<Corpus, E> {
+        if let Some(c) = self.corpora().get(key) {
+            return Ok(c);
+        }
+        let _one = self.preparing.lock().unwrap_or_else(|e| e.into_inner());
+        // made by another request meanwhile
+        if let Some(c) = self.corpora().get(key) {
+            return Ok(c);
         }
         let made = make()?;
-        let mut corpora = self.corpora.lock().unwrap_or_else(|e| e.into_inner());
+        let mut corpora = self.corpora();
         if self.generation() == generation {
-            corpora.insert(key.to_owned(), made.clone());
+            let bytes = made.iter().map(crate::search::Doc::bytes).sum();
+            corpora.put(key, made.clone(), bytes);
         }
         Ok(made)
     }
@@ -236,7 +364,11 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &
     }
     let generation = st.pages.generation();
     let result = st.db.with(|c| {
-        Ok(match want {
+        // made while this request waited for the DB: a burst of them makes it once
+        if let Some(p) = st.pages.get(shelf, &key) {
+            return Ok(Some(p));
+        }
+        let page = match want {
             Want::SitemapIndex => Some(sitemap_index(c, site, m)?),
             Want::Sitemap(n) => sitemap(c, m, n)?,
             Want::Articles => Some(api_articles(c, m, query)?),
@@ -244,7 +376,7 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &
             Want::Article { lang, kind, slug, canonical } => match db::article(c, &m.id, &kind, &slug)? {
                 Some(a) if a.is_published() => {
                     if canonical {
-                        render_article(c, site, m, &lang, &a, false)?.map(Page::html)
+                        render_article(c, (&st.pages, generation), site, m, &lang, &a, false)?.map(Page::html)
                     } else if db::text(c, a.id, &lang)?.is_some() {
                         Some(Page::redirect(format!("{path}/")))
                     } else {
@@ -253,14 +385,15 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &
                 }
                 _ => None,
             },
-        })
+        };
+        let page = page.map(Arc::new);
+        if let Some(p) = &page {
+            st.pages.put(shelf, key.clone(), p.clone(), generation);
+        }
+        Ok(page)
     });
     match result {
-        Ok(Some(page)) => {
-            let page = Arc::new(page);
-            st.pages.put(shelf, key, page.clone(), generation);
-            Answer::Page(page)
-        }
+        Ok(Some(page)) => Answer::Page(page),
         Ok(None) => Answer::Pass,
         Err(e) => {
             eprintln!("render error for {path}: {e}");
@@ -271,6 +404,7 @@ pub fn answer(st: &AppState, site_idx: usize, m: &Manifest, path: &str, query: &
 
 /// `/admin/preview/<id>/<lang>`: the article in that language whatever its status.
 pub fn preview(st: &AppState, id: i64, lang: &str) -> Result<Option<String>, String> {
+    let generation = st.pages.generation();
     st.db
         .with(|c| {
             let Some(a) = db::article_by_id(c, id)? else { return Ok(None) };
@@ -278,7 +412,7 @@ pub fn preview(st: &AppState, id: i64, lang: &str) -> Result<Option<String>, Str
             if m.lang(lang).is_none() {
                 return Ok(None);
             }
-            render_article(c, site, &m, lang, &a, true)
+            render_article(c, (&st.pages, generation), site, &m, lang, &a, true)
         })
         .map_err(|e| e.to_string())
 }
@@ -323,6 +457,7 @@ pub const TITLE_MAX: usize = 60;
 
 fn render_article(
     c: &Connection,
+    (pages, generation): (&PageCache, u64),
     site: &Site,
     m: &Manifest,
     lang: &str,
@@ -339,12 +474,7 @@ fn render_article(
     let image_size = |src: &str| imagesize::local_file(&site.dir, &m.origin, src).and_then(|p| imagesize::of_file(&p));
     // the other published articles' search phrases, as links (in a draft's preview too)
     let auto_links = if m.auto_links > 0 {
-        let rows = db::link_phrases(c, &m.id, lang)?;
-        let targets = rows
-            .iter()
-            .filter(|(kind, slug, _)| !(*kind == a.kind && *slug == a.slug))
-            .filter_map(|(kind, slug, keywords)| Some((m.article_path(kind, slug, lang)?, keywords.as_str())));
-        Some(AutoLinks::new(m.auto_links, &text.keywords, targets))
+        Some(AutoLinks::new(m.auto_links, &path, &text.keywords, pages.link_phrases(c, m, lang, generation)?))
     } else {
         None
     };
@@ -763,8 +893,9 @@ fn render_list(c: &Connection, site: &Site, m: &Manifest, lang: &str, kind: &str
 // ---------------------------------------------------------------- sitemaps
 
 pub const SITEMAP_MAX_URLS: i64 = 50_000;
-/// Stay well under the 50 MB limit for one sitemap file.
-pub const SITEMAP_MAX_BYTES: i64 = 40 * 1024 * 1024;
+/// A sitemap file is made in memory for whoever asks, so it is kept far below the 50 MB search
+/// engines take: a bigger site has more files, not bigger ones.
+pub const SITEMAP_MAX_BYTES: i64 = 4 * 1024 * 1024;
 
 /// Estimated bytes of `n` URLs that each carry `n` language alternates.
 fn url_bytes(n: i64) -> i64 {
@@ -868,13 +999,12 @@ fn sitemap_index(c: &Connection, site: &Site, m: &Manifest) -> rusqlite::Result<
         let _ = writeln!(x, "<sitemap><loc>{}</loc></sitemap>", escape(&m.url(&format!("/sitemap-articles-{n}.xml"))));
     }
     x.push_str("</sitemapindex>\n");
-    Ok(Page { status: 200, content_type: XML, cache_control: "public, max-age=3600", location: None, body: x.into() })
+    Ok(Page::new(200, XML, "public, max-age=3600", x))
 }
 
 fn sitemap(c: &Connection, m: &Manifest, n: usize) -> rusqlite::Result<Option<Page>> {
     let parts = sitemap_parts(c, m)?;
     let Some(&(from, to)) = n.checked_sub(1).and_then(|i| parts.get(i)) else { return Ok(None) };
-    let rows = db::sitemap_rows(c, &m.id, &m.codes(), from, to)?;
     let mut x = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" \
          xmlns:xhtml=\"http://www.w3.org/1999/xhtml\" xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">\n",
@@ -893,20 +1023,20 @@ fn sitemap(c: &Connection, m: &Manifest, n: usize) -> rusqlite::Result<Option<Pa
             sitemap_urls(&mut x, m, &entries);
         }
     }
-    for group in rows.chunk_by(|a, b| a.id == b.id) {
+    db::sitemap_articles(c, &m.id, &m.codes(), (from, to), |kind, slug, rows| {
         // in the site's language order
         let entries: Vec<(&Language, String, &str, Vec<String>)> = m
             .languages
             .iter()
             .filter_map(|l| {
-                let r = group.iter().find(|r| r.lang == l.code)?;
-                Some((l, m.url(&m.article_path(&r.kind, &r.slug, &r.lang)?), r.updated.as_str(), own_images(m, &r.body)))
+                let r = rows.iter().find(|r| r.lang == l.code)?;
+                Some((l, m.url(&m.article_path(kind, slug, &r.lang)?), r.updated.as_str(), own_images(m, &r.body)))
             })
             .collect();
         sitemap_urls(&mut x, m, &entries);
-    }
+    })?;
     x.push_str("</urlset>\n");
-    Ok(Some(Page { status: 200, content_type: XML, cache_control: "public, max-age=3600", location: None, body: x.into() }))
+    Ok(Some(Page::new(200, XML, "public, max-age=3600", x)))
 }
 
 // ---------------------------------------------------------------- /_api/articles
@@ -960,13 +1090,7 @@ fn api_articles(c: &Connection, m: &Manifest, query: &str) -> rusqlite::Result<P
             })
         })
         .collect();
-    Ok(Page {
-        status: 200,
-        content_type: JSON,
-        cache_control: "public, max-age=300",
-        location: None,
-        body: serde_json::to_vec(&out).unwrap_or_default().into(),
-    })
+    Ok(Page::new(200, JSON, "public, max-age=300", serde_json::to_vec(&out).unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -1023,6 +1147,27 @@ mod tests {
     }
 
     #[test]
+    fn the_searchs_texts_stay_within_budget() {
+        let c = PageCache::new(10_000);
+        let g = c.generation();
+        let texts = |n: usize| Ok::<_, ()>(Arc::new(vec![crate::search::Doc::of_bytes(n)]));
+        for l in ["en", "ru", "de"] {
+            c.corpus(l, g, || texts(3000)).unwrap();
+        }
+        // `en` is used again, so `ru` is the one to go
+        c.corpus("en", g, || -> Result<Corpus, ()> { panic!("kept") }).unwrap();
+        c.corpus("fr", g, || texts(3000)).unwrap();
+        let kept: Vec<String> = c.corpora().kept.iter().map(|k| k.key.clone()).collect();
+        assert_eq!(kept, ["de", "en", "fr"]);
+        // one language bigger than the budget still works, alone
+        c.corpus("ja", g, || texts(50_000)).unwrap();
+        assert_eq!(c.corpora().kept.len(), 1);
+        // nobody searches: nothing is kept
+        assert!(!c.drop_idle(Instant::now()));
+        assert!(c.drop_idle(Instant::now() + IDLE) && c.corpora().kept.is_empty());
+    }
+
+    #[test]
     fn nothing_read_before_a_clear_is_kept_after_it() {
         let c = PageCache::new(64 * 1024);
         // a render takes the generation and reads the DB; a write and its clear come; the render ends
@@ -1033,12 +1178,12 @@ mod tests {
         assert!(c.get(Shelf::Pages, "k").is_none() && c.get(Shelf::Api, "a").is_none());
         let made = c.corpus("en", g, || Ok::<_, ()>(Arc::new(Vec::new()))).unwrap();
         assert!(made.is_empty());
-        assert!(c.corpora.lock().unwrap().is_empty(), "the old texts are not kept");
+        assert!(c.corpora().kept.is_empty(), "the old texts are not kept");
         // a render that started after the clear is kept
         let g = c.generation();
         c.put(Shelf::Pages, "k".into(), Arc::new(Page::html("new".into())), g);
         assert_eq!(c.get(Shelf::Pages, "k").unwrap().body, "new");
         c.corpus("en", g, || Ok::<_, ()>(Arc::new(Vec::new()))).unwrap();
-        assert_eq!(c.corpora.lock().unwrap().len(), 1);
+        assert_eq!(c.corpora().kept.len(), 1);
     }
 }

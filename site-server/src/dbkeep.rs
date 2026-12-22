@@ -10,7 +10,8 @@
 //!   it puts back the newest copy it can read and keeps the newer file beside it
 //!   (`<file>.newer-<unix time>`), or stops and says why. A rolled-back version never works on
 //!   tables it does not know.
-//! - A copy a day (`backups/<name>-<YYYY-MM-DD>.sqlite`), the newest few kept.
+//! - A copy a day (`backups/<name>-<YYYY-MM-DD>.sqlite`), the newest `KEEP_MAX` kept at most; how
+//!   many is chosen in the admin (`set_keep`) or by a variable.
 //!
 //! The copies are made with `VACUUM INTO`, a consistent picture that does not hold up the
 //! writer. They are written under a temporary name and renamed when whole. The folder
@@ -36,7 +37,10 @@ pub struct Schema {
 }
 
 /// Copies made before a change of the tables that are kept, per file.
-const KEEP_BEFORE: usize = 5;
+const KEEP_BEFORE: usize = 2;
+
+/// The most daily copies kept, and how many are when nobody chose: each is as big as the file.
+pub const KEEP_MAX: usize = 2;
 
 /// Where the copies of the file go: `BACKUP_DIR`, or `backups` next to the file.
 pub fn folder(db: &Path) -> PathBuf {
@@ -46,9 +50,53 @@ pub fn folder(db: &Path) -> PathBuf {
     }
 }
 
-/// How many daily copies to keep: the variable `var`, else `default`; `0` makes none.
-pub fn keep(var: &str, default: usize) -> usize {
-    std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+/// Where the number chosen in the admin is: a file next to the program's main one.
+fn chosen(db: &Path) -> PathBuf {
+    db.with_extension("copies")
+}
+
+/// How many daily copies to keep: what was chosen in the admin (`db` is the program's main
+/// file), else the variable `var`, else `KEEP_MAX`, which is also the most; `0` makes none.
+pub fn keep(db: &Path, var: &str) -> usize {
+    let number = |v: String| v.trim().parse::<usize>().ok();
+    let n = fs::read_to_string(chosen(db)).ok().and_then(number).or_else(|| std::env::var(var).ok().and_then(number));
+    n.unwrap_or(KEEP_MAX).min(KEEP_MAX)
+}
+
+/// Remembers the number chosen in the admin and removes the copies of `names` beyond it (`0`:
+/// no more are made, the ones there are stay).
+pub fn set_keep(db: &Path, n: usize, names: &[&str]) -> Result<(), String> {
+    if n > KEEP_MAX {
+        return Err(format!("at most {KEEP_MAX} copies"));
+    }
+    let (file, part) = (chosen(db), db.with_extension("copies.part"));
+    fs::write(&part, n.to_string()).and_then(|()| fs::rename(&part, &file)).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    if n > 0 {
+        for name in names {
+            prune(&folder(db), name, n, daily_date);
+        }
+    }
+    Ok(())
+}
+
+/// The copies there are of `names`, the newest first, for the admin: `daily`, or made before a
+/// change of the tables; `at` in unix seconds.
+pub fn copies(db: &Path, names: &[&str]) -> Vec<serde_json::Value> {
+    let mut found: Vec<(i64, serde_json::Value)> = Vec::new();
+    for e in fs::read_dir(folder(db)).into_iter().flatten().flatten() {
+        let Ok(file) = e.file_name().into_string() else { continue };
+        let Some(stem) = file.strip_suffix(".sqlite") else { continue };
+        let Some((name, rest)) = names.iter().find_map(|n| Some((*n, stem.strip_prefix(n)?.strip_prefix('-')?))) else { continue };
+        let daily = daily_date(rest).is_some();
+        if !daily && before_time(rest).is_none() {
+            continue;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        let at = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+        found.push((at, serde_json::json!({ "name": name, "daily": daily, "at": at, "bytes": m.len() })));
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|f| f.1).collect()
 }
 
 /// Opens the file for the program, before its own tables and changes. When the program is older
@@ -103,6 +151,7 @@ pub fn daily(path: &Path, name: &str, keep: usize) -> Result<bool, String> {
     let dir = folder(path);
     let stem = format!("{name}-{}", date(now()));
     if dir.join(format!("{stem}.sqlite")).exists() {
+        prune(&dir, name, keep, daily_date);
         return Ok(false);
     }
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| e.to_string())?;
@@ -353,6 +402,28 @@ mod tests {
             assert_eq!(fs::metadata(d.join("backups").join(&today)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(!daily(&path, "t", 0).unwrap(), "0: none");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn how_many_copies_is_chosen() {
+        let d = dir("chosen");
+        let path = d.join("t.sqlite");
+        fs::create_dir_all(d.join("backups")).unwrap();
+        for old in ["t-2020-01-01.sqlite", "t-2020-01-02.sqlite", "t-2020-01-03.sqlite", "u-2020-01-01.sqlite", "t-schema0-5.sqlite", "t-notes.sqlite"] {
+            fs::write(d.join("backups").join(old), b"12345").unwrap();
+        }
+        assert_eq!(keep(&path, "NO_SUCH_VARIABLE"), KEEP_MAX);
+        assert!(set_keep(&path, KEEP_MAX + 1, &["t"]).is_err());
+        // no more copies: the ones there are stay
+        set_keep(&path, 0, &["t"]).unwrap();
+        assert_eq!((keep(&path, "NO_SUCH_VARIABLE"), copies(&d).len()), (0, 6));
+        set_keep(&path, 1, &["t"]).unwrap();
+        assert_eq!(keep(&path, "NO_SUCH_VARIABLE"), 1);
+        assert_eq!(copies(&d), ["t-2020-01-03.sqlite", "t-notes.sqlite", "t-schema0-5.sqlite", "u-2020-01-01.sqlite"]);
+        let told = super::copies(&path, &["t", "u"]);
+        assert_eq!(told.len(), 3);
+        assert_eq!(told.iter().filter(|c| c["daily"] == true && c["bytes"] == 5).count(), 2);
         fs::remove_dir_all(&d).unwrap();
     }
 
