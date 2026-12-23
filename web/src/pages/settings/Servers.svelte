@@ -66,7 +66,7 @@
 		{#if adding}
 			<form class="form" onsubmit={addServer}>
 				<p class="muted small">Сервер сайтов отдаёт статьи и посещаемость админке по ключу. Задайте на нём переменную <span class="mono">ADMIN_API_KEY</span> (например, <span class="mono">openssl rand -hex 32</span>), перезапустите его и введите тот же ключ здесь.</p>
-				<label class="field"><span class="label">Адрес сервера</span><input class="input" required placeholder="https://pdfmx.com" bind:value={form.url} /></label>
+				<label class="field"><span class="label">Адрес сервера</span><input class="input" required placeholder="https://tools.example.com" bind:value={form.url} /></label>
 				<label class="field"><span class="label">Ключ API</span><input class="input mono" required type="password" autocomplete="off" bind:value={form.key} /></label>
 				<label class="field"><span class="label">Название (необязательно)</span><input class="input" placeholder="Основной сервер" bind:value={form.name} /></label>
 				<div class="row">

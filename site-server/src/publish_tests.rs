@@ -19,7 +19,7 @@ fn now() -> i64 {
 
 /// A new draft `slug` (en, and ru with `ru`) through the API; its id.
 async fn draft(st: &Shared, slug: &str, ru: bool) -> i64 {
-    let new = json!({ "site": "pdf", "type": "guides", "slug": slug,
+    let new = json!({ "site": "tools", "type": "guides", "slug": slug,
         "text": { "title": "Scheduled", "description": "D", "h1": "Scheduled H1", "body": "Body\n\n## A\n" } });
     let res = send(st, Req::write(Method::POST, "/admin/api/articles", new)).await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -36,11 +36,11 @@ async fn set_status(st: &Shared, id: i64, body: Value) -> Response {
 }
 
 async fn article(st: &Shared, id: i64) -> Value {
-    json_of(send(st, Req::get("pdfmx.com", &format!("/admin/api/articles/{id}")).auth()).await).await["article"].clone()
+    json_of(send(st, Req::get("tools.example.com", &format!("/admin/api/articles/{id}")).auth()).await).await["article"].clone()
 }
 
 async fn status_of(st: &Shared, path: &str) -> StatusCode {
-    get(st, "pdfmx.com", path).await.status()
+    get(st, "tools.example.com", path).await.status()
 }
 
 async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -63,7 +63,7 @@ async fn a_scheduled_article_goes_out_on_the_second() {
     assert_eq!(v["article"]["status"], "scheduled");
     assert_eq!(v["article"]["publish_at"], rfc3339(at));
     assert!(v["article"]["published"].is_null());
-    assert_eq!(json_of(send(&f.st, Req::get("pdfmx.com", "/admin/api/articles?status=scheduled").auth()).await).await["total"], 1);
+    assert_eq!(json_of(send(&f.st, Req::get("tools.example.com", "/admin/api/articles?status=scheduled").auth()).await).await["total"], 1);
 
     // nothing of it shows before its time
     let hidden = |f: &Fixture| {
@@ -71,9 +71,9 @@ async fn a_scheduled_article_goes_out_on_the_second() {
         async move {
             assert_eq!(status_of(&st, "/guides/on-time/").await, StatusCode::NOT_FOUND);
             assert_eq!(status_of(&st, "/ru/guides/on-time/").await, StatusCode::NOT_FOUND);
-            assert!(!text_of(get(&st, "pdfmx.com", "/guides/").await).await.contains("on-time"));
-            assert!(!text_of(get(&st, "pdfmx.com", "/sitemap-articles-1.xml").await).await.contains("on-time"));
-            assert!(!text_of(get(&st, "pdfmx.com", "/_api/articles?type=guides").await).await.contains("on-time"));
+            assert!(!text_of(get(&st, "tools.example.com", "/guides/").await).await.contains("on-time"));
+            assert!(!text_of(get(&st, "tools.example.com", "/sitemap-articles-1.xml").await).await.contains("on-time"));
+            assert!(!text_of(get(&st, "tools.example.com", "/_api/articles?type=guides").await).await.contains("on-time"));
         }
     };
     hidden(&f).await;
@@ -86,9 +86,9 @@ async fn a_scheduled_article_goes_out_on_the_second() {
     tokio::time::sleep(due.duration_since(SystemTime::now()).unwrap_or_default()).await;
     assert_eq!(status_of(&f.st, "/guides/on-time/").await, StatusCode::OK);
     assert_eq!(status_of(&f.st, "/ru/guides/on-time/").await, StatusCode::OK);
-    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/").await).await.contains("/guides/on-time/"));
-    assert!(text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await.contains("https://pdfmx.com/ru/guides/on-time/"));
-    assert!(text_of(get(&f.st, "pdfmx.com", "/_api/articles?type=guides").await).await.contains("on-time"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/guides/").await).await.contains("/guides/on-time/"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/sitemap-articles-1.xml").await).await.contains("https://tools.example.com/ru/guides/on-time/"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/_api/articles?type=guides").await).await.contains("on-time"));
     let a = article(&f.st, id).await;
     assert_eq!(a["status"], "published");
     // first published at the time it was scheduled for
@@ -195,8 +195,8 @@ fn an_older_database_takes_scheduled_articles() {
              CREATE TABLE articles (id INTEGER PRIMARY KEY, site TEXT NOT NULL, type TEXT NOT NULL, slug TEXT NOT NULL, tool TEXT, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','published')), created TEXT NOT NULL, published TEXT, UNIQUE (site, type, slug));
              CREATE TABLE texts (article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, lang TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, h1 TEXT NOT NULL, lead TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, faq TEXT NOT NULL DEFAULT '[]', version INTEGER NOT NULL DEFAULT 1, source_version INTEGER, updated TEXT NOT NULL, PRIMARY KEY (article_id, lang));
              CREATE TABLE revisions (id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE, lang TEXT NOT NULL, saved TEXT NOT NULL, author TEXT NOT NULL, data TEXT NOT NULL);
-             INSERT INTO articles VALUES (1, 'pdf', 'guides', 'old', NULL, 'published', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
-             INSERT INTO articles VALUES (2, 'pdf', 'guides', 'later', NULL, 'draft', '2026-01-01T00:00:00Z', NULL);
+             INSERT INTO articles VALUES (1, 'tools', 'guides', 'old', NULL, 'published', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
+             INSERT INTO articles VALUES (2, 'tools', 'guides', 'later', NULL, 'draft', '2026-01-01T00:00:00Z', NULL);
              INSERT INTO texts (article_id, lang, title, description, h1, body, updated) VALUES (1, 'en', 'Old', 'D', 'H', 'B', '2026-01-02T00:00:00Z');
              INSERT INTO texts (article_id, lang, title, description, h1, body, updated) VALUES (2, 'en', 'Later', 'D', 'H', 'B', '2026-01-02T00:00:00Z');
              INSERT INTO revisions (article_id, lang, saved, author, data) VALUES (2, 'en', '2026-01-02T00:00:00Z', 'a', '{}');",
@@ -267,7 +267,7 @@ fn with_indexnow(endpoint: &str) -> Fixture {
     let f = fixture_full(true, stats::geo::Source::Off, indexnow::IndexNow::with_timing(Some(endpoint.to_owned()), Duration::from_millis(20), Duration::from_millis(20)));
     let keyed = MANIFEST.replace(r#""logo": "/icon.png","#, &format!(r#""logo": "/icon.png", "indexNowKey": "{INDEXNOW_KEY}","#));
     assert_ne!(keyed, MANIFEST);
-    write(&f.pdf.0, "_site.json", &keyed);
+    write(&f.tools.0, "_site.json", &keyed);
     indexnow::spawn(f.st.clone());
     f
 }
@@ -284,31 +284,31 @@ async fn indexnow_hears_of_published_edited_and_removed_articles() {
     assert_eq!(set_status(&f.st, id, json!({ "status": "published" })).await.status(), StatusCode::OK);
     wait_for("the publication", || e.count() == 1).await;
     let first = e.got.lock().unwrap()[0].clone();
-    assert_eq!(first["host"], "pdfmx.com");
+    assert_eq!(first["host"], "tools.example.com");
     assert_eq!(first["key"], INDEXNOW_KEY);
-    assert_eq!(first["keyLocation"], format!("https://pdfmx.com/{INDEXNOW_KEY}.txt"));
+    assert_eq!(first["keyLocation"], format!("https://tools.example.com/{INDEXNOW_KEY}.txt"));
     let mut urls = e.urls();
     urls.sort();
-    assert_eq!(urls, ["https://pdfmx.com/guides/", "https://pdfmx.com/guides/announced/", "https://pdfmx.com/ru/guides/", "https://pdfmx.com/ru/guides/announced/"]);
+    assert_eq!(urls, ["https://tools.example.com/guides/", "https://tools.example.com/guides/announced/", "https://tools.example.com/ru/guides/", "https://tools.example.com/ru/guides/announced/"]);
 
     // an edit: that page
     let edit = json!({ "text": { "title": "Новое", "description": "О", "h1": "Новое H1", "body": "Иначе" } });
     assert_eq!(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), edit)).await.status(), StatusCode::OK);
     wait_for("the edit", || e.count() == 2).await;
-    assert_eq!(e.got.lock().unwrap()[1]["urlList"], json!(["https://pdfmx.com/ru/guides/announced/"]));
+    assert_eq!(e.got.lock().unwrap()[1]["urlList"], json!(["https://tools.example.com/ru/guides/announced/"]));
 
     // a new address: the old ones and the new ones
     assert_eq!(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}"), json!({ "slug": "renamed" }))).await.status(), StatusCode::OK);
     wait_for("the new address", || e.count() == 3).await;
     let moved = e.got.lock().unwrap()[2]["urlList"].clone();
-    for u in ["https://pdfmx.com/guides/announced/", "https://pdfmx.com/guides/renamed/", "https://pdfmx.com/ru/guides/renamed/"] {
+    for u in ["https://tools.example.com/guides/announced/", "https://tools.example.com/guides/renamed/", "https://tools.example.com/ru/guides/renamed/"] {
         assert!(moved.as_array().unwrap().contains(&json!(u)), "{u} in {moved}");
     }
 
     // taken down
     assert_eq!(set_status(&f.st, id, json!({ "status": "draft" })).await.status(), StatusCode::OK);
     wait_for("the take-down", || e.count() == 4).await;
-    assert!(e.got.lock().unwrap()[3]["urlList"].as_array().unwrap().contains(&json!("https://pdfmx.com/guides/renamed/")));
+    assert!(e.got.lock().unwrap()[3]["urlList"].as_array().unwrap().contains(&json!("https://tools.example.com/guides/renamed/")));
 
     // published at its time
     let at = now() + 60;
@@ -317,16 +317,16 @@ async fn indexnow_hears_of_published_edited_and_removed_articles() {
     assert_eq!(e.count(), 4, "a schedule is not a publication");
     assert_eq!(schedule::run(&f.st, at), [id]);
     wait_for("the scheduled publication", || e.count() == 5).await;
-    assert!(e.got.lock().unwrap()[4]["urlList"].as_array().unwrap().contains(&json!("https://pdfmx.com/ru/guides/renamed/")));
+    assert!(e.got.lock().unwrap()[4]["urlList"].as_array().unwrap().contains(&json!("https://tools.example.com/ru/guides/renamed/")));
 
     // deleted
     assert_eq!(send(&f.st, Req::write(Method::DELETE, &format!("/admin/api/articles/{id}"), json!({}))).await.status(), StatusCode::OK);
     wait_for("the deletion", || e.count() == 6).await;
-    assert!(e.got.lock().unwrap()[5]["urlList"].as_array().unwrap().contains(&json!("https://pdfmx.com/guides/renamed/")));
+    assert!(e.got.lock().unwrap()[5]["urlList"].as_array().unwrap().contains(&json!("https://tools.example.com/guides/renamed/")));
 
     // many addresses go in requests of at most 10,000
-    let (_, m) = f.st.site_by_manifest_id("pdf").unwrap();
-    f.st.indexnow.submit(&m, (0..25_000).map(|i| format!("https://pdfmx.com/x/{i}/")));
+    let (_, m) = f.st.site_by_manifest_id("tools").unwrap();
+    f.st.indexnow.submit(&m, (0..25_000).map(|i| format!("https://tools.example.com/x/{i}/")));
     wait_for("three batches", || e.count() == 9).await;
     let sizes: Vec<usize> = e.got.lock().unwrap()[6..].iter().map(|b| b["urlList"].as_array().unwrap().len()).collect();
     assert_eq!(sizes, [10_000, 10_000, 5_000]);

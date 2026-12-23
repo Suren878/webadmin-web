@@ -51,7 +51,7 @@ fn write(dir: &Path, rel: &str, body: &str) {
     std::fs::write(p, body).unwrap();
 }
 
-const MANIFEST: &str = r#"{ "id": "pdf", "name": "Online PDF Tools", "origin": "https://pdfmx.com", "defaultLang": "en",
+const MANIFEST: &str = r#"{ "id": "tools", "name": "Example Tools", "origin": "https://tools.example.com", "defaultLang": "en",
   "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},{"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"}],
   "unknown": {"note": "a key the server does not know, ignored"},
   "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":2},
@@ -86,13 +86,13 @@ fn list_shell(lang: &str, title: &str) -> String {
 
 pub struct Fixture {
     pub st: Shared,
-    pub pdf: TempDir,
-    pub tag: TempDir,
+    pub tools: TempDir,
+    pub photos: TempDir,
     _db: TempDir,
     pub db_path: PathBuf,
 }
 
-/// Site "pdf" (with `_site.json` and shells) and site "tagwipe" (a plain static build).
+/// Site "tools" (with `_site.json` and shells) and site "photos" (a plain static build).
 /// Two sites; with `admin`, the admin API (key [`KEY`]).
 fn fixture(admin: bool) -> Fixture {
     fixture_with(admin, stats::geo::Source::Off)
@@ -103,21 +103,21 @@ fn fixture_with(admin: bool, geo: stats::geo::Source) -> Fixture {
 }
 
 fn fixture_full(admin: bool, geo: stats::geo::Source, indexnow: indexnow::IndexNow) -> Fixture {
-    let (pdf, tag, dbdir) = (TempDir::new(), TempDir::new(), TempDir::new());
-    write(&pdf.0, "index.html", "pdf home");
-    write(&pdf.0, "404.html", "pdf 404");
-    write(&pdf.0, "sitemap-pages.xml", "<urlset/>");
-    write(&pdf.0, "_site.json", MANIFEST);
-    write(&pdf.0, "_site.json.br", "compressed");
-    write(&pdf.0, "_shell/article/index.html", &article_shell("en"));
-    write(&pdf.0, "ru/_shell/article/index.html", &article_shell("ru"));
-    write(&pdf.0, "_shell/list/index.html", &list_shell("en", "Guides &amp; tips"));
-    write(&pdf.0, "ru/_shell/list/index.html", &list_shell("ru", "Гайды"));
-    write(&tag.0, "index.html", "tagwipe home");
-    write(&tag.0, "404.html", "tagwipe 404");
+    let (tools, photos, dbdir) = (TempDir::new(), TempDir::new(), TempDir::new());
+    write(&tools.0, "index.html", "tools home");
+    write(&tools.0, "404.html", "tools 404");
+    write(&tools.0, "sitemap-pages.xml", "<urlset/>");
+    write(&tools.0, "_site.json", MANIFEST);
+    write(&tools.0, "_site.json.br", "compressed");
+    write(&tools.0, "_shell/article/index.html", &article_shell("en"));
+    write(&tools.0, "ru/_shell/article/index.html", &article_shell("ru"));
+    write(&tools.0, "_shell/list/index.html", &list_shell("en", "Guides &amp; tips"));
+    write(&tools.0, "ru/_shell/list/index.html", &list_shell("ru", "Гайды"));
+    write(&photos.0, "index.html", "photos home");
+    write(&photos.0, "404.html", "photos 404");
     let db_path = dbdir.0.join("sites.sqlite");
     let st = Arc::new(AppState {
-        sites: vec![sites::Site::new("pdfmx.com", &pdf.0), sites::Site::new("tagwipe.com", &tag.0)],
+        sites: vec![sites::Site::new("tools.example.com", &tools.0), sites::Site::new("photos.example.org", &photos.0)],
         api: admin.then(|| access::ApiKey::new(KEY).unwrap()),
         db: db::Db::open(&db_path).unwrap(),
         stats: Some(stats::Stats::open(&dbdir.0.join("visits.sqlite"), geo, 730).unwrap()),
@@ -125,7 +125,7 @@ fn fixture_full(admin: bool, geo: stats::geo::Source, indexnow: indexnow::IndexN
         schedule: schedule::Schedule::default(),
         indexnow,
     });
-    Fixture { st, pdf, tag, _db: dbdir, db_path }
+    Fixture { st, tools, photos, _db: dbdir, db_path }
 }
 
 fn text(title: &str, body: &str) -> db::TextInput {
@@ -144,7 +144,7 @@ fn text(title: &str, body: &str) -> db::TextInput {
 fn add(st: &AppState, kind: &str, slug: &str, tool: Option<&str>, t: &db::TextInput, publish: bool) -> i64 {
     st.db
         .with(|c| {
-            let id = db::create(c, &db::NewArticle { site: "pdf", kind, slug, tool, lang: "en", text: t }, "test")?;
+            let id = db::create(c, &db::NewArticle { site: "tools", kind, slug, tool, lang: "en", text: t }, "test")?;
             if publish {
                 let a = db::article_by_id(c, id)?.unwrap();
                 db::set_status(c, &a, "published", None, &[])?;
@@ -191,7 +191,7 @@ impl<'a> Req<'a> {
         self
     }
     fn write(method: Method, path: &'a str, body: Value) -> Self {
-        Self { method, host: "pdfmx.com", path, auth: true, body: Some(body) }
+        Self { method, host: "tools.example.com", path, auth: true, body: Some(body) }
     }
 }
 
@@ -243,25 +243,25 @@ fn host_headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
 fn host_selection() {
     let f = fixture(false);
     let pick = |pairs: &[(&'static str, &'static str)]| f.st.site_for(&host_headers(pairs)).host.clone();
-    assert_eq!(pick(&[("host", "pdfmx.com")]), "pdfmx.com");
-    assert_eq!(pick(&[("host", "tagwipe.com")]), "tagwipe.com");
+    assert_eq!(pick(&[("host", "tools.example.com")]), "tools.example.com");
+    assert_eq!(pick(&[("host", "photos.example.org")]), "photos.example.org");
     // port, case, trailing dot and www. are ignored
-    assert_eq!(pick(&[("host", "tagwipe.com:8443")]), "tagwipe.com");
-    assert_eq!(pick(&[("host", "TagWipe.COM.")]), "tagwipe.com");
-    assert_eq!(pick(&[("host", "www.tagwipe.com")]), "tagwipe.com");
+    assert_eq!(pick(&[("host", "photos.example.org:8443")]), "photos.example.org");
+    assert_eq!(pick(&[("host", "Photos.EXAMPLE.ORG.")]), "photos.example.org");
+    assert_eq!(pick(&[("host", "www.photos.example.org")]), "photos.example.org");
     // unknown or missing host → first site
-    assert_eq!(pick(&[("host", "127.0.0.1:8080")]), "pdfmx.com");
-    assert_eq!(pick(&[("host", "[::1]:8080")]), "pdfmx.com");
-    assert_eq!(pick(&[("host", "evil.example")]), "pdfmx.com");
-    assert_eq!(pick(&[]), "pdfmx.com");
+    assert_eq!(pick(&[("host", "127.0.0.1:8080")]), "tools.example.com");
+    assert_eq!(pick(&[("host", "[::1]:8080")]), "tools.example.com");
+    assert_eq!(pick(&[("host", "evil.example")]), "tools.example.com");
+    assert_eq!(pick(&[]), "tools.example.com");
     // X-Forwarded-Host only when Host names no site
-    assert_eq!(pick(&[("host", "127.0.0.1:8080"), ("x-forwarded-host", "tagwipe.com")]), "tagwipe.com");
-    assert_eq!(pick(&[("host", "pdfmx.com"), ("x-forwarded-host", "tagwipe.com")]), "pdfmx.com");
+    assert_eq!(pick(&[("host", "127.0.0.1:8080"), ("x-forwarded-host", "photos.example.org")]), "photos.example.org");
+    assert_eq!(pick(&[("host", "tools.example.com"), ("x-forwarded-host", "photos.example.org")]), "tools.example.com");
 }
 
 #[test]
 fn host_normalization() {
-    assert_eq!(sites::normalize_host("PDFMX.com.:443"), "pdfmx.com");
+    assert_eq!(sites::normalize_host("TOOLS.example.com.:443"), "tools.example.com");
     assert_eq!(sites::normalize_host(" localhost:5173 "), "localhost");
     assert_eq!(sites::normalize_host("[::1]:8080"), "[::1]");
     assert_eq!(sites::normalize_host(""), "");
@@ -269,15 +269,15 @@ fn host_normalization() {
 
 #[test]
 fn sites_env() {
-    let s = sites::parse_sites(" pdfmx.com=/app/sites/pdf , TagWipe.com=/app/sites/tagwipe ,").unwrap();
+    let s = sites::parse_sites(" tools.example.com=/app/sites/tools , Photos.example.org=/app/sites/photos ,").unwrap();
     assert_eq!(
         s,
         vec![
-            ("pdfmx.com".to_owned(), PathBuf::from("/app/sites/pdf")),
-            ("tagwipe.com".to_owned(), PathBuf::from("/app/sites/tagwipe")),
+            ("tools.example.com".to_owned(), PathBuf::from("/app/sites/tools")),
+            ("photos.example.org".to_owned(), PathBuf::from("/app/sites/photos")),
         ]
     );
-    assert!(sites::parse_sites("pdfmx.com").is_err());
+    assert!(sites::parse_sites("tools.example.com").is_err());
     assert!(sites::parse_sites("=/x").is_err());
     assert!(sites::parse_sites("a.com=").is_err());
     assert!(sites::parse_sites("a.com=/x,A.com=/y").is_err());
@@ -302,23 +302,23 @@ fn private_paths() {
 #[tokio::test]
 async fn each_host_gets_its_own_site() {
     let f = fixture(false);
-    let res = get(&f.st, "pdfmx.com", "/").await;
+    let res = get(&f.st, "tools.example.com", "/").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
     assert_eq!(res.headers()["cross-origin-opener-policy"], "same-origin");
     assert_eq!(res.headers()[header::CONTENT_SECURITY_POLICY], "frame-ancestors 'none'");
     assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-    assert_eq!(text_of(res).await, "pdf home");
+    assert_eq!(text_of(res).await, "tools home");
 
-    assert_eq!(text_of(get(&f.st, "tagwipe.com:443", "/").await).await, "tagwipe home");
-    assert_eq!(text_of(get(&f.st, "127.0.0.1:8080", "/").await).await, "pdf home");
+    assert_eq!(text_of(get(&f.st, "photos.example.org:443", "/").await).await, "photos home");
+    assert_eq!(text_of(get(&f.st, "127.0.0.1:8080", "/").await).await, "tools home");
 
-    let res = get(&f.st, "tagwipe.com", "/nope/").await;
+    let res = get(&f.st, "photos.example.org", "/nope/").await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert_eq!(res.headers()["cross-origin-opener-policy"], "same-origin");
-    assert_eq!(text_of(res).await, "tagwipe 404");
+    assert_eq!(text_of(res).await, "photos 404");
     // a site without _site.json has no article routes
-    assert_eq!(get(&f.st, "tagwipe.com", "/guides/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "photos.example.org", "/guides/").await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -329,9 +329,9 @@ async fn build_internals_are_never_served() {
         "/%5Fsite.json", "//_shell/article/index.html", "/./_shell/list/index.html",
     ] {
         // with valid admin credentials too: these files are only read by the server itself
-        let res = send(&f.st, Req::get("pdfmx.com", path).auth()).await;
+        let res = send(&f.st, Req::get("tools.example.com", path).auth()).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(text_of(res).await, "pdf 404", "{path}");
+        assert_eq!(text_of(res).await, "tools 404", "{path}");
     }
 }
 
@@ -339,29 +339,29 @@ async fn build_internals_are_never_served() {
 async fn no_redirect_to_another_site() {
     let f = fixture(true);
     for path in ["//evil.example/index.html", "//evil.example/", "/\\evil.example/index.html"] {
-        let res = get(&f.st, "pdfmx.com", path).await;
+        let res = get(&f.st, "tools.example.com", path).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
         assert!(res.headers().get(header::LOCATION).is_none(), "{path}");
     }
     // the site's own `/x/index.html` still goes to `/x/`
-    let res = get(&f.st, "pdfmx.com", "/index.html").await;
+    let res = get(&f.st, "tools.example.com", "/index.html").await;
     assert_eq!(res.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/"));
 }
 
 #[tokio::test]
 async fn missing_pages_answer_in_the_language_of_the_address() {
     let f = fixture(false);
-    write(&f.pdf.0, "_shell/404/index.html", "pdf 404 en");
-    write(&f.pdf.0, "ru/_shell/404/index.html", "pdf 404 ru");
+    write(&f.tools.0, "_shell/404/index.html", "tools 404 en");
+    write(&f.tools.0, "ru/_shell/404/index.html", "tools 404 ru");
     for (path, want) in [
-        ("/nope/", "pdf 404 en"),
-        ("/ru/nope/", "pdf 404 ru"),
-        ("/ru/_shell/article/index.html", "pdf 404 ru"),
+        ("/nope/", "tools 404 en"),
+        ("/ru/nope/", "tools 404 ru"),
+        ("/ru/_shell/article/index.html", "tools 404 ru"),
         // not one of the site's languages
-        ("/de/nope/", "pdf 404 en"),
-        ("/russian/", "pdf 404 en"),
+        ("/de/nope/", "tools 404 en"),
+        ("/russian/", "tools 404 en"),
     ] {
-        let res = get(&f.st, "pdfmx.com", path).await;
+        let res = get(&f.st, "tools.example.com", path).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
         assert_eq!(text_of(res).await, want, "{path}");
     }
@@ -370,7 +370,7 @@ async fn missing_pages_answer_in_the_language_of_the_address() {
 #[tokio::test]
 async fn cache_headers_and_the_sites_own_immutable_folders() {
     let f = fixture(false);
-    for site in [&f.pdf.0, &f.tag.0] {
+    for site in [&f.tools.0, &f.photos.0] {
         write(site, "_app/immutable/app.js", "js");
         write(site, "ocr/5/eng.traineddata", "data");
         write(site, "ocr/5/index.html", "<!doctype html>ocr");
@@ -385,7 +385,7 @@ async fn cache_headers_and_the_sites_own_immutable_folders() {
         }
     };
     const YEAR: &str = "public, max-age=31536000, immutable";
-    for host in ["pdfmx.com", "tagwipe.com"] {
+    for host in ["tools.example.com", "photos.example.org"] {
         assert_eq!(cache(host, "/_app/immutable/app.js").await, YEAR);
         // nothing else is frozen unless the site says so
         assert_eq!(cache(host, "/ocr/5/eng.traineddata").await, "public, max-age=3600");
@@ -393,20 +393,20 @@ async fn cache_headers_and_the_sites_own_immutable_folders() {
         assert_eq!(cache(host, "/ocr/5/").await, "no-cache");
     }
     // the site lists its own folders in `_site.json`
-    write(&f.pdf.0, "_site.json", &MANIFEST.replace(r#""logo": "/icon.png","#, r#""logo": "/icon.png", "immutable": ["/ocr/", "/"],"#));
-    assert_eq!(cache("pdfmx.com", "/ocr/5/eng.traineddata").await, YEAR);
+    write(&f.tools.0, "_site.json", &MANIFEST.replace(r#""logo": "/icon.png","#, r#""logo": "/icon.png", "immutable": ["/ocr/", "/"],"#));
+    assert_eq!(cache("tools.example.com", "/ocr/5/eng.traineddata").await, YEAR);
     // a page never, and `/` is not a folder the site may freeze
-    assert_eq!(cache("pdfmx.com", "/ocr/5/").await, "no-cache");
-    assert_eq!(cache("pdfmx.com", "/logo.svg").await, "public, max-age=3600");
+    assert_eq!(cache("tools.example.com", "/ocr/5/").await, "no-cache");
+    assert_eq!(cache("tools.example.com", "/logo.svg").await, "public, max-age=3600");
     // one site's list is its own
-    assert_eq!(cache("tagwipe.com", "/ocr/5/eng.traineddata").await, "public, max-age=3600");
+    assert_eq!(cache("photos.example.org", "/ocr/5/eng.traineddata").await, "public, max-age=3600");
 }
 
 #[tokio::test]
 async fn static_files_do_not_wait_for_the_database() {
     let f = fixture(false);
     seed(&f.st);
-    write(&f.pdf.0, "_app/immutable/app.js", "js");
+    write(&f.tools.0, "_app/immutable/app.js", "js");
     // something else (an admin write, a long sitemap) holds the one connection
     let (held, free) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
     let st = f.st.clone();
@@ -419,9 +419,9 @@ async fn static_files_do_not_wait_for_the_database() {
     });
     held.1.recv().unwrap();
     let wait = std::time::Duration::from_secs(2);
-    let file = tokio::time::timeout(wait, get(&f.st, "pdfmx.com", "/_app/immutable/app.js")).await;
-    let redirect = tokio::time::timeout(wait, get(&f.st, "pdfmx.com", "/guides/page/1/")).await;
-    let missing = tokio::time::timeout(wait, get(&f.st, "tagwipe.com", "/app.js")).await;
+    let file = tokio::time::timeout(wait, get(&f.st, "tools.example.com", "/_app/immutable/app.js")).await;
+    let redirect = tokio::time::timeout(wait, get(&f.st, "tools.example.com", "/guides/page/1/")).await;
+    let missing = tokio::time::timeout(wait, get(&f.st, "photos.example.org", "/app.js")).await;
     free.0.send(()).unwrap();
     holder.join().unwrap().unwrap();
     assert_eq!(text_of(file.expect("a file of the build is served without the DB")).await, "js");
@@ -429,7 +429,7 @@ async fn static_files_do_not_wait_for_the_database() {
     assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/"));
     assert_eq!(missing.expect("a site without articles").status(), StatusCode::NOT_FOUND);
     // and the pages that need it still work
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/second/").await.status(), StatusCode::OK);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/second/").await.status(), StatusCode::OK);
 }
 
 // ---------------------------------------------------------------- articles
@@ -446,33 +446,33 @@ async fn article_images_and_search_head() {
     let f = fixture(false);
     seed(&f.st);
     for (rel, (w, h)) in [("img/cover.png", (1200, 675)), ("og/en.png", (1200, 630)), ("icon.png", (512, 512))] {
-        let p = f.pdf.0.join(rel);
+        let p = f.tools.0.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, png(w, h)).unwrap();
     }
     // no image in the text: the site's picture, with its size; the logo in the structured data
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/second/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/second/").await).await;
     assert!(h.contains("<meta name=\"robots\" content=\"index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1\">"), "{h}");
-    assert!(h.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/og/en.png\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image\" content=\"https://tools.example.com/og/en.png\">"), "{h}");
     assert!(h.contains("<meta property=\"og:image:alt\" content=\"Second H1\">"), "{h}");
     assert!(h.contains("<meta property=\"og:image:width\" content=\"1200\">\n<meta property=\"og:image:height\" content=\"630\">"), "{h}");
-    assert!(h.contains("\"image\":[\"https://pdfmx.com/og/en.png\"]"), "{h}");
-    assert!(h.contains("\"url\":\"https://pdfmx.com/icon.png\",\"width\":512"), "{h}");
+    assert!(h.contains("\"image\":[\"https://tools.example.com/og/en.png\"]"), "{h}");
+    assert!(h.contains("\"url\":\"https://tools.example.com/icon.png\",\"width\":512"), "{h}");
     assert!(!h.contains("\"keywords\""), "{h}");
 
     // images in the text: sizes, lazy after the first, a figure; the first one is the picture of shared links
-    let third = f.st.db.with(|c| db::article(c, "pdf", "guides", "third")).unwrap().unwrap();
+    let third = f.st.db.with(|c| db::article(c, "tools", "guides", "third")).unwrap().unwrap();
     let mut t = text("Third", "Intro.\n\n![A cover & more](/img/cover.png \"The cover\")\n\nMore ![x](/img/missing.webp).\n");
     t.keywords = Some("third guide, other".into());
     f.st.db.with(|c| db::save_text(c, third.id, "en", "en", &t, false, false, "test")).unwrap();
     f.st.pages.clear();
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/third/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/third/").await).await;
     assert!(h.contains("<figure><img src=\"/img/cover.png\" alt=\"A cover &amp; more\" width=\"1200\" height=\"675\" decoding=\"async\"><figcaption>The cover</figcaption></figure>"), "{h}");
     assert!(h.contains("<img src=\"/img/missing.webp\" alt=\"x\" loading=\"lazy\" decoding=\"async\">"), "{h}");
-    assert!(h.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/img/cover.png\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:image\" content=\"https://tools.example.com/img/cover.png\">"), "{h}");
     assert!(h.contains("<meta name=\"twitter:image:alt\" content=\"A cover &amp; more\">"), "{h}");
     assert!(h.contains("<meta property=\"og:image:height\" content=\"675\">"), "{h}");
-    assert!(h.contains("\"image\":[\"https://pdfmx.com/img/cover.png\",\"https://pdfmx.com/img/missing.webp\"]"), "{h}");
+    assert!(h.contains("\"image\":[\"https://tools.example.com/img/cover.png\",\"https://tools.example.com/img/missing.webp\"]"), "{h}");
     assert!(h.contains("\"keywords\":\"third guide, other\""), "{h}");
     assert_eq!(h.matches("og:image\"").count(), 1, "one picture: {h}");
     // keywords stay when a client sends none
@@ -481,11 +481,11 @@ async fn article_images_and_search_head() {
     assert_eq!(f.st.db.with(|c| db::text(c, third.id, "en")).unwrap().unwrap().keywords, "third guide, other");
 
     // the sitemap lists the article's own images; the list page has the site's picture
-    let x = text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await;
+    let x = text_of(get(&f.st, "tools.example.com", "/sitemap-articles-1.xml").await).await;
     assert!(x.contains("xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\""), "{x}");
-    assert!(x.contains("<image:image><image:loc>https://pdfmx.com/img/cover.png</image:loc></image:image><image:image><image:loc>https://pdfmx.com/img/missing.webp</image:loc></image:image></url>"), "{x}");
-    let l = text_of(get(&f.st, "pdfmx.com", "/guides/").await).await;
-    assert!(l.contains("<meta property=\"og:image\" content=\"https://pdfmx.com/og/en.png\">"), "{l}");
+    assert!(x.contains("<image:image><image:loc>https://tools.example.com/img/cover.png</image:loc></image:image><image:image><image:loc>https://tools.example.com/img/missing.webp</image:loc></image:image></url>"), "{x}");
+    let l = text_of(get(&f.st, "tools.example.com", "/guides/").await).await;
+    assert!(l.contains("<meta property=\"og:image\" content=\"https://tools.example.com/og/en.png\">"), "{l}");
 }
 
 /// The structured data of an article's page.
@@ -503,16 +503,16 @@ async fn article_author_is_the_sites_person() {
     let f = fixture(false);
     seed(&f.st);
     let post = |v: &Value| v["@graph"][0].clone();
-    let v = json_ld_of(&text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await);
-    let site = json!({ "@type": "Organization", "name": "Online PDF Tools", "url": "https://pdfmx.com/", "logo": { "@type": "ImageObject", "url": "https://pdfmx.com/icon.png" } });
+    let v = json_ld_of(&text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await);
+    let site = json!({ "@type": "Organization", "name": "Example Tools", "url": "https://tools.example.com/", "logo": { "@type": "ImageObject", "url": "https://tools.example.com/icon.png" } });
     assert_eq!(post(&v)["author"], site);
     assert_eq!(post(&v)["publisher"], site);
-    assert_eq!(post(&v)["mainEntityOfPage"], json!({ "@type": "WebPage", "@id": "https://pdfmx.com/guides/compress-pdf-for-email/" }));
+    assert_eq!(post(&v)["mainEntityOfPage"], json!({ "@type": "WebPage", "@id": "https://tools.example.com/guides/compress-pdf-for-email/" }));
 
     let with = |people: &str| {
         let m = MANIFEST.replacen("\"logo\": \"/icon.png\",", &format!("\"logo\": \"/icon.png\", {people},"), 1);
         assert_ne!(m, MANIFEST);
-        write(&f.pdf.0, "_site.json", &m);
+        write(&f.tools.0, "_site.json", &m);
         f.st.pages.clear();
     };
     with(
@@ -522,26 +522,26 @@ async fn article_author_is_the_sites_person() {
            "reviewer": "John Roe""#,
     );
     let jane = |d: &str| {
-        json!({ "@type": "Person", "name": "Jane Doe", "url": "https://pdfmx.com/about/", "description": d,
-                "image": "https://pdfmx.com/people/jane.webp", "sameAs": ["https://www.linkedin.com/in/jane-doe"] })
+        json!({ "@type": "Person", "name": "Jane Doe", "url": "https://tools.example.com/about/", "description": d,
+                "image": "https://tools.example.com/people/jane.webp", "sameAs": ["https://www.linkedin.com/in/jane-doe"] })
     };
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await;
     assert!(h.contains("\\u0026 tests"), "escaped in the script: {h}");
     let v = json_ld_of(&h);
     assert_eq!(post(&v)["author"], jane("Writes the guides & tests every tool."));
     assert_eq!(post(&v)["publisher"], site);
     assert_eq!(
         post(&v)["mainEntityOfPage"],
-        json!({ "@type": "WebPage", "@id": "https://pdfmx.com/guides/compress-pdf-for-email/", "reviewedBy": { "@type": "Person", "name": "John Roe" } })
+        json!({ "@type": "WebPage", "@id": "https://tools.example.com/guides/compress-pdf-for-email/", "reviewedBy": { "@type": "Person", "name": "John Roe" } })
     );
     // in Russian, the Russian line
-    let v = json_ld_of(&text_of(get(&f.st, "pdfmx.com", "/ru/guides/compress-pdf-for-email/").await).await);
+    let v = json_ld_of(&text_of(get(&f.st, "tools.example.com", "/ru/guides/compress-pdf-for-email/").await).await);
     assert_eq!(post(&v)["author"], jane("Пишет руководства и проверяет каждый инструмент."));
 
     // a person without a name, or of another shape, is no one: the site is the author again and the page still answers
     for people in [r#""author": { "url": "/about/" }, "reviewer": 7"#, r#""author": ["Jane"], "reviewer": { "name": "  " }"#] {
         with(people);
-        let res = get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await;
+        let res = get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await;
         assert_eq!(res.status(), StatusCode::OK, "{people}");
         let v = json_ld_of(&text_of(res).await);
         assert_eq!(post(&v)["author"], site, "{people}");
@@ -574,11 +574,11 @@ async fn search_phrases_link_to_their_articles() {
     add(&f.st, "guides", "linker", None, &t, true);
     keywords("linker", "email size limits");
     let autolinks = |n: &str| {
-        write(&f.pdf.0, "_site.json", &MANIFEST.replacen("\"logo\": \"/icon.png\",", &format!("\"logo\": \"/icon.png\", \"autoLinks\": {n},"), 1));
+        write(&f.tools.0, "_site.json", &MANIFEST.replacen("\"logo\": \"/icon.png\",", &format!("\"logo\": \"/icon.png\", \"autoLinks\": {n},"), 1));
         f.st.pages.clear();
     };
     let body = |h: String| h.split("<article>").nth(1).unwrap().split("</article>").next().unwrap().to_owned();
-    let page = || async { body(text_of(get(&f.st, "pdfmx.com", "/guides/linker/").await).await) };
+    let page = || async { body(text_of(get(&f.st, "tools.example.com", "/guides/linker/").await).await) };
 
     // off unless the site asks
     let h = page().await;
@@ -603,7 +603,7 @@ async fn search_phrases_link_to_their_articles() {
     autolinks("true");
     keywords("linker", "email size limits, compress for email");
     add(&f.st, "guides", "manual", None, &text("Manual", "Read [the guide](article:second). Then merge two files and split pages apart."), true);
-    let manual = body(text_of(get(&f.st, "pdfmx.com", "/guides/manual/").await).await);
+    let manual = body(text_of(get(&f.st, "tools.example.com", "/guides/manual/").await).await);
     assert_eq!(manual.matches("/guides/second/").count(), 1, "{manual}");
     assert!(manual.contains("<a href=\"/guides/third/\">split pages apart</a>"), "{manual}");
     let h = page().await;
@@ -612,7 +612,7 @@ async fn search_phrases_link_to_their_articles() {
 
     // a setting the server cannot read is none, and the site still answers
     autolinks("\"many\"");
-    let res = get(&f.st, "pdfmx.com", "/guides/linker/").await;
+    let res = get(&f.st, "tools.example.com", "/guides/linker/").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert!(!body(text_of(res).await).contains("<a "));
 }
@@ -621,17 +621,17 @@ async fn search_phrases_link_to_their_articles() {
 async fn article_page() {
     let f = fixture(false);
     seed(&f.st);
-    let res = get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await;
+    let res = get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
     let h = text_of(res).await;
-    assert!(h.starts_with("<!doctype html><html lang=\"en\"><head><title>Compress for email | Online PDF Tools</title>"), "{h}");
+    assert!(h.starts_with("<!doctype html><html lang=\"en\"><head><title>Compress for email | Example Tools</title>"), "{h}");
     assert!(!h.contains("<!--@@") && !h.contains("@@"), "no marker left: {h}");
     assert!(h.contains("<meta name=\"description\" content=\"About Compress for email\">"), "{h}");
-    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\">"));
-    assert!(h.contains("hreflang=\"en\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\""));
-    assert!(h.contains("hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/compress-pdf-for-email/\""));
-    assert!(h.contains("hreflang=\"x-default\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://tools.example.com/guides/compress-pdf-for-email/\">"));
+    assert!(h.contains("hreflang=\"en\" href=\"https://tools.example.com/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("hreflang=\"ru\" href=\"https://tools.example.com/ru/guides/compress-pdf-for-email/\""));
+    assert!(h.contains("hreflang=\"x-default\" href=\"https://tools.example.com/guides/compress-pdf-for-email/\""));
     assert!(h.contains("<meta property=\"og:type\" content=\"article\">"));
     assert!(h.contains("\"@type\":\"BlogPosting\"") && h.contains("\"@type\":\"BreadcrumbList\"") && h.contains("\"@type\":\"FAQPage\""));
     assert!(h.contains("\"name\":\"Guides & tips\"") || h.contains("\"name\":\"Guides \\u0026 tips\""), "{h}");
@@ -655,58 +655,58 @@ async fn article_page() {
     assert!(h.contains("<a class=\"list\" href=\"/guides/\">list</a><span class=\"min\">1 min</span>"));
 
     // the Russian text in the Russian shell; `langs` of a missing language → its list page
-    let h = text_of(get(&f.st, "pdfmx.com", "/ru/guides/compress-pdf-for-email/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/ru/guides/compress-pdf-for-email/").await).await;
     assert!(h.contains("<html lang=\"ru\">") && h.contains("<h1>Сжать для почты H1</h1>"));
     assert!(!h.contains("<nav class=\"toc\">"), "one h2 only: no toc");
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/second/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/second/").await).await;
     assert!(h.contains("<a href=\"/ru/guides/\" data-current=\"false\">Русский</a>"), "{h}");
     assert!(!h.contains("hreflang=\"ru\""), "{h}");
     assert!(!h.contains("data-tool"), "no tool: no slot");
 
     // `{{tool}}` in the body: the slot moves there, once
-    let main = f.st.db.with(|c| db::article(c, "pdf", "guides", "compress-pdf-for-email")).unwrap().unwrap();
+    let main = f.st.db.with(|c| db::article(c, "tools", "guides", "compress-pdf-for-email")).unwrap().unwrap();
     f.st.db
         .with(|c| db::save_text(c, main.id, "en", "en", &text("Compress for email", "Intro\n\n{{tool}}\n\n## A\n\nText.\n"), false, false, "test"))
         .unwrap();
     f.st.pages.clear();
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await;
     assert_eq!(h.matches("data-tool=").count(), 1, "{h}");
     let slot = h.find("data-tool=\"compress\"").unwrap();
     assert!(slot > h.find("Intro").unwrap() && slot < h.find("<h2 id=\"a\">").unwrap(), "{h}");
     assert!(!h.contains("{{tool}}"));
 
     // no Russian text → 404; missing slash → 301; unknown slug → 404
-    assert_eq!(get(&f.st, "pdfmx.com", "/ru/guides/second/").await.status(), StatusCode::NOT_FOUND);
-    let res = get(&f.st, "pdfmx.com", "/guides/second").await;
+    assert_eq!(get(&f.st, "tools.example.com", "/ru/guides/second/").await.status(), StatusCode::NOT_FOUND);
+    let res = get(&f.st, "tools.example.com", "/guides/second").await;
     assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/second/"));
-    let res = get(&f.st, "pdfmx.com", "/guides/nope/").await;
+    let res = get(&f.st, "tools.example.com", "/guides/nope/").await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(text_of(res).await, "pdf 404");
+    assert_eq!(text_of(res).await, "tools 404");
 }
 
 #[tokio::test]
 async fn drafts_only_through_signed_previews() {
     let f = fixture(true);
     let (a1, _, _, draft, _) = seed(&f.st);
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
     // the API key does not open drafts on the site
-    assert_eq!(send(&f.st, Req::get("pdfmx.com", "/guides/draft-one/").auth()).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(send(&f.st, Req::get("tools.example.com", "/guides/draft-one/").auth()).await.status(), StatusCode::NOT_FOUND);
     // drafts are not listed
-    assert!(!text_of(get(&f.st, "pdfmx.com", "/guides/").await).await.contains("draft-one"));
+    assert!(!text_of(get(&f.st, "tools.example.com", "/guides/").await).await.contains("draft-one"));
 
     // the article API hands out signed preview links, one per language with a text
-    let v = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{draft}")).auth()).await).await;
+    let v = json_of(send(&f.st, Req::get("tools.example.com", &format!("/admin/api/articles/{draft}")).auth()).await).await;
     let link = v["previews"]["en"].as_str().unwrap().to_owned();
     assert!(link.starts_with(&format!("/admin/preview/{draft}/en?until=")) && v["previews"]["ru"].is_null(), "{v}");
-    let res = get(&f.st, "pdfmx.com", &link).await;
+    let res = get(&f.st, "tools.example.com", &link).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
     let h = text_of(res).await;
     assert!(h.contains("<p class=\"draft\">DRAFT</p>") && h.contains("noindex"));
     // on the other site's host too (the admin opens it on the article's own site)
-    assert_eq!(get(&f.st, "tagwipe.com", &link).await.status(), StatusCode::OK);
+    assert_eq!(get(&f.st, "photos.example.org", &link).await.status(), StatusCode::OK);
     // the preview was not cached for everyone
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
 
     // without a signature, with someone else's, for another article or language, run out: no
     let forged = |from: &str, to: &str| link.replace(from, to);
@@ -719,45 +719,45 @@ async fn drafts_only_through_signed_previews() {
         forged(&format!("until={until}"), &format!("until={}", until + 10)),
         forged(&format!("until={until}"), "until=1000"),
     ] {
-        let res = get(&f.st, "pdfmx.com", &bad).await;
+        let res = get(&f.st, "tools.example.com", &bad).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{bad}");
         assert!(text_of(res).await.contains("устарела"), "{bad}");
     }
     // a key made from another API key does not fit
     let other = access::ApiKey::new("another-key-0123456789abcdef0123").unwrap();
-    assert_eq!(get(&f.st, "pdfmx.com", &other.preview_path(draft, "en")).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get(&f.st, "tools.example.com", &other.preview_path(draft, "en")).await.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn list_pages() {
     let f = fixture(false);
     seed(&f.st);
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/").await).await;
     // a list shell without its own <title>: the server gives it one, once
     assert_eq!(h.matches("<title>").count(), 1, "{h}");
     assert!(!h.contains("og:title"), "{h}");
-    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/\">"), "{h}");
-    assert!(h.contains("<meta property=\"og:url\" content=\"https://pdfmx.com/guides/\">"), "{h}");
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://tools.example.com/guides/\">"), "{h}");
+    assert!(h.contains("<meta property=\"og:url\" content=\"https://tools.example.com/guides/\">"), "{h}");
     assert!(h.contains("<h1>Guides &amp; tips</h1>"), "{h}");
     let items: Vec<&str> = h.match_indices("class=\"item\" href=\"").map(|(i, _)| &h[i + 19..i + 40]).collect();
     assert_eq!(items.len(), 2, "{h}");
     assert!(items[0].starts_with("/guides/third/") && items[1].starts_with("/guides/second/"), "{items:?}");
     assert!(h.contains("<a class=\"prev\" href=\"\"></a><a class=\"next\" href=\"/guides/page/2/\"></a><span class=\"page\">1/2</span>"));
-    assert!(h.contains("hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/\"") && h.contains("hreflang=\"x-default\""));
+    assert!(h.contains("hreflang=\"ru\" href=\"https://tools.example.com/ru/guides/\"") && h.contains("hreflang=\"x-default\""));
 
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/page/2/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/page/2/").await).await;
     assert!(h.contains("href=\"/guides/compress-pdf-for-email/\"") && h.contains("<span class=\"page\">2/2</span>"));
     assert!(h.contains("<a class=\"prev\" href=\"/guides/\"></a><a class=\"next\" href=\"\"></a>"));
-    assert!(h.contains("<link rel=\"canonical\" href=\"https://pdfmx.com/guides/page/2/\">") && !h.contains("hreflang"));
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/page/3/").await.status(), StatusCode::NOT_FOUND);
-    let res = get(&f.st, "pdfmx.com", "/guides/page/1/").await;
+    assert!(h.contains("<link rel=\"canonical\" href=\"https://tools.example.com/guides/page/2/\">") && !h.contains("hreflang"));
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/page/3/").await.status(), StatusCode::NOT_FOUND);
+    let res = get(&f.st, "tools.example.com", "/guides/page/1/").await;
     assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, "/guides/"));
 
     // Russian: its own article; the blog has none in Russian → the English ones, noindex
-    let h = text_of(get(&f.st, "pdfmx.com", "/ru/guides/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/ru/guides/").await).await;
     assert!(h.contains("<h1>Гайды</h1>") && h.contains("href=\"/ru/guides/compress-pdf-for-email/\" lang=\"ru\""));
     assert!(!h.contains("fallback"));
-    let h = text_of(get(&f.st, "pdfmx.com", "/ru/blog/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/ru/blog/").await).await;
     assert!(h.contains("<p class=\"fallback\">fallback</p>") && h.contains("href=\"/blog/post/\" lang=\"en\""), "{h}");
     assert!(h.contains("noindex, follow") && !h.contains("hreflang"), "{h}");
     assert!(h.contains("<h1>blog</h1>"), "no title anywhere: the type name");
@@ -765,11 +765,11 @@ async fn list_pages() {
     // a list shell with its own <title> and description: kept once, and its title names the list
     let own = list_shell("en", "x").replace(
         "<head><!--@@head@@-->",
-        "<head><meta name=\"description\" content=\"All guides\"><!--@@head@@--><title>PDF guides | Online PDF Tools</title>",
+        "<head><meta name=\"description\" content=\"All guides\"><!--@@head@@--><title>PDF guides | Example Tools</title>",
     );
-    write(&f.pdf.0, "_shell/list/index.html", &own);
+    write(&f.tools.0, "_shell/list/index.html", &own);
     f.st.pages.clear();
-    let h = text_of(get(&f.st, "pdfmx.com", "/blog/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/blog/").await).await;
     assert_eq!(h.matches("<title>").count(), 1, "{h}");
     assert_eq!(h.matches("name=\"description\"").count(), 1, "{h}");
     assert!(h.contains("<h1>PDF guides</h1>"), "{h}");
@@ -786,12 +786,12 @@ async fn removed_articles_redirect_or_are_gone() {
     let redirects = |path: &'static str, to: &'static str| {
         let st = f.st.clone();
         async move {
-            let res = get(&st, "pdfmx.com", path).await;
+            let res = get(&st, "tools.example.com", path).await;
             assert_eq!((res.status(), location(&res)), (StatusCode::MOVED_PERMANENTLY, to), "{path}");
         }
     };
     // warm the cache: deleting must drop it
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await.status(), StatusCode::OK);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await.status(), StatusCode::OK);
 
     // default: each language goes to the tool's page in that language…
     let v = del(a1, json!({})).await;
@@ -806,12 +806,12 @@ async fn removed_articles_redirect_or_are_gone() {
     redirects("/guides/second/", "/guides/").await;
     // 410 only when asked for
     assert_eq!(del(post, json!({ "gone": true })).await["gone"], 1);
-    let res = get(&f.st, "pdfmx.com", "/blog/post/").await;
+    let res = get(&f.st, "tools.example.com", "/blog/post/").await;
     assert_eq!(res.status(), StatusCode::GONE);
-    assert_eq!(text_of(res).await, "pdf 404");
-    assert_eq!(get(&f.st, "pdfmx.com", "/blog/post").await.status(), StatusCode::GONE);
+    assert_eq!(text_of(res).await, "tools 404");
+    assert_eq!(get(&f.st, "tools.example.com", "/blog/post").await.status(), StatusCode::GONE);
     // an address that never was stays a 404, with the slash or without
-    assert_eq!(get(&f.st, "pdfmx.com", "/blog/never").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/blog/never").await.status(), StatusCode::NOT_FOUND);
     // an explicit target gets each language's prefix
     let id = add(&f.st, "guides", "custom", None, &text("Custom", "Body."), true);
     f.st.db.with(|c| db::save_text(c, id, "ru", "en", &text("Своя", "Текст."), true, false, "test")).unwrap();
@@ -835,7 +835,7 @@ async fn removed_articles_redirect_or_are_gone() {
     assert_eq!(left, (0, 0));
     // a never-published draft leaves no gone rows
     assert_eq!(del(draft, json!({})).await["gone"], 0);
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/draft-one/").await.status(), StatusCode::NOT_FOUND);
 
     // a new slug: 301 from every old address, chains resolve in one hop
     let rename = |slug: &'static str| {
@@ -848,13 +848,13 @@ async fn removed_articles_redirect_or_are_gone() {
     rename("third-v2").await;
     redirects("/guides/third/", "/guides/third-v2/").await;
     redirects("/guides/third", "/guides/third-v2/").await;
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/third-v2/").await.status(), StatusCode::OK);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/third-v2/").await.status(), StatusCode::OK);
     rename("third-v3").await;
     redirects("/guides/third/", "/guides/third-v3/").await;
     redirects("/guides/third-v2/", "/guides/third-v3/").await;
     // renaming back makes the old address live again
     rename("third").await;
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/third/").await.status(), StatusCode::OK);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/third/").await.status(), StatusCode::OK);
     redirects("/guides/third-v3/", "/guides/third/").await;
     redirects("/guides/third-v2/", "/guides/third/").await;
     // and deleting it sends the whole chain to the list
@@ -864,7 +864,7 @@ async fn removed_articles_redirect_or_are_gone() {
 
     // one address per page: `index.html` → its folder
     redirects("/guides/index.html", "/guides/").await;
-    let res = get(&f.st, "pdfmx.com", "/index.html?x=1").await;
+    let res = get(&f.st, "tools.example.com", "/index.html?x=1").await;
     assert_eq!(location(&res), "/?x=1");
 }
 
@@ -872,26 +872,26 @@ async fn removed_articles_redirect_or_are_gone() {
 async fn sitemaps() {
     let f = fixture(false);
     seed(&f.st);
-    let res = get(&f.st, "pdfmx.com", "/sitemap.xml").await;
+    let res = get(&f.st, "tools.example.com", "/sitemap.xml").await;
     assert_eq!(res.headers()[header::CONTENT_TYPE], "application/xml; charset=utf-8");
     let x = text_of(res).await;
-    assert!(x.contains("<sitemap><loc>https://pdfmx.com/sitemap-pages.xml</loc></sitemap>"), "{x}");
-    assert!(x.contains("<loc>https://pdfmx.com/sitemap-articles-1.xml</loc>") && !x.contains("articles-2"), "{x}");
-    let x = text_of(get(&f.st, "pdfmx.com", "/sitemap-articles-1.xml").await).await;
+    assert!(x.contains("<sitemap><loc>https://tools.example.com/sitemap-pages.xml</loc></sitemap>"), "{x}");
+    assert!(x.contains("<loc>https://tools.example.com/sitemap-articles-1.xml</loc>") && !x.contains("articles-2"), "{x}");
+    let x = text_of(get(&f.st, "tools.example.com", "/sitemap-articles-1.xml").await).await;
     assert_eq!(x.matches("<url>").count(), 8, "4 en + 1 ru articles, no draft; lists: guides en+ru, blog en: {x}");
-    assert!(x.contains("<url><loc>https://pdfmx.com/ru/guides/</loc><lastmod>"), "{x}");
-    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/\"/>"), "{x}");
-    assert!(x.contains("<url><loc>https://pdfmx.com/blog/</loc>") && !x.contains("/ru/blog/"), "{x}");
+    assert!(x.contains("<url><loc>https://tools.example.com/ru/guides/</loc><lastmod>"), "{x}");
+    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://tools.example.com/ru/guides/\"/>"), "{x}");
+    assert!(x.contains("<url><loc>https://tools.example.com/blog/</loc>") && !x.contains("/ru/blog/"), "{x}");
     assert!(x.contains(
-        "<url><loc>https://pdfmx.com/ru/guides/compress-pdf-for-email/</loc><lastmod>"
+        "<url><loc>https://tools.example.com/ru/guides/compress-pdf-for-email/</loc><lastmod>"
     ));
-    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://pdfmx.com/ru/guides/compress-pdf-for-email/\"/>"));
-    assert!(x.contains("hreflang=\"x-default\" href=\"https://pdfmx.com/guides/compress-pdf-for-email/\"/>"));
+    assert!(x.contains("<xhtml:link rel=\"alternate\" hreflang=\"ru\" href=\"https://tools.example.com/ru/guides/compress-pdf-for-email/\"/>"));
+    assert!(x.contains("hreflang=\"x-default\" href=\"https://tools.example.com/guides/compress-pdf-for-email/\"/>"));
     assert!(!x.contains("draft-one"));
-    assert_eq!(get(&f.st, "pdfmx.com", "/sitemap-articles-2.xml").await.status(), StatusCode::NOT_FOUND);
-    assert_eq!(get(&f.st, "pdfmx.com", "/sitemap-articles-01.xml").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/sitemap-articles-2.xml").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/sitemap-articles-01.xml").await.status(), StatusCode::NOT_FOUND);
     // the static sitemap of a site without _site.json is untouched
-    assert_eq!(get(&f.st, "tagwipe.com", "/sitemap.xml").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "photos.example.org", "/sitemap.xml").await.status(), StatusCode::NOT_FOUND);
 }
 
 const SEARCH: &str = r#"{ "pages": [
@@ -906,10 +906,10 @@ const SEARCH: &str = r#"{ "pages": [
 #[tokio::test]
 async fn search_api() {
     let f = fixture(true);
-    write(&f.pdf.0, "_search.json", SEARCH);
+    write(&f.tools.0, "_search.json", SEARCH);
     seed(&f.st);
     // the tool's page first, then the article about it
-    let res = get(&f.st, "pdfmx.com", "/_api/search?q=Compress&lang=en").await;
+    let res = get(&f.st, "tools.example.com", "/_api/search?q=Compress&lang=en").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=300");
     let v = json_of(res).await;
@@ -918,60 +918,60 @@ async fn search_api() {
     assert_eq!((v[0]["title"].as_str(), v[0]["type"].as_str()), (Some("Compress PDF"), Some("tools")));
     assert_eq!(v[1]["tool"], "compress");
     // words of the text bring a snippet; the FAQ of an article (Markdown) is searched as text
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=screenshots").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/search?q=screenshots").await).await;
     assert!(v[0]["snippet"].as_str().unwrap().contains("screenshots"));
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=is+it+free").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/search?q=is+it+free").await).await;
     assert_eq!(v[0]["href"], "/guides/compress-pdf-for-email/");
     // the reader's language only; drafts never
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=%D1%81%D0%B6%D0%B0%D1%82%D1%8C&lang=ru").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/search?q=%D1%81%D0%B6%D0%B0%D1%82%D1%8C&lang=ru").await).await;
     let hrefs: Vec<&str> = v.as_array().unwrap().iter().map(|x| x["href"].as_str().unwrap()).collect();
     assert_eq!(hrefs, ["/ru/compress-pdf/", "/ru/guides/compress-pdf-for-email/"]);
-    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/search?q=draft").await).await, json!([]));
-    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/search?q=").await).await, json!([]));
+    assert_eq!(json_of(get(&f.st, "tools.example.com", "/_api/search?q=draft").await).await, json!([]));
+    assert_eq!(json_of(get(&f.st, "tools.example.com", "/_api/search?q=").await).await, json!([]));
     // a new article is found at once (an admin write clears the cache)
     let res = send(
         &f.st,
-        Req::write(Method::POST, "/admin/api/articles", json!({ "site": "pdf", "type": "guides", "slug": "scan", "text": { "title": "Scan receipts", "description": "Receipts to PDF with your phone camera, in seconds.", "h1": "Scan receipts", "lead": "", "body": "Use the camera.", "faq": [] } })),
+        Req::write(Method::POST, "/admin/api/articles", json!({ "site": "tools", "type": "guides", "slug": "scan", "text": { "title": "Scan receipts", "description": "Receipts to PDF with your phone camera, in seconds.", "h1": "Scan receipts", "lead": "", "body": "Use the camera.", "faq": [] } })),
     )
     .await;
     let id = json_of(res).await["id"].as_i64().unwrap();
     send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/status"), json!({ "status": "published" }))).await;
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/search?q=receipts").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/search?q=receipts").await).await;
     assert_eq!(v[0]["href"], "/guides/scan/");
     // the build's file is the server's own
-    assert_eq!(get(&f.st, "pdfmx.com", "/_search.json").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/_search.json").await.status(), StatusCode::NOT_FOUND);
     // a site without _site.json has no search
-    assert_eq!(get(&f.st, "tagwipe.com", "/_api/search?q=pdf").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "photos.example.org", "/_api/search?q=pdf").await.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn latest_articles_api() {
     let f = fixture(false);
     seed(&f.st);
-    let res = get(&f.st, "pdfmx.com", "/_api/articles?type=guides&lang=ru&limit=5").await;
+    let res = get(&f.st, "tools.example.com", "/_api/articles?type=guides&lang=ru&limit=5").await;
     assert_eq!(res.headers()[header::CACHE_CONTROL], "public, max-age=300");
     let v = json_of(res).await;
     assert_eq!(v.as_array().unwrap().len(), 1);
     assert_eq!(v[0]["href"], "/ru/guides/compress-pdf-for-email/");
     assert_eq!(v[0]["title"], "Сжать для почты");
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?limit=2").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/articles?limit=2").await).await;
     assert_eq!(v.as_array().unwrap().len(), 2);
     assert_eq!(v[0]["href"], "/blog/post/", "newest first, every type");
     // no Russian blog posts: the English ones
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?type=blog&lang=ru").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/articles?type=blog&lang=ru").await).await;
     assert_eq!((v[0]["href"].as_str(), v[0]["lang"].as_str()), (Some("/blog/post/"), Some("en")));
     // only articles about one tool
-    let v = json_of(get(&f.st, "pdfmx.com", "/_api/articles?tool=compress").await).await;
+    let v = json_of(get(&f.st, "tools.example.com", "/_api/articles?tool=compress").await).await;
     assert_eq!(v.as_array().unwrap().len(), 1);
     assert_eq!((v[0]["href"].as_str(), v[0]["tool"].as_str()), (Some("/guides/compress-pdf-for-email/"), Some("compress")));
-    assert_eq!(json_of(get(&f.st, "pdfmx.com", "/_api/articles?tool=nope").await).await, json!([]));
+    assert_eq!(json_of(get(&f.st, "tools.example.com", "/_api/articles?tool=nope").await).await, json!([]));
 }
 
 #[tokio::test]
 async fn cache_follows_writes() {
     let f = fixture(true);
     let (a1, ..) = seed(&f.st);
-    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("Compress for email H1"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await.contains("Compress for email H1"));
     // an edit that may be taken back (the admin's AI experiments) leaves the translations current
     let body = json!({ "text": { "title": "Tried", "description": "d", "h1": "Tried H1", "body": "b" }, "keepTranslations": true });
     let v = json_of(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await).await;
@@ -991,13 +991,13 @@ async fn cache_follows_writes() {
     assert_eq!(v["langs"]["ru"]["state"], "stale");
     let body = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" } });
     send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), body)).await;
-    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"));
     // a program's save made on what it read: refused once someone saved in between
-    let read = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{a1}")).auth()).await).await["revisions"].as_i64().unwrap();
+    let read = json_of(send(&f.st, Req::get("tools.example.com", &format!("/admin/api/articles/{a1}")).auth()).await).await["revisions"].as_i64().unwrap();
     let late = json!({ "text": { "title": "Late", "description": "d", "h1": "Late H1", "body": "b" }, "revisions": read - 1 });
     let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), late)).await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
-    assert!(text_of(get(&f.st, "pdfmx.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"), "the person's text stays");
+    assert!(text_of(get(&f.st, "tools.example.com", "/guides/compress-pdf-for-email/").await).await.contains("New H1"), "the person's text stays");
     let on_time = json!({ "text": { "title": "New title", "description": "d", "h1": "New H1", "body": "b" }, "revisions": read });
     assert_eq!(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{a1}/texts/en"), on_time)).await.status(), StatusCode::OK);
 
@@ -1009,7 +1009,7 @@ async fn cache_follows_writes() {
     // and a shell change too
     let before = f.st.fingerprint();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    write(&f.pdf.0, "_shell/article/index.html", &format!("{}<!-- v2 -->", article_shell("en")));
+    write(&f.tools.0, "_shell/article/index.html", &format!("{}<!-- v2 -->", article_shell("en")));
     assert_ne!(f.st.fingerprint(), before);
 }
 
@@ -1026,26 +1026,26 @@ async fn admin_api_needs_the_key() {
             vec![("authorization", &*format!("Bearer {}", &KEY[..KEY.len() - 1]))],
             vec![("cookie", &*format!("admin={KEY}"))],
         ] {
-            let res = raw(&f.st, Method::GET, "pdfmx.com", path, &headers, "").await;
+            let res = raw(&f.st, Method::GET, "tools.example.com", path, &headers, "").await;
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path} {headers:?}");
             assert_eq!(res.headers()[header::WWW_AUTHENTICATE], "Bearer");
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         }
-        let res = raw(&f.st, Method::GET, "pdfmx.com", &format!("{path}?key={KEY}"), &[], "").await;
+        let res = raw(&f.st, Method::GET, "tools.example.com", &format!("{path}?key={KEY}"), &[], "").await;
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "not in the address");
     }
-    let res = send(&f.st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await;
+    let res = send(&f.st, Req::get("tools.example.com", "/admin/api/sites").auth()).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
     // on any of the server's hosts, and on its own address
-    for host in ["tagwipe.com", "127.0.0.1:8080", "localhost:8080"] {
+    for host in ["photos.example.org", "127.0.0.1:8080", "localhost:8080"] {
         assert_eq!(send(&f.st, Req::get(host, "/admin/api/sites").auth()).await.status(), StatusCode::OK, "{host}");
     }
     // the old admin page is gone; anything else under /admin is the site's 404
     for path in ["/admin", "/admin/", "/admin/other", "/admin/passkey/options"] {
-        let res = send(&f.st, Req::get("pdfmx.com", path).auth()).await;
+        let res = send(&f.st, Req::get("tools.example.com", path).auth()).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(text_of(res).await, "pdf 404", "{path}");
+        assert_eq!(text_of(res).await, "tools 404", "{path}");
     }
 }
 
@@ -1060,9 +1060,9 @@ fn api_keys_must_be_long() {
 async fn admin_api_off_without_a_key() {
     let f = fixture(false);
     for path in ["/admin", "/admin/", "/admin/api/sites", "/admin/api/articles", "/admin/preview/1/en?until=1&sig=00"] {
-        let res = send(&f.st, Req::get("tagwipe.com", path).auth()).await;
+        let res = send(&f.st, Req::get("photos.example.org", path).auth()).await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(text_of(res).await, "tagwipe 404");
+        assert_eq!(text_of(res).await, "photos 404");
     }
 }
 
@@ -1078,7 +1078,7 @@ async fn admin_writes_record_the_author() {
         if let Some(u) = user {
             h.push(("x-admin-user", u));
         }
-        let res = raw(&f.st, Method::POST, "pdfmx.com", &format!("/admin/api/articles/{a1}/texts/en"), &h, &body).await;
+        let res = raw(&f.st, Method::POST, "tools.example.com", &format!("/admin/api/articles/{a1}/texts/en"), &h, &body).await;
         assert_eq!(res.status(), StatusCode::OK);
         let author: String = f
             .st
@@ -1098,9 +1098,9 @@ async fn admin_writes_record_the_author() {
 async fn admin_sites_and_article_list() {
     let f = fixture(true);
     seed(&f.st);
-    let v = json_of(send(&f.st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await).await;
+    let v = json_of(send(&f.st, Req::get("tools.example.com", "/admin/api/sites").auth()).await).await;
     let sites = v["sites"].as_array().unwrap();
-    assert_eq!(sites[0]["manifest"]["id"], "pdf");
+    assert_eq!(sites[0]["manifest"]["id"], "tools");
     assert_eq!(sites[0]["manifest"]["pages"][0]["paths"]["ru"], "/ru/compress-pdf/");
     assert_eq!(sites[0]["articles"]["guides"]["published"], 3);
     assert_eq!(sites[0]["articles"]["guides"]["draft"], 1);
@@ -1110,14 +1110,14 @@ async fn admin_sites_and_article_list() {
     let list = |q: &str| {
         let st = f.st.clone();
         let path = format!("/admin/api/articles?{q}");
-        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+        async move { json_of(send(&st, Req::get("tools.example.com", &path).auth()).await).await }
     };
     let v = list("").await;
     assert_eq!(v["total"], 5);
     assert_eq!(v["items"][0]["slug"], "draft-one", "newest first (a draft by its creation date)");
     let main = v["items"].as_array().unwrap().iter().find(|i| i["slug"] == "compress-pdf-for-email").unwrap();
     assert_eq!((main["fresh"].as_i64(), main["of"].as_i64()), (Some(2), Some(2)));
-    assert_eq!(main["langs"]["ru"]["url"], "https://pdfmx.com/ru/guides/compress-pdf-for-email/");
+    assert_eq!(main["langs"]["ru"]["url"], "https://tools.example.com/ru/guides/compress-pdf-for-email/");
     assert_eq!(main["title"], "Compress for email");
 
     assert_eq!(list("type=blog").await["total"], 1);
@@ -1131,14 +1131,14 @@ async fn admin_sites_and_article_list() {
     assert_eq!(list("lacking=*&type=blog").await["total"], 1);
     let v = list("per=2&page=2").await;
     assert_eq!((v["items"].as_array().unwrap().len(), v["page"].as_i64()), (2, Some(2)));
-    assert_eq!(list("site=tagwipe").await["total"], 0);
+    assert_eq!(list("site=photos").await["total"], 0);
 }
 
 #[tokio::test]
 async fn admin_create_edit_publish() {
     let f = fixture(true);
     seed(&f.st);
-    let new = json!({ "site": "pdf", "type": "guides", "slug": "new-one", "tool": "compress",
+    let new = json!({ "site": "tools", "type": "guides", "slug": "new-one", "tool": "compress",
         "text": { "title": "New", "description": "D", "h1": "New H1", "lead": "L", "body": "Body\n\n## A\n",
                   "faq": [{ "q": "Q?", "a": "A." }, { "q": "", "a": "" }] } });
     let res = send(&f.st, Req::write(Method::POST, "/admin/api/articles", new.clone())).await;
@@ -1146,7 +1146,7 @@ async fn admin_create_edit_publish() {
     let id = json_of(res).await["id"].as_i64().unwrap();
     assert_eq!(send(&f.st, Req::write(Method::POST, "/admin/api/articles", new)).await.status(), StatusCode::CONFLICT);
 
-    let bad = |slug: &str, tool: &str| json!({ "site": "pdf", "type": "guides", "slug": slug, "tool": tool,
+    let bad = |slug: &str, tool: &str| json!({ "site": "tools", "type": "guides", "slug": slug, "tool": tool,
         "text": { "title": "T", "description": "D", "h1": "H", "body": "B" } });
     for (slug, tool) in [("Bad Slug", ""), ("-x", ""), ("ok-slug", "no-such-tool")] {
         let res = send(&f.st, Req::write(Method::POST, "/admin/api/articles", bad(slug, tool))).await;
@@ -1154,12 +1154,12 @@ async fn admin_create_edit_publish() {
     }
 
     // a draft until published
-    assert_eq!(get(&f.st, "pdfmx.com", "/guides/new-one/").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&f.st, "tools.example.com", "/guides/new-one/").await.status(), StatusCode::NOT_FOUND);
     let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/status"), json!({ "status": "published" }))).await;
     let v = json_of(res).await;
     assert_eq!(v["article"]["status"], "published");
     assert!(v["article"]["published"].is_string());
-    let h = text_of(get(&f.st, "pdfmx.com", "/guides/new-one/").await).await;
+    let h = text_of(get(&f.st, "tools.example.com", "/guides/new-one/").await).await;
     assert!(h.contains("<dt>Q?</dt>") && h.contains("data-tool=\"compress\""));
 
     // a translation saved from the admin
@@ -1167,7 +1167,7 @@ async fn admin_create_edit_publish() {
     let v = json_of(send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), ru)).await).await;
     assert_eq!(v["langs"]["ru"]["state"], "published");
     assert_eq!(v["texts"]["ru"]["source_version"], 1);
-    assert!(text_of(get(&f.st, "pdfmx.com", "/ru/guides/new-one/").await).await.contains("Новая H1"));
+    assert!(text_of(get(&f.st, "tools.example.com", "/ru/guides/new-one/").await).await.contains("Новая H1"));
     let missing = json!({ "text": { "title": "", "description": "", "h1": "", "body": "" } });
     let res = send(&f.st, Req::write(Method::POST, &format!("/admin/api/articles/{id}/texts/ru"), missing)).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -1175,11 +1175,11 @@ async fn admin_create_edit_publish() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST, "not a site language");
 
     // full article for the editor; every save left a revision
-    let v = json_of(send(&f.st, Req::get("pdfmx.com", &format!("/admin/api/articles/{id}")).auth()).await).await;
+    let v = json_of(send(&f.st, Req::get("tools.example.com", &format!("/admin/api/articles/{id}")).auth()).await).await;
     assert_eq!(v["texts"]["en"]["faq_items"][0]["q"], "Q?");
     assert_eq!(v["revisions"], 2);
     assert_eq!(v["sourceLang"], "en");
-    assert_eq!(send(&f.st, Req::get("pdfmx.com", "/admin/api/articles/9999").auth()).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(send(&f.st, Req::get("tools.example.com", "/admin/api/articles/9999").auth()).await.status(), StatusCode::NOT_FOUND);
 }
 
 // ---------------------------------------------------------------- visits
@@ -1195,7 +1195,7 @@ async fn beacon(st: &Shared, host: &str, ip: &str, ua: &str, body: Value) -> Sta
 async fn report(st: &Shared, q: &str) -> Value {
     st.stats.as_ref().unwrap().flush();
     let now = stats::now();
-    let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=pdf&from={}&to={}&tz=180&{q}", now - 3600, now + 60)).auth()).await;
+    let res = send(st, Req::get("tools.example.com", &format!("/admin/api/stats?site=tools&from={}&to={}&tz=180&{q}", now - 3600, now + 60)).auth()).await;
     assert_eq!(res.status(), StatusCode::OK);
     json_of(res).await
 }
@@ -1208,14 +1208,14 @@ fn find<'a>(list: &'a Value, key: &str, value: &str) -> &'a Value {
 async fn robots_that_read_pages() {
     let f = fixture(true);
     for page in ["compress-pdf", "ru/compress-pdf", "merge-pdf"] {
-        write(&f.pdf.0, &format!("{page}/index.html"), page);
+        write(&f.tools.0, &format!("{page}/index.html"), page);
     }
-    write(&f.pdf.0, "app.css", "body{}");
+    write(&f.tools.0, "app.css", "body{}");
     let st = &f.st;
     const ASKED: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot";
     const GOOGLE: &str = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
     const TRAIN: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.2; +https://openai.com/gptbot";
-    let read = |ua: &'static str, path: &'static str| async move { raw(st, Method::GET, "pdfmx.com", path, &[("user-agent", ua)], "").await.status() };
+    let read = |ua: &'static str, path: &'static str| async move { raw(st, Method::GET, "tools.example.com", path, &[("user-agent", ua)], "").await.status() };
     for path in ["/compress-pdf/", "/ru/compress-pdf/", "/compress-pdf/"] {
         assert_eq!(read(ASKED, path).await, StatusCode::OK);
     }
@@ -1247,7 +1247,7 @@ async fn robots_that_read_pages() {
 #[tokio::test]
 async fn the_counter_script_is_served() {
     let f = fixture(false);
-    let res = get(&f.st, "tagwipe.com", "/api/e.js").await;
+    let res = get(&f.st, "photos.example.org", "/api/e.js").await;
     assert_eq!(res.status(), StatusCode::OK);
     assert!(res.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("text/javascript"));
     let js = text_of(res).await;
@@ -1269,20 +1269,20 @@ async fn beacons_of_the_site_itself() {
         raw(st, Method::POST, host, "/api/e", &h, &body.to_string()).await.status()
     };
     let ok = StatusCode::NO_CONTENT;
-    assert_eq!(send_from("pdfmx.com", "198.51.1.1", &[("origin", "https://pdfmx.com"), ("sec-fetch-site", "same-origin")], json!({ "t": "p", "u": "/", "r": "https://tagwipe.com/x/" })).await, ok);
-    assert_eq!(send_from("pdfmx.com", "198.51.2.1", &[], json!({ "t": "p", "u": "/", "r": "https://www.pdfmx.com/a/" })).await, ok);
+    assert_eq!(send_from("tools.example.com", "198.51.1.1", &[("origin", "https://tools.example.com"), ("sec-fetch-site", "same-origin")], json!({ "t": "p", "u": "/", "r": "https://photos.example.org/x/" })).await, ok);
+    assert_eq!(send_from("tools.example.com", "198.51.2.1", &[], json!({ "t": "p", "u": "/", "r": "https://www.tools.example.com/a/" })).await, ok);
     // not counted
-    assert_eq!(send_from("pdfmx.com", "198.51.3.1", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], json!({ "t": "p", "u": "/" })).await, ok);
-    assert_eq!(send_from("pdfmx.com", "198.51.4.1", &[("origin", "https://tagwipe.com")], json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(send_from("tools.example.com", "198.51.3.1", &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")], json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(send_from("tools.example.com", "198.51.4.1", &[("origin", "https://photos.example.org")], json!({ "t": "p", "u": "/" })).await, ok);
     assert_eq!(send_from("mirror.example", "198.51.5.1", &[], json!({ "t": "p", "u": "/" })).await, ok);
     // whose pages are still served, as the first site's
-    assert_eq!(text_of(get(st, "mirror.example", "/").await).await, "pdf home");
+    assert_eq!(text_of(get(st, "mirror.example", "/").await).await, "tools home");
     let v = report(st, "parts=totals,sources").await;
     assert_eq!(v["totals"]["visits"], 2);
-    assert_eq!(find(&v["sources"], "source", "tagwipe.com")["channel"], "referral");
+    assert_eq!(find(&v["sources"], "source", "photos.example.org")["channel"], "referral");
     assert_eq!(find(&v["sources"], "source", "direct")["visits"], 1, "from the site itself");
     let n: i64 = st.stats.as_ref().unwrap().with_read(|c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))).unwrap();
-    assert_eq!(n, 2, "nothing counted for tagwipe.com or under the first site");
+    assert_eq!(n, 2, "nothing counted for photos.example.org or under the first site");
 }
 
 /// Channels and sources by the referrer and the `utm_*` tags together, in the lists and the
@@ -1291,7 +1291,7 @@ async fn beacons_of_the_site_itself() {
 async fn utm_tags_sort_visits_into_channels() {
     let f = fixture(true);
     let st = &f.st;
-    let go = |ip: &'static str, body: Value| async move { assert_eq!(beacon(st, "pdfmx.com", ip, CHROME, body).await, StatusCode::NO_CONTENT) };
+    let go = |ip: &'static str, body: Value| async move { assert_eq!(beacon(st, "tools.example.com", ip, CHROME, body).await, StatusCode::NO_CONTENT) };
     // the ChatGPT app sends no referrer, only its tag; Perplexity by its referrer and by its tag
     go("198.51.1.1", json!({ "t": "p", "u": "/", "q": "utm_source=chatgpt.com" })).await;
     go("198.51.1.1", json!({ "t": "e", "u": "/", "n": "download" })).await;
@@ -1326,7 +1326,7 @@ async fn utm_tags_sort_visits_into_channels() {
     // where the links were: sites, apps (one that says so, one in its own browser), tagged links
     go("198.51.8.1", json!({ "t": "p", "u": "/", "r": "android-app://org.telegram.messenger/" })).await;
     let tiktok = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 musical_ly_39.5.0 BytedanceWebview/d8a21c6";
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.9.1", tiktok, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.9.1", tiktok, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
     go("198.51.10.1", json!({ "t": "p", "u": "/" })).await;
     let v = report(st, "parts=via").await;
     let kind = |k: &str| find(&v["via"], "via", k).clone();
@@ -1349,7 +1349,7 @@ async fn a_filter_over_many_referrers() {
     c.execute_batch(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
          INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os)
-         SELECT i, 'pdf', i, {now} - 100, {now} - 100, 1, 0, 0, '/', 'en', '/', 'en', 'spam' || i || '.example', '', '', '', '', 'desktop', 'Chrome', 'Windows' FROM n;"
+         SELECT i, 'tools', i, {now} - 100, {now} - 100, 1, 0, 0, '/', 'en', '/', 'en', 'spam' || i || '.example', '', '', '', '', 'desktop', 'Chrome', 'Windows' FROM n;"
     ))
     .unwrap();
     let v = report(st, "parts=totals&channel=referral").await;
@@ -1363,37 +1363,37 @@ async fn a_filter_over_many_referrers() {
 async fn a_site_counts_its_own_actions() {
     let f = fixture(true);
     write(
-        &f.tag.0,
+        &f.photos.0,
         "_site.json",
-        r#"{"id":"tagwipe","name":"TagWipe","origin":"https://tagwipe.com","defaultLang":"en","languages":[{"code":"en"}],
-            "stats":{"goal":"save_initiated","funnel":["files_selected","clean_started","save_initiated","Bad Name","files_selected"],
+        r#"{"id":"photos","name":"Example Photos","origin":"https://photos.example.org","defaultLang":"en","languages":[{"code":"en"}],
+            "stats":{"goal":"export_started","funnel":["files_selected","edit_started","export_started","Bad Name","files_selected"],
                      "events":{"files_selected":{"en":"Files selected","ru":"Выбрали файлы"},"share":"Shared","Not An Id":"x"}}}"#,
     );
     let st = &f.st;
     let go = |host: &'static str, ip: &'static str, body: Value| async move { assert_eq!(beacon(st, host, ip, CHROME, body).await, StatusCode::NO_CONTENT) };
     // A does every step and shares; `download` is not an action of this site
-    go("tagwipe.com", "198.51.100.7", json!({ "t": "p", "u": "/", "w": 1512 })).await;
-    for n in ["files_selected", "clean_started", "save_initiated", "share", "download"] {
-        go("tagwipe.com", "198.51.100.7", json!({ "t": "e", "u": "/", "n": n })).await;
+    go("photos.example.org", "198.51.100.7", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    for n in ["files_selected", "edit_started", "export_started", "share", "download"] {
+        go("photos.example.org", "198.51.100.7", json!({ "t": "e", "u": "/", "n": n })).await;
     }
     // B only chooses files
-    go("tagwipe.com", "203.0.113.5", json!({ "t": "p", "u": "/", "w": 1512 })).await;
-    go("tagwipe.com", "203.0.113.5", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
+    go("photos.example.org", "203.0.113.5", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    go("photos.example.org", "203.0.113.5", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
     // the other site keeps the common actions and takes none of these
-    go("pdfmx.com", "192.0.2.10", json!({ "t": "p", "u": "/", "w": 1512 })).await;
-    go("pdfmx.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
-    go("pdfmx.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "download" })).await;
+    go("tools.example.com", "192.0.2.10", json!({ "t": "p", "u": "/", "w": 1512 })).await;
+    go("tools.example.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "files_selected" })).await;
+    go("tools.example.com", "192.0.2.10", json!({ "t": "e", "u": "/", "n": "download" })).await;
 
     let ask = |site: &'static str, q: &'static str| async move {
         st.stats.as_ref().unwrap().flush();
         let now = stats::now();
-        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site={site}&from={}&to={}&{q}", now - 3600, now + 60)).auth()).await;
+        let res = send(st, Req::get("tools.example.com", &format!("/admin/api/stats?site={site}&from={}&to={}&{q}", now - 3600, now + 60)).auth()).await;
         assert_eq!(res.status(), StatusCode::OK);
         json_of(res).await
     };
-    let v = ask("tagwipe", "parts=totals,funnel,events").await;
-    assert_eq!(v["goal"], "save_initiated");
-    assert_eq!(v["funnel"]["steps"], json!(["files_selected", "clean_started", "save_initiated"]));
+    let v = ask("photos", "parts=totals,funnel,events").await;
+    assert_eq!(v["goal"], "export_started");
+    assert_eq!(v["funnel"]["steps"], json!(["files_selected", "edit_started", "export_started"]));
     assert_eq!(v["funnel"]["seen"], json!([true, true, true]));
     assert_eq!(v["funnel"]["total"], json!([2, 2, 1, 1]));
     assert_eq!((v["totals"]["visits"].as_i64(), v["totals"]["converted"].as_i64()), (Some(2), Some(1)));
@@ -1401,11 +1401,11 @@ async fn a_site_counts_its_own_actions() {
     assert_eq!(v["labels"]["share"], "Shared");
     assert!(v["labels"]["Not An Id"].is_null());
     let names: Vec<&str> = v["events"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"share") && names.contains(&"save_initiated") && !names.contains(&"download"), "{names:?}");
+    assert!(names.contains(&"share") && names.contains(&"export_started") && !names.contains(&"download"), "{names:?}");
     // the period before has its funnel too (the visits above are in it here), only when asked for
     let now = stats::now();
     let later = |parts: &'static str| async move {
-        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe&from={}&to={}&parts={parts}", now + 60, now + 3720)).auth()).await;
+        let res = send(st, Req::get("tools.example.com", &format!("/admin/api/stats?site=photos&from={}&to={}&parts={parts}", now + 60, now + 3720)).auth()).await;
         json_of(res).await
     };
     let v = later("totals,funnel").await;
@@ -1413,7 +1413,7 @@ async fn a_site_counts_its_own_actions() {
     assert!(later("totals").await["previous"]["funnel"].is_null());
     // another period to compare with: the same hours a day earlier, as "today" asks
     let at = |prev: i64| async move {
-        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe&from={}&to={}&prevFrom={prev}&parts=totals", now - 60, now + 60)).auth()).await;
+        let res = send(st, Req::get("tools.example.com", &format!("/admin/api/stats?site=photos&from={}&to={}&prevFrom={prev}&parts=totals", now - 60, now + 60)).auth()).await;
         (res.status(), json_of(res).await)
     };
     let (status, v) = at(now - 86_460).await;
@@ -1422,17 +1422,17 @@ async fn a_site_counts_its_own_actions() {
     assert_eq!((status, v["previous"]["visits"].as_i64()), (StatusCode::OK, Some(0)), "ends by from: {v}");
     assert_eq!(at(now - 100).await.0, StatusCode::BAD_REQUEST, "it would overlap");
     // another goal can still be asked for
-    let v = ask("tagwipe", "parts=totals&goal=files_selected").await;
+    let v = ask("photos", "parts=totals&goal=files_selected").await;
     assert_eq!((v["goal"].as_str(), v["totals"]["converted"].as_i64()), (Some("files_selected"), Some(2)));
     // retention, asked for by name: these visitors have no number (no `v` in their beacons)
-    let v = ask("tagwipe", "parts=retention&cohort=day").await;
-    assert_eq!((v["retention"]["unit"].as_str(), v["retention"]["goal"].as_str()), (Some("day"), Some("save_initiated")));
+    let v = ask("photos", "parts=retention&cohort=day").await;
+    assert_eq!((v["retention"]["unit"].as_str(), v["retention"]["goal"].as_str()), (Some("day"), Some("export_started")));
     assert_eq!((v["retention"]["people"]["visitors"].as_i64(), v["retention"]["people"]["unnumbered"].as_i64()), (Some(0), Some(2)));
-    assert!(ask("tagwipe", "parts=totals").await["retention"].is_null());
-    let res = send(st, Req::get("pdfmx.com", "/admin/api/stats?site=tagwipe&parts=retention&cohort=year").auth()).await;
+    assert!(ask("photos", "parts=totals").await["retention"].is_null());
+    let res = send(st, Req::get("tools.example.com", "/admin/api/stats?site=photos&parts=retention&cohort=year").auth()).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-    let v = ask("pdf", "parts=totals,funnel,events").await;
+    let v = ask("tools", "parts=totals,funnel,events").await;
     assert_eq!(v["goal"], "download");
     assert_eq!(v["funnel"]["steps"], json!(["file", "tool_run", "download"]));
     assert_eq!(v["funnel"]["total"], json!([1, 1, 1, 1]));
@@ -1441,11 +1441,11 @@ async fn a_site_counts_its_own_actions() {
     assert_eq!(names, ["download"]);
 
     // the admin learns the site's actions with the site itself
-    let v = json_of(send(st, Req::get("pdfmx.com", "/admin/api/sites").auth()).await).await;
-    let tag = &v["sites"][1]["manifest"]["stats"];
-    assert_eq!(tag["goal"], "save_initiated");
-    assert_eq!(tag["funnel"], json!(["files_selected", "clean_started", "save_initiated"]));
-    assert_eq!(tag["events"]["files_selected"]["en"], "Files selected");
+    let v = json_of(send(st, Req::get("tools.example.com", "/admin/api/sites").auth()).await).await;
+    let photos = &v["sites"][1]["manifest"]["stats"];
+    assert_eq!(photos["goal"], "export_started");
+    assert_eq!(photos["funnel"], json!(["files_selected", "edit_started", "export_started"]));
+    assert_eq!(photos["events"]["files_selected"]["en"], "Files selected");
     assert!(v["sites"][0]["manifest"]["stats"].is_null());
 }
 
@@ -1453,11 +1453,11 @@ async fn a_site_counts_its_own_actions() {
 async fn funnel_paths_speed_and_marks() {
     let f = fixture(true);
     for page in ["compress-pdf", "merge-pdf", "ru/compress-pdf"] {
-        write(&f.pdf.0, &format!("{page}/index.html"), page);
+        write(&f.tools.0, &format!("{page}/index.html"), page);
     }
     let st = &f.st;
     let ok = StatusCode::NO_CONTENT;
-    let go = |ip: &'static str, ua: &'static str, body: Value| async move { assert_eq!(beacon(st, "pdfmx.com", ip, ua, body).await, ok) };
+    let go = |ip: &'static str, ua: &'static str, body: Value| async move { assert_eq!(beacon(st, "tools.example.com", ip, ua, body).await, ok) };
     // A, from Google: the home page, the tool, all the steps, then another tool; a fast computer
     go("198.51.100.7", CHROME, json!({ "t": "p", "u": "/", "r": "https://www.google.com/", "w": 1512 })).await;
     go("198.51.100.7", CHROME, json!({ "t": "v", "u": "/", "lcp": 1800.4, "inp": 120, "cls": 0.05, "fcp": 900, "ttfb": 300, "w": 1512 })).await;
@@ -1520,12 +1520,12 @@ async fn funnel_paths_speed_and_marks() {
 
     // marks: published, translated, edited, a new tool block
     seed(st);
-    let new = json!({ "site": "pdf", "type": "guides", "slug": "marked", "tool": "compress",
+    let new = json!({ "site": "tools", "type": "guides", "slug": "marked", "tool": "compress",
         "text": { "title": "Marked", "description": "D", "h1": "H", "body": "B" } });
     let id = json_of(send(st, Req::write(Method::POST, "/admin/api/articles", new)).await).await["id"].as_i64().unwrap();
     let marks = |st| async move {
         let now = stats::now();
-        let v = json_of(send(st, Req::get("pdfmx.com", &format!("/admin/api/marks?site=pdf&from={}&to={}", now - 600, now + 60)).auth()).await).await;
+        let v = json_of(send(st, Req::get("tools.example.com", &format!("/admin/api/marks?site=tools&from={}&to={}", now - 600, now + 60)).auth()).await).await;
         v["marks"].as_array().unwrap().iter().filter(|m| m["page"] == "/guides/marked/").map(|m| format!("{} {}", m["kind"].as_str().unwrap(), m["lang"].as_str().unwrap())).collect::<Vec<_>>()
     };
     assert!(marks(st).await.is_empty(), "a draft is not on the site");
@@ -1536,7 +1536,7 @@ async fn funnel_paths_speed_and_marks() {
     let mut got = marks(st).await;
     got.sort();
     assert_eq!(got, vec!["edit en", "publish en", "tool en", "translation ru"]);
-    assert_eq!(get(st, "pdfmx.com", "/admin/api/marks?site=pdf").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get(st, "tools.example.com", "/admin/api/marks?site=tools").await.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -1560,7 +1560,7 @@ async fn marks_keep_history_across_the_range_and_resolve_titles() {
         }
         Ok(())
     }).unwrap();
-    let v = json_of(send(st, Req::get("pdfmx.com", "/admin/api/marks?site=pdf&from=100&to=200").auth()).await).await;
+    let v = json_of(send(st, Req::get("tools.example.com", "/admin/api/marks?site=tools&from=100&to=200").auth()).await).await;
     let marks = v["marks"].as_array().unwrap();
     assert_eq!(marks.len(), 3);
     for (m, (kind, lang, t, title)) in marks.iter().zip([
@@ -1578,31 +1578,31 @@ async fn marks_keep_history_across_the_range_and_resolve_titles() {
 #[tokio::test]
 async fn visits_are_counted() {
     let f = fixture(true);
-    write(&f.pdf.0, "compress-pdf/index.html", "compress");
-    write(&f.pdf.0, "ru/compress-pdf/index.html", "сжать");
+    write(&f.tools.0, "compress-pdf/index.html", "compress");
+    write(&f.tools.0, "ru/compress-pdf/index.html", "сжать");
     let st = &f.st;
     let ok = StatusCode::NO_CONTENT;
     // A: from Google to the home page, then the tool, uses it, stays 40 s
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/", "r": "https://www.google.com/search?q=pdf", "w": 1512 })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/compress-pdf/?x=1#top", "w": 1512 })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/compress-pdf/", "n": "tool_run", "d": "compress" })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "x", "u": "/compress-pdf/", "s": 40, "y": 80 })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/", "r": "https://www.google.com/search?q=pdf", "w": 1512 })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/compress-pdf/?x=1#top", "w": 1512 })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/compress-pdf/", "n": "tool_run", "d": "compress" })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "x", "u": "/compress-pdf/", "s": 40, "y": 80 })).await, ok);
     // B: an iPhone from Telegram, the Russian page, leaves at once
-    assert_eq!(beacon(st, "pdfmx.com", "203.0.113.5", IPHONE, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://t.me/somechannel", "w": 390, "m": 1, "q": "utm_source=tg&utm_campaign=winter" })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "203.0.113.5", IPHONE, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://t.me/somechannel", "w": 390, "m": 1, "q": "utm_source=tg&utm_campaign=winter" })).await, ok);
     // C: typed the address; then a page that does not exist
-    assert_eq!(beacon(st, "pdfmx.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://pdfmx.com/", "w": 1920 })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/nope/", "w": 1920 })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/ru/compress-pdf/", "r": "https://tools.example.com/", "w": 1920 })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "192.0.2.10", CHROME, json!({ "t": "p", "u": "/nope/", "w": 1920 })).await, ok);
     // not counted: crawlers, events nobody defined, odd paths; not a beacon at all: 400
-    assert_eq!(beacon(st, "pdfmx.com", "66.249.66.1", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", json!({ "t": "p", "u": "/" })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/", "n": "steal_cookies" })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.8", CHROME, json!({ "t": "p", "u": "//evil.example/" })).await, ok);
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "nope": 1 })).await, StatusCode::BAD_REQUEST);
+    assert_eq!(beacon(st, "tools.example.com", "66.249.66.1", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "e", "u": "/", "n": "steal_cookies" })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.8", CHROME, json!({ "t": "p", "u": "//evil.example/" })).await, ok);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, json!({ "nope": 1 })).await, StatusCode::BAD_REQUEST);
     let big = json!({ "t": "p", "u": format!("/{}", "a".repeat(5000)) });
-    assert_eq!(beacon(st, "pdfmx.com", "198.51.100.7", CHROME, big).await, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(beacon(st, "tools.example.com", "198.51.100.7", CHROME, big).await, StatusCode::PAYLOAD_TOO_LARGE);
     // another site of the server counts apart
-    assert_eq!(beacon(st, "tagwipe.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, ok);
+    assert_eq!(beacon(st, "photos.example.org", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, ok);
     // no cookie is set, nothing is cached
-    let res = raw(st, Method::POST, "pdfmx.com", "/api/e", &[("user-agent", CHROME)], r#"{"t":"p","u":"/"}"#).await;
+    let res = raw(st, Method::POST, "tools.example.com", "/api/e", &[("user-agent", CHROME)], r#"{"t":"p","u":"/"}"#).await;
     assert!(res.headers().get(header::SET_COOKIE).is_none());
     assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
 
@@ -1620,7 +1620,7 @@ async fn visits_are_counted() {
     assert_eq!(find(&compress["langs"], "lang", "en")["visitors"], 1);
     assert_eq!(v["pages"][0]["page"], "/compress-pdf/", "the most visited first");
     assert_eq!(v["titles"]["/compress-pdf/"], "Compress PDF");
-    assert_eq!(v["origin"], "https://pdfmx.com");
+    assert_eq!(v["origin"], "https://tools.example.com");
     assert_eq!(find(&v["languages"], "code", "ru")["prefix"], "/ru");
     assert_eq!(find(&v["missing"], "path", "/nope/")["pageviews"], 1);
     assert!(v["pages"].as_array().unwrap().iter().all(|p| p["page"] != "/nope/"));
@@ -1662,12 +1662,12 @@ async fn visits_are_counted() {
     // the other site, by its host
     st.stats.as_ref().unwrap().flush();
     let now = stats::now();
-    let v = json_of(send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?site=tagwipe.com&from={}&to={}", now - 60, now + 60)).auth()).await).await;
+    let v = json_of(send(st, Req::get("tools.example.com", &format!("/admin/api/stats?site=photos.example.org&from={}&to={}", now - 60, now + 60)).auth()).await).await;
     assert_eq!(v["totals"]["visitors"], 1);
     // the report needs the key; bad periods are refused
-    assert_eq!(get(st, "pdfmx.com", "/admin/api/stats?site=pdf").await.status(), StatusCode::UNAUTHORIZED);
-    for q in ["", "site=pdf&from=10&to=5", "site=pdf&step=week", "site=pdf&from=0&to=99999999&step=hour"] {
-        let res = send(st, Req::get("pdfmx.com", &format!("/admin/api/stats?{q}")).auth()).await;
+    assert_eq!(get(st, "tools.example.com", "/admin/api/stats?site=tools").await.status(), StatusCode::UNAUTHORIZED);
+    for q in ["", "site=tools&from=10&to=5", "site=tools&step=week", "site=tools&from=0&to=99999999&step=hour"] {
+        let res = send(st, Req::get("tools.example.com", &format!("/admin/api/stats?{q}")).auth()).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{q}");
     }
 
@@ -1701,7 +1701,7 @@ async fn visits_sessions_and_limits() {
     let f = fixture(true);
     let st = &f.st;
     let mut h = HeaderMap::new();
-    h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+    h.insert(header::HOST, HeaderValue::from_static("tools.example.com"));
     h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
     h.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
     let day = 20_000 * 86_400;
@@ -1739,14 +1739,14 @@ fn bench_report() {
     c.execute_batch(&format!(
         "BEGIN;
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
-         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os, actions) SELECT i, 'pdf', i % 120000, {now} - (i * 8640) % 2592000, {now} - (i * 8640) % 2592000 + 60, 1 + i % 4, i % 3, i % 200,
+         INSERT INTO sessions (id, site, visitor, started, ended, pageviews, events, engaged, entry, entry_lang, exit, exit_lang, referrer, utm_source, utm_medium, utm_campaign, country, device, browser, os, actions) SELECT i, 'tools', i % 120000, {now} - (i * 8640) % 2592000, {now} - (i * 8640) % 2592000 + 60, 1 + i % 4, i % 3, i % 200,
            '/p' || (i % 40) || '/', 'ru', '/p' || (i % 37) || '/', 'en',
            CASE i % 5 WHEN 0 THEN '' WHEN 1 THEN 'www.google.com' WHEN 2 THEN 'yandex.ru' WHEN 3 THEN 't.me' ELSE 'example' || (i % 50) || '.org' END,
            '', '', '', CASE i % 4 WHEN 0 THEN 'RU' WHEN 1 THEN 'DE' ELSE 'US' END, CASE i % 3 WHEN 0 THEN 'phone' ELSE 'desktop' END, 'Chrome', 'Windows',
            CASE WHEN i % 3 = 0 THEN 'tool_run' ELSE '' END FROM n;
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
          INSERT INTO hits (id, session, visitor, site, ts, kind, page, lang, name, detail, engaged, scroll)
-           SELECT i, 1 + i % 300000, (1 + i % 300000) % 120000, 'pdf', {now} - (i * 2592) % 2592000, CASE WHEN i % 10 = 0 THEN 1 ELSE 0 END,
+           SELECT i, 1 + i % 300000, (1 + i % 300000) % 120000, 'tools', {now} - (i * 2592) % 2592000, CASE WHEN i % 10 = 0 THEN 1 ELSE 0 END,
            '/p' || (i % 60) || '/', CASE i % 6 WHEN 0 THEN 'en' WHEN 1 THEN 'ru' WHEN 2 THEN 'de' WHEN 3 THEN 'es' WHEN 4 THEN 'fr' ELSE 'it' END,
            CASE WHEN i % 10 = 0 THEN 'tool_run' ELSE '' END, CASE WHEN i % 10 = 0 THEN 'compress' ELSE '' END, i % 90, i % 100 FROM n;
          COMMIT; ANALYZE;"
@@ -1754,7 +1754,7 @@ fn bench_report() {
     .unwrap();
     eprintln!("filled in {:?}", t.elapsed());
     let mut q = BTreeMap::new();
-    q.insert("site".to_owned(), "pdf".to_owned());
+    q.insert("site".to_owned(), "tools".to_owned());
     q.insert("from".to_owned(), (now - 30 * 86_400).to_string());
     q.insert("to".to_owned(), now.to_string());
     q.insert("tz".to_owned(), "180".to_owned());
@@ -1780,7 +1780,7 @@ async fn visitor_numbers_and_target_actions() {
     let st = &f.st;
     let headers = |ip: &'static str| {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::HOST, HeaderValue::from_static("tools.example.com"));
         h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
         h.insert("x-forwarded-for", HeaderValue::from_static(ip));
         h
@@ -1801,8 +1801,8 @@ async fn visitor_numbers_and_target_actions() {
 
     let report = |q: &str| {
         let st = st.clone();
-        let path = format!("/admin/api/stats?site=pdf&from={}&to={}&{q}", t0 - 60, t0 + 7200);
-        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+        let path = format!("/admin/api/stats?site=tools&from={}&to={}&{q}", t0 - 60, t0 + 7200);
+        async move { json_of(send(&st, Req::get("tools.example.com", &path).auth()).await).await }
     };
     let v = report("").await;
     let t = &v["totals"];
@@ -1843,7 +1843,7 @@ async fn goals_go_with_their_visits_and_days_with_the_zone() {
     let st = &f.st;
     let headers = |ip: &'static str| {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::HOST, HeaderValue::from_static("tools.example.com"));
         h.insert(header::USER_AGENT, HeaderValue::from_static(CHROME));
         h.insert("x-forwarded-for", HeaderValue::from_static(ip));
         h
@@ -1865,8 +1865,8 @@ async fn goals_go_with_their_visits_and_days_with_the_zone() {
     st.stats.as_ref().unwrap().flush();
     let report = |from: i64, to: i64, q: &str| {
         let st = st.clone();
-        let path = format!("/admin/api/stats?site=pdf&from={from}&to={to}&{q}");
-        async move { json_of(send(&st, Req::get("pdfmx.com", &path).auth()).await).await }
+        let path = format!("/admin/api/stats?site=tools&from={from}&to={to}&{q}");
+        async move { json_of(send(&st, Req::get("tools.example.com", &path).auth()).await).await }
     };
     let pair = |t: &Value| (t["goals"].as_i64().unwrap(), t["converted"].as_i64().unwrap());
 
@@ -1938,7 +1938,7 @@ async fn countries_from_a_downloaded_database() {
     assert!(path.is_file(), "kept for next time");
     assert!(hits.load(Ordering::Relaxed) >= 2, "this month's first, then last month's");
 
-    assert_eq!(beacon(&f.st, "pdfmx.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
+    assert_eq!(beacon(&f.st, "tools.example.com", "198.51.100.7", CHROME, json!({ "t": "p", "u": "/" })).await, StatusCode::NO_CONTENT);
     let v = report(&f.st, "").await;
     assert_eq!(v["geo"], "dbip");
     assert_eq!(v["countries"][0]["country"], "DE");

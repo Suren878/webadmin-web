@@ -4,7 +4,7 @@
 //!
 //! The interface is a single page (web/, Svelte + Vite) served from `WEB_DIR`; everything else
 //! is under `/api/`. All of it can live under a path (`BASE_PATH=/webadmin`): then the admin
-//! opens at `https://pdfmx.com/webadmin/`, next to the site. API keys never leave this server.
+//! opens at `https://tools.example.com/webadmin/`, next to the site. API keys never leave this server.
 
 mod ai;
 mod auth;

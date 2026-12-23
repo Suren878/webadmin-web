@@ -1055,10 +1055,10 @@ mod tests {
         assert_eq!(network(Some(v6)).1, Some("2001:db8:1:2::".parse().unwrap()));
         let mapped: IpAddr = "::ffff:203.0.113.77".parse().unwrap();
         assert_eq!(network(Some(mapped)).0, vec![203, 0, 113, 0]);
-        let a = visitor_id(&[1; 16], "office", &[1, 2, 3, 0], "UA");
+        let a = visitor_id(&[1; 16], "demo", &[1, 2, 3, 0], "UA");
         assert!(a >= 0);
-        assert_ne!(a, visitor_id(&[2; 16], "office", &[1, 2, 3, 0], "UA"), "another day");
-        assert_ne!(a, visitor_id(&[1; 16], "pdf", &[1, 2, 3, 0], "UA"), "another site");
+        assert_ne!(a, visitor_id(&[2; 16], "demo", &[1, 2, 3, 0], "UA"), "another day");
+        assert_ne!(a, visitor_id(&[1; 16], "tools", &[1, 2, 3, 0], "UA"), "another site");
     }
 
     #[test]
@@ -1086,7 +1086,7 @@ mod tests {
     use crate::tests::TempDir;
 
     const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
-    const MANIFEST: &str = r#"{ "id": "pdf", "name": "PDF", "origin": "https://pdfmx.com", "defaultLang": "en",
+    const MANIFEST: &str = r#"{ "id": "tools", "name": "Example Tools", "origin": "https://tools.example.com", "defaultLang": "en",
       "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},{"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"}],
       "articles": { "guides": {"route":"/guides/{slug}/","index":"/guides/","perPage":1} } }"#;
 
@@ -1107,7 +1107,7 @@ mod tests {
         let mut stats = Stats::open(&data.0.join("visits.sqlite"), geo::Source::Off, 730).unwrap();
         stats.max_sessions = max_sessions;
         let st = AppState {
-            sites: vec![crate::sites::Site::new("pdfmx.com", &dir.0)],
+            sites: vec![crate::sites::Site::new("tools.example.com", &dir.0)],
             api: None,
             db: crate::db::Db::open(&data.0.join("sites.sqlite")).unwrap(),
             stats: Some(stats),
@@ -1120,7 +1120,7 @@ mod tests {
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static("pdfmx.com"));
+        h.insert(header::HOST, HeaderValue::from_static("tools.example.com"));
         h.insert(header::USER_AGENT, HeaderValue::from_static(IPHONE));
         for (k, v) in pairs {
             h.insert(*k, v.parse().unwrap());
@@ -1182,7 +1182,7 @@ mod tests {
                         faq: "[]".into(),
                         keywords: None,
                     };
-                    let id = crate::db::create(c, &crate::db::NewArticle { site: "pdf", kind: "guides", slug, tool: None, lang: "en", text: &t }, "test")?;
+                    let id = crate::db::create(c, &crate::db::NewArticle { site: "tools", kind: "guides", slug, tool: None, lang: "en", text: &t }, "test")?;
                     if publish {
                         let a = crate::db::article_by_id(c, id)?.unwrap();
                         crate::db::set_status(c, &a, "published", None, &[])?;
@@ -1264,7 +1264,7 @@ mod tests {
         assert_eq!(times, [("/".to_owned(), 1890, 100), ("/tool/".to_owned(), 180, 0), ("/".to_owned(), 0, 0)]);
         // so the download is Google's, on the page the visit came to
         let mut q = std::collections::BTreeMap::new();
-        for (k, v) in [("site", "pdf".to_owned()), ("from", (t0 - 10).to_string()), ("to", (t0 + 9000).to_string()), ("parts", "totals,sources,funnel".to_owned())] {
+        for (k, v) in [("site", "tools".to_owned()), ("from", (t0 - 10).to_string()), ("to", (t0 + 9000).to_string()), ("parts", "totals,sources,funnel".to_owned())] {
             q.insert(k.to_owned(), v);
         }
         let query = Query::parse(&q, t0).unwrap().for_site(st.sites[0].manifest.get().ok().as_deref());
@@ -1321,15 +1321,15 @@ mod tests {
         let t0 = now();
         let cases: &[(&[(&'static str, &str)], bool)] = &[
             (&[], true), // an older browser
-            (&[("origin", "https://pdfmx.com"), ("sec-fetch-site", "same-origin")], true),
-            (&[("origin", "https://www.pdfmx.com")], true),
+            (&[("origin", "https://tools.example.com"), ("sec-fetch-site", "same-origin")], true),
+            (&[("origin", "https://www.tools.example.com")], true),
             (&[("origin", "null")], true), // a page with `Referrer-Policy: no-referrer`
-            (&[("host", "www.pdfmx.com"), ("origin", "https://pdfmx.com")], true),
+            (&[("host", "www.tools.example.com"), ("origin", "https://tools.example.com")], true),
             (&[("host", "localhost:5173"), ("origin", "http://localhost:5173")], true), // development
             (&[("sec-fetch-site", "cross-site")], false),
             (&[("origin", "https://evil.example")], false),
-            (&[("origin", "https://pdfmx.com.evil.example"), ("sec-fetch-site", "same-site")], false),
-            (&[("origin", "https://blog.pdfmx.com")], false),
+            (&[("origin", "https://tools.example.com.evil.example"), ("sec-fetch-site", "same-site")], false),
+            (&[("origin", "https://blog.tools.example.com")], false),
             (&[("host", "mirror.example")], false), // a host this server does not serve
             (&[("host", "203.0.113.80")], false),
         ];
@@ -1339,7 +1339,7 @@ mod tests {
             pairs.extend_from_slice(extra);
             take_for_test(&st, &headers(&pairs), None, r#"{"t":"p","u":"/"}"#, t0);
         }
-        let n: i64 = saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions WHERE site = 'pdf'", [], |r| r.get(0)));
+        let n: i64 = saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions WHERE site = 'tools'", [], |r| r.get(0)));
         assert_eq!(n, cases.iter().filter(|(_, ok)| *ok).count() as i64);
         assert_eq!(saved(&st, |c| c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))), n);
         // the one-site server of STATIC_DIR takes any host

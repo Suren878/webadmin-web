@@ -525,7 +525,7 @@ mod tests {
 
     pub fn sample() -> Manifest {
         Manifest::parse(
-            r#"{ "id": "pdf", "name": "Online PDF Tools", "origin": "https://pdfmx.com/", "defaultLang": "en",
+            r#"{ "id": "tools", "name": "Example Tools", "origin": "https://tools.example.com/", "defaultLang": "en",
               "languages": [{"code":"en","name":"English","hreflang":"en","dir":"ltr"},
                             {"code":"ru","name":"Русский","hreflang":"ru","dir":"ltr"},
                             {"code":"pt-br","name":"Português","hreflang":"pt-BR","dir":"ltr"}],
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn paths() {
         let m = sample();
-        assert_eq!(m.origin, "https://pdfmx.com");
+        assert_eq!(m.origin, "https://tools.example.com");
         assert_eq!(m.article_path("guides", "a", "ru").as_deref(), Some("/ru/guides/a/"));
         assert_eq!(m.article_path("guides", "a", "en").as_deref(), Some("/guides/a/"));
         assert_eq!(m.list_path("guides", "ru", 2).as_deref(), Some("/ru/guides/page/2/"));

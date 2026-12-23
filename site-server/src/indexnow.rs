@@ -33,7 +33,7 @@ pub struct IndexNow {
     endpoint: Option<String>,
     debounce: Duration,
     gap: Duration,
-    /// Per origin (`https://pdfmx.com`): what to send.
+    /// Per origin (`https://tools.example.com`): what to send.
     pending: Mutex<BTreeMap<String, Pending>>,
     wake: Notify,
 }
@@ -133,7 +133,7 @@ impl IndexNow {
     }
 }
 
-/// `https://pdfmx.com` → `pdfmx.com` (with its port, if any).
+/// `https://tools.example.com` → `tools.example.com` (with its port, if any).
 fn host_of(origin: &str) -> Option<String> {
     let rest = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"))?;
     let host = rest.split('/').next().unwrap_or("");
@@ -212,9 +212,9 @@ mod tests {
         assert!(!valid_key("short"));
         assert!(!valid_key("has space in it"));
         assert!(!valid_key(&"a".repeat(129)));
-        assert_eq!(host_of("https://pdfmx.com").as_deref(), Some("pdfmx.com"));
+        assert_eq!(host_of("https://tools.example.com").as_deref(), Some("tools.example.com"));
         assert_eq!(host_of("http://127.0.0.1:8080").as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(host_of("pdfmx.com"), None);
+        assert_eq!(host_of("tools.example.com"), None);
     }
 
     #[test]

@@ -1680,7 +1680,7 @@ mod tests {
         assert_eq!(script("pdf 圧縮する").map(|s| s.0), Some("по-японски"));
         assert_eq!(script("pdf 压缩").map(|s| s.0), Some("иероглифами"));
         assert_eq!(script("compress pdf"), None);
-        assert_eq!(brand_of("https://www.pdfmx.com"), "pdfmx");
+        assert_eq!(brand_of("https://www.tools.example.com"), "tools");
     }
 
     #[test]

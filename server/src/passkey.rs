@@ -232,19 +232,19 @@ pub mod testkey {
 mod tests {
     use super::{testkey::Authenticator, *};
 
-    const PLACE: Place = Place { rp_id: "pdfmx.com", origin: "https://pdfmx.com" };
+    const PLACE: Place = Place { rp_id: "tools.example.com", origin: "https://tools.example.com" };
 
     #[test]
     fn makes_a_key_and_signs_in() {
         let a = Authenticator::new(b"key-1");
-        let cd = Authenticator::client_data("webauthn.create", "ch1", "https://pdfmx.com");
-        let key = check_new_key(&cd, &a.auth_data("pdfmx.com", UP | UV, true), &a.spki(), ES256, b"key-1", "ch1", &PLACE).unwrap();
+        let cd = Authenticator::client_data("webauthn.create", "ch1", "https://tools.example.com");
+        let key = check_new_key(&cd, &a.auth_data("tools.example.com", UP | UV, true), &a.spki(), ES256, b"key-1", "ch1", &PLACE).unwrap();
         assert_eq!((key.id.as_slice(), key.public_key.len()), (&b"key-1"[..], 65));
         assert_eq!(maker(&key.aaguid), Some("Связка ключей iCloud"));
         assert_eq!(maker(&[0; 16]), None);
 
-        let cd = Authenticator::client_data("webauthn.get", "ch2", "https://pdfmx.com");
-        let ad = a.auth_data("pdfmx.com", UP | UV, false);
+        let cd = Authenticator::client_data("webauthn.get", "ch2", "https://tools.example.com");
+        let ad = a.auth_data("tools.example.com", UP | UV, false);
         let sig = a.sign(&ad, &cd);
         check_sign_in(&cd, &ad, &sig, &key.public_key, "ch2", &PLACE).unwrap();
         assert_eq!(challenge_of(&cd).as_deref(), Some("ch2"));
@@ -258,20 +258,20 @@ mod tests {
             let cd = Authenticator::client_data(kind, ch, origin);
             check_new_key(&cd, &a.auth_data(rp, flags, true), &spki, alg, id, "ch", &PLACE)
         };
-        assert!(make("webauthn.create", "ch", "https://pdfmx.com", "pdfmx.com", UP | UV, b"key-1", ES256).is_ok());
+        assert!(make("webauthn.create", "ch", "https://tools.example.com", "tools.example.com", UP | UV, b"key-1", ES256).is_ok());
         for (why, r) in [
-            ("kind", make("webauthn.get", "ch", "https://pdfmx.com", "pdfmx.com", UP | UV, b"key-1", ES256)),
-            ("challenge", make("webauthn.create", "other", "https://pdfmx.com", "pdfmx.com", UP | UV, b"key-1", ES256)),
-            ("origin", make("webauthn.create", "ch", "https://evil.example", "pdfmx.com", UP | UV, b"key-1", ES256)),
-            ("rp", make("webauthn.create", "ch", "https://pdfmx.com", "evil.example", UP | UV, b"key-1", ES256)),
-            ("not verified", make("webauthn.create", "ch", "https://pdfmx.com", "pdfmx.com", UP, b"key-1", ES256)),
-            ("id", make("webauthn.create", "ch", "https://pdfmx.com", "pdfmx.com", UP | UV, b"key-2", ES256)),
-            ("alg", make("webauthn.create", "ch", "https://pdfmx.com", "pdfmx.com", UP | UV, b"key-1", -257)),
+            ("kind", make("webauthn.get", "ch", "https://tools.example.com", "tools.example.com", UP | UV, b"key-1", ES256)),
+            ("challenge", make("webauthn.create", "other", "https://tools.example.com", "tools.example.com", UP | UV, b"key-1", ES256)),
+            ("origin", make("webauthn.create", "ch", "https://evil.example", "tools.example.com", UP | UV, b"key-1", ES256)),
+            ("rp", make("webauthn.create", "ch", "https://tools.example.com", "evil.example", UP | UV, b"key-1", ES256)),
+            ("not verified", make("webauthn.create", "ch", "https://tools.example.com", "tools.example.com", UP, b"key-1", ES256)),
+            ("id", make("webauthn.create", "ch", "https://tools.example.com", "tools.example.com", UP | UV, b"key-2", ES256)),
+            ("alg", make("webauthn.create", "ch", "https://tools.example.com", "tools.example.com", UP | UV, b"key-1", -257)),
         ] {
             assert!(r.is_err(), "{why}");
         }
-        let cd = Authenticator::client_data("webauthn.create", "ch", "https://pdfmx.com");
-        assert!(check_new_key(&cd, &a.auth_data("pdfmx.com", UP | UV, true), &spki[1..], ES256, b"key-1", "ch", &PLACE).is_err());
+        let cd = Authenticator::client_data("webauthn.create", "ch", "https://tools.example.com");
+        assert!(check_new_key(&cd, &a.auth_data("tools.example.com", UP | UV, true), &spki[1..], ES256, b"key-1", "ch", &PLACE).is_err());
 
         let key = a.point();
         let sign_in = |ch: &str, origin: &str, rp: &str, flags: u8, signer: &Authenticator| {
@@ -280,14 +280,14 @@ mod tests {
             let sig = signer.sign(&ad, &cd);
             check_sign_in(&cd, &ad, &sig, &key, "ch", &PLACE)
         };
-        assert!(sign_in("ch", "https://pdfmx.com", "pdfmx.com", UP | UV, &a).is_ok());
+        assert!(sign_in("ch", "https://tools.example.com", "tools.example.com", UP | UV, &a).is_ok());
         let other = Authenticator::new(b"key-1");
         for (why, r) in [
-            ("challenge", sign_in("old", "https://pdfmx.com", "pdfmx.com", UP | UV, &a)),
-            ("origin", sign_in("ch", "https://tagwipe.com", "pdfmx.com", UP | UV, &a)),
-            ("rp", sign_in("ch", "https://pdfmx.com", "tagwipe.com", UP | UV, &a)),
-            ("not verified", sign_in("ch", "https://pdfmx.com", "pdfmx.com", UP, &a)),
-            ("another key", sign_in("ch", "https://pdfmx.com", "pdfmx.com", UP | UV, &other)),
+            ("challenge", sign_in("old", "https://tools.example.com", "tools.example.com", UP | UV, &a)),
+            ("origin", sign_in("ch", "https://photos.example.org", "tools.example.com", UP | UV, &a)),
+            ("rp", sign_in("ch", "https://tools.example.com", "photos.example.org", UP | UV, &a)),
+            ("not verified", sign_in("ch", "https://tools.example.com", "tools.example.com", UP, &a)),
+            ("another key", sign_in("ch", "https://tools.example.com", "tools.example.com", UP | UV, &other)),
         ] {
             assert!(r.is_err(), "{why}");
         }

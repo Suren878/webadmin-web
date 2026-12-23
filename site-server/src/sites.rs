@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub struct Site {
-    /// Lowercase host without port, e.g. `pdfmx.com`. Empty for the `STATIC_DIR` fallback.
+    /// Lowercase host without port, e.g. `tools.example.com`. Empty for the `STATIC_DIR` fallback.
     pub host: String,
     pub dir: PathBuf,
     pub serve_dir: ServeDir,
@@ -59,7 +59,7 @@ impl Site {
     }
 }
 
-/// `SITES=pdfmx.com=/app/sites/pdf,tagwipe.com=/app/sites/tagwipe` → `[(host, dir)]`, in order.
+/// `SITES=tools.example.com=/app/sites/tools,photos.example.org=/app/sites/photos` → `[(host, dir)]`, in order.
 pub fn parse_sites(raw: &str) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -81,7 +81,7 @@ pub fn parse_sites(raw: &str) -> Result<Vec<(String, PathBuf)>, String> {
     Ok(out)
 }
 
-/// Lowercase, without port and trailing dot: `PDFMX.com.:443` → `pdfmx.com`, `[::1]:8080` → `[::1]`.
+/// Lowercase, without port and trailing dot: `TOOLS.example.com.:443` → `tools.example.com`, `[::1]:8080` → `[::1]`.
 pub fn normalize_host(raw: &str) -> String {
     let h = raw.trim();
     let h = if h.starts_with('[') {

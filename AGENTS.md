@@ -1,6 +1,6 @@
 # Notes for AI agents
 
-This repository is WebAdmin (https://github.com/Suren878/webadmin-web): the one admin for every site (pdfmx.com, tagwipe.com, editw.com, …) and everything the sites share. Three parts:
+This repository is WebAdmin (https://github.com/Suren878/webadmin-web): a shared admin and platform for multiple sites. Use reserved example domains in documentation, UI hints and tests. Keep deployment details and lists of live sites out of this repository.
 
 - **the admin**: a Rust server (`server/`, axum + SQLite) and a single-page interface (`web/`, Svelte 5 + Vite, no SvelteKit). The interface is in Russian.
 - **the site server** (`site-server/`, Rust): one binary for any number of sites. It serves their static builds by domain, renders their articles from SQLite, searches their pages and articles (`/_api/search`, `src/search.rs`; the pages' texts come from the build's `_search.json`, written by the kit's `searchIndex()`), counts their visits (`src/stats/`, beacons from its own script `src/stats/client.js`, served at `/api/e.js`), publishes scheduled articles by itself at their time (`src/schedule.rs`), links the articles' search phrases in the other articles to them when a site asks for it (`autoLinks`, `src/autolink.rs`), tells IndexNow about the articles it publishes, edits and takes down (`src/indexnow.rs`, for a site with `indexNowKey`) and answers the admin at `/admin/api/*`. Its API and settings are in `site-server/README.md`.
@@ -27,6 +27,6 @@ The admin's parts:
 
 The admin and the site server are separate programs with separate databases: the admin never stores visits or articles, it asks the site servers; a site server never calls the admin.
 
-The admin lives under a path, `BASE_PATH` (`/webadmin` in Docker; empty in development), often on a site's own domain (`https://pdfmx.com/webadmin/`). In the page, addresses are the page's own (`/traffic/1/pdf`): links go through `to()` from `lib/router.svelte.js`, requests through `api()`, and what the browser remembers through `saved` (`lib/saved.js`, keys prefixed `webadmin:`), never `localStorage` directly — the site on the same domain has its own keys there. The server nests everything under the path (`under()` in `main.rs`); the session cookie is limited to it. Deployment: `install.sh` (see README).
+The admin lives under a path, `BASE_PATH` (`/webadmin` in Docker; empty in development), often on a site's own domain (`https://tools.example.com/webadmin/`). In the page, addresses are the page's own (`/traffic/1/tools`): links go through `to()` from `lib/router.svelte.js`, requests through `api()`, and what the browser remembers through `saved` (`lib/saved.js`, keys prefixed `webadmin:`), never `localStorage` directly — the site on the same domain has its own keys there. The server nests everything under the path (`under()` in `main.rs`); the session cookie is limited to it. Deployment: `install.sh` (see README).
 
 Commands: `cd server && cargo test`, `cd web && npm run build`, `cd site-server && cargo test`. Never send a server's API key to the browser; every `/api/*` but `/api/auth/*` needs a session, and changes need the admin's own `Origin`.
