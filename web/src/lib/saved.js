@@ -1,5 +1,5 @@
 // What the admin remembers in this browser (the theme, the open project, the menu's width…).
-// Its keys start with `webadmin:`: under a site's domain (pdfmx.com/webadmin) the site keeps its
+// Its keys start with `webadmin:`: under a site's domain (tools.example.com/webadmin) the site keeps its
 // own keys, its theme among them, in the same storage. A browser that keeps nothing still works.
 const P = 'webadmin:';
 

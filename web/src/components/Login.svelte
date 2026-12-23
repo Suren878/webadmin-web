@@ -85,7 +85,7 @@
 			<p class="muted">Вы — первый админ. Создайте ключ доступа: он сохранится на этом устройстве (Face ID, Touch ID или телефон рядом). Пароль не нужен.</p>
 			<label class="field who">
 				<span class="label">Как вас зовут</span>
-				<input class="input" maxlength="60" placeholder="Например, Сурен" autocomplete="name" bind:value={name} />
+				<input class="input" maxlength="60" placeholder="Ваше имя" autocomplete="name" bind:value={name} />
 			</label>
 			<button class="btn primary big" disabled={busy} onclick={() => run(() => makeKey({ setup, who: name }))}>
 				{#if busy}<span class="spinner"></span>{:else}<Icon d={I.key} size={18} />{/if}

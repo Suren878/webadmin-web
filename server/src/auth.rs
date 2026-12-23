@@ -41,7 +41,7 @@ use crate::{
     util::{blocking, db_error, error, json_ok, now_rfc3339, now_secs, same_origin},
 };
 /// Session cookie: `__Host-` (HTTPS only, this host only) behind TLS, a plain name on local HTTP.
-/// Under a path (`BASE_PATH`, e.g. pdfmx.com/webadmin) it is `__Secure-admin` and is sent only to
+/// Under a path (`BASE_PATH`, e.g. tools.example.com/webadmin) it is `__Secure-admin` and is sent only to
 /// that path: the site on the same domain never gets it.
 const SESSION_TLS: &str = "__Host-admin";
 const SESSION_TLS_UNDER: &str = "__Secure-admin";
@@ -94,7 +94,7 @@ enum Kind {
 }
 
 pub struct Auth {
-    /// The admin's domain (`admin.pdfmx.com`); `None`: whatever host is asked, over HTTPS.
+    /// The admin's domain (`admin.example.com`); `None`: whatever host is asked, over HTTPS.
     pub host: Option<String>,
     /// The path the admin is served under (`/webadmin`), or empty: the whole domain.
     base: String,
@@ -999,7 +999,7 @@ mod tests {
         assert_eq!(cookie(&h, SESSION_PLAIN), Some("plain"));
         assert_eq!(cookie(&h, "c"), None);
 
-        let auth = Auth::new(Some("admin.pdfmx.com".into()));
+        let auth = Auth::new(Some("admin.example.com".into()));
         let place = |host: &'static str, tls: bool| {
             let mut h = HeaderMap::new();
             h.insert(header::HOST, HeaderValue::from_static(host));
@@ -1008,11 +1008,11 @@ mod tests {
             }
             auth.place(&h)
         };
-        assert_eq!(place("admin.pdfmx.com", true), Some(("admin.pdfmx.com".into(), "https://admin.pdfmx.com".into())));
-        assert_eq!(place("admin.pdfmx.com", false), None, "only over https");
-        assert_eq!(place("pdfmx.com", true), None, "only on the admin's domain");
+        assert_eq!(place("admin.example.com", true), Some(("admin.example.com".into(), "https://admin.example.com".into())));
+        assert_eq!(place("admin.example.com", false), None, "only over https");
+        assert_eq!(place("tools.example.com", true), None, "only on the admin's domain");
         assert_eq!(place("localhost:8080", false), Some(("localhost".into(), "http://localhost:8080".into())));
-        assert_eq!(place("pdf.localhost:8080", false), Some(("pdf.localhost".into(), "http://pdf.localhost:8080".into())));
+        assert_eq!(place("tools.localhost:8080", false), Some(("tools.localhost".into(), "http://tools.localhost:8080".into())));
         assert_eq!(place("127.0.0.1:8080", false), None, "passkeys need a name, not an address");
         assert!(ct_eq(b"abc", b"abc") && !ct_eq(b"abc", b"abd") && !ct_eq(b"abc", b"ab"));
     }

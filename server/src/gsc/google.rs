@@ -241,7 +241,7 @@ impl Google {
     }
 }
 
-/// The property that is a site: a domain property (`sc-domain:pdfmx.com`, also for its parent
+/// The property that is a site: a domain property (`sc-domain:tools.example.com`, also for its parent
 /// domain) first, else the address property of its origin, or of its other `www.` form.
 pub fn property_for(origin: &str, properties: &[(String, String)]) -> Option<String> {
     let (scheme, host) = origin.split_once("://").unwrap_or(("https", origin));
@@ -306,31 +306,31 @@ mod tests {
     #[test]
     fn properties() {
         let list = |v: &[&str]| v.iter().map(|s| (s.to_string(), "siteOwner".to_string())).collect::<Vec<_>>();
-        assert_eq!(property_for("https://pdfmx.com", &list(&["https://pdfmx.com/", "sc-domain:pdfmx.com"])).as_deref(), Some("sc-domain:pdfmx.com"));
-        assert_eq!(property_for("https://pdfmx.com", &list(&["https://pdfmx.com/", "sc-domain:tagwipe.com"])).as_deref(), Some("https://pdfmx.com/"));
-        assert_eq!(property_for("https://app.pdfmx.com", &list(&["sc-domain:pdfmx.com"])).as_deref(), Some("sc-domain:pdfmx.com"));
-        assert_eq!(property_for("https://tagwipe.com", &list(&["sc-domain:pdfmx.com"])), None);
+        assert_eq!(property_for("https://tools.example.com", &list(&["https://tools.example.com/", "sc-domain:tools.example.com"])).as_deref(), Some("sc-domain:tools.example.com"));
+        assert_eq!(property_for("https://tools.example.com", &list(&["https://tools.example.com/", "sc-domain:photos.example.org"])).as_deref(), Some("https://tools.example.com/"));
+        assert_eq!(property_for("https://app.tools.example.com", &list(&["sc-domain:tools.example.com"])).as_deref(), Some("sc-domain:tools.example.com"));
+        assert_eq!(property_for("https://photos.example.org", &list(&["sc-domain:tools.example.com"])), None);
         // the four forms of an old account: the origin's own, whatever Google's order
-        let four = ["http://www.pdfmx.com/", "http://pdfmx.com/", "https://www.pdfmx.com/", "https://pdfmx.com/"];
-        assert_eq!(property_for("https://pdfmx.com", &list(&four)).as_deref(), Some("https://pdfmx.com/"));
-        assert_eq!(property_for("https://www.pdfmx.com", &list(&four)).as_deref(), Some("https://www.pdfmx.com/"));
-        assert_eq!(property_for("https://pdfmx.com", &list(&["http://pdfmx.com/", "https://www.pdfmx.com/"])).as_deref(), Some("http://pdfmx.com/"));
-        assert_eq!(property_for("https://pdfmx.com", &list(&["http://www.pdfmx.com/", "https://www.pdfmx.com/"])).as_deref(), Some("https://www.pdfmx.com/"));
+        let four = ["http://www.tools.example.com/", "http://tools.example.com/", "https://www.tools.example.com/", "https://tools.example.com/"];
+        assert_eq!(property_for("https://tools.example.com", &list(&four)).as_deref(), Some("https://tools.example.com/"));
+        assert_eq!(property_for("https://www.tools.example.com", &list(&four)).as_deref(), Some("https://www.tools.example.com/"));
+        assert_eq!(property_for("https://tools.example.com", &list(&["http://tools.example.com/", "https://www.tools.example.com/"])).as_deref(), Some("http://tools.example.com/"));
+        assert_eq!(property_for("https://tools.example.com", &list(&["http://www.tools.example.com/", "https://www.tools.example.com/"])).as_deref(), Some("https://www.tools.example.com/"));
     }
 
     #[test]
     fn inspection_urls() {
-        assert_eq!(inspection_url("sc-domain:pdfmx.com", "https://pdfmx.com/", "/de/a/"), "https://pdfmx.com/de/a/");
-        assert_eq!(inspection_url("https://pdfmx.com/", "https://pdfmx.com", "/"), "https://pdfmx.com/");
+        assert_eq!(inspection_url("sc-domain:tools.example.com", "https://tools.example.com/", "/de/a/"), "https://tools.example.com/de/a/");
+        assert_eq!(inspection_url("https://tools.example.com/", "https://tools.example.com", "/"), "https://tools.example.com/");
         // the property `property_for` gives to the other form of the host
-        assert_eq!(inspection_url("https://www.pdfmx.com/", "https://pdfmx.com", "/de/a/"), "https://www.pdfmx.com/de/a/");
-        assert_eq!(inspection_url("https://pdfmx.com/", "https://www.pdfmx.com", "/a/"), "https://pdfmx.com/a/");
-        assert_eq!(inspection_url("http://pdfmx.com/", "https://pdfmx.com", "/a/"), "http://pdfmx.com/a/");
+        assert_eq!(inspection_url("https://www.tools.example.com/", "https://tools.example.com", "/de/a/"), "https://www.tools.example.com/de/a/");
+        assert_eq!(inspection_url("https://tools.example.com/", "https://www.tools.example.com", "/a/"), "https://tools.example.com/a/");
+        assert_eq!(inspection_url("http://tools.example.com/", "https://tools.example.com", "/a/"), "http://tools.example.com/a/");
         // a property with a path: the pages outside it are refused one by one
-        assert_eq!(inspection_url("https://pdfmx.com/blog/", "https://pdfmx.com", "/a/"), "https://pdfmx.com/a/");
+        assert_eq!(inspection_url("https://tools.example.com/blog/", "https://tools.example.com", "/a/"), "https://tools.example.com/a/");
         // a property of another site never sends Google to that site
-        assert_eq!(inspection_url("https://tagwipe.com/", "https://pdfmx.com", "/a/"), "https://pdfmx.com/a/");
-        assert_eq!(inspection_url("https://www.pdfmx.com/", "https://pdfmx.com", "https://other.com/x"), "https://other.com/x");
+        assert_eq!(inspection_url("https://photos.example.org/", "https://tools.example.com", "/a/"), "https://tools.example.com/a/");
+        assert_eq!(inspection_url("https://www.tools.example.com/", "https://tools.example.com", "https://other.com/x"), "https://other.com/x");
     }
 
     #[test]

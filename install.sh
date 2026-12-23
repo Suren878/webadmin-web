@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # WebAdmin on this server, in one go:
 #
-#   ./install.sh admin.pdfmx.com                   the admin at https://admin.pdfmx.com/
-#   BASE_PATH=/webadmin ./install.sh pdfmx.com     under a path of a site's own domain
+#   ./install.sh admin.example.com                   the admin at https://admin.example.com/
+#   BASE_PATH=/webadmin ./install.sh tools.example.com     under a path of a site's own domain
 #
 # A domain of its own is safer: on a site's domain the admin shares the site's origin, so a script
 # on the site's pages could act in the admin for whoever is signed in there (weighty actions ask
@@ -36,10 +36,10 @@ configured_base="$(was BASE_PATH)"
 configured_updater="$(was UPDATER)"
 domain="${1:-$configured_host}"
 if [ -z "$domain" ] && [ -t 0 ]; then
-	read -rp "The domain the admin will be on (for example admin.pdfmx.com): " domain
+	read -rp "The domain the admin will be on (for example admin.example.com): " domain
 fi
 domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
-[ -n "$domain" ] || die "give a domain: ./install.sh admin.pdfmx.com"
+[ -n "$domain" ] || die "give a domain: ./install.sh admin.example.com"
 base="${BASE_PATH:-$configured_base}"
 # a new installation: the root of its domain; one from before keeps the path it had
 if [ -z "$base" ]; then
@@ -150,7 +150,7 @@ docker compose up -d --build --remove-orphans
 [ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)${updater_repo:+, only from $updater_repo}"
 
 # ---- the site's Caddy forwards to the admin ----------------------------------------------------
-# What to add to that Caddy's Caddyfile: a part of the site's block (pdfmx.com/webadmin), or a
+# What to add to that Caddy's Caddyfile: a part of the site's block (tools.example.com/webadmin), or a
 # block of its own when the admin has a domain of its own.
 advise() {
 	local to="$1" file="$2" reload="$3"

@@ -142,7 +142,7 @@ mod tests {
         // files without the placeholder from the disk; the page's own addresses get index.html
         assert_eq!(get(&page, "/assets/b.js").await.2, "export const plain = 1");
         assert_eq!(get(&page, "/favicon.svg").await.2, "<svg/>");
-        assert_eq!(get(&page, "/traffic/1/pdf").await.2, html);
+        assert_eq!(get(&page, "/traffic/1/tools").await.2, html);
         // at the root of a domain
         let root = Page::load(&dir, "");
         assert_eq!(get(&root, "/index.html").await.2, r#"<script src="/assets/a.js"></script><link href="/favicon.svg">"#);

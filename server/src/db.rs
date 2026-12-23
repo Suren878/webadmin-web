@@ -129,7 +129,7 @@ mod tests {
             "CREATE TABLE ai_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, server INTEGER NOT NULL, site TEXT NOT NULL, article INTEGER NOT NULL, lang TEXT NOT NULL, path TEXT NOT NULL,
                input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
                created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT);
-             INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 7, 'en', '/a/', '{}', '{}', 'kept', 1);",
+             INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'tools', 7, 'en', '/a/', '{}', '{}', 'kept', 1);",
         )
         .unwrap();
         let db = super::Db::init(c).unwrap();
@@ -146,7 +146,7 @@ mod tests {
                input TEXT NOT NULL, before TEXT NOT NULL, after TEXT, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', hypothesis TEXT NOT NULL DEFAULT '', engine TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL DEFAULT '',
                created INTEGER NOT NULL, taken INTEGER, applied INTEGER, verdict TEXT NOT NULL DEFAULT '', effect TEXT, kind TEXT NOT NULL DEFAULT 'edit', target INTEGER);
              INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES
-               (1, 'pdf', 7, 'en', '/a/', '{}', '{}', 'write', 1), (1, 'pdf', 8, 'en', '/b/', '{}', '{}', 'ready', 1), (1, 'pdf', 9, 'en', '/c/', '{}', '{}', 'applied', 1),
+               (1, 'tools', 7, 'en', '/a/', '{}', '{}', 'write', 1), (1, 'tools', 8, 'en', '/b/', '{}', '{}', 'ready', 1), (1, 'tools', 9, 'en', '/c/', '{}', '{}', 'applied', 1),
                (1, 'tag', 7, 'en', '/a/', '{}', '{}', 'review', 1);",
         )
         .unwrap();
@@ -155,10 +155,10 @@ mod tests {
         db.with(|c| {
             let states: Vec<String> = c.prepare("SELECT state FROM ai_jobs ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             assert_eq!(states, ["write", "failed", "applied", "review"]);
-            let second = c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 10, 'en', '/d/', '{}', '{}', 'write', 2)", []);
+            let second = c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'tools', 10, 'en', '/d/', '{}', '{}', 'write', 2)", []);
             assert!(matches!(second, Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation));
             // a task watched, or ended, is not at work
-            c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'pdf', 10, 'en', '/d/', '{}', '{}', 'applied', 2)", [])?;
+            c.execute("INSERT INTO ai_jobs (server, site, article, lang, path, input, before, state, created) VALUES (1, 'tools', 10, 'en', '/d/', '{}', '{}', 'applied', 2)", [])?;
             c.execute("UPDATE ai_jobs SET state = 'applying' WHERE id = 1", [])?;
             assert!(c.execute("UPDATE ai_jobs SET state = 'ready' WHERE id = 5", []).is_err());
             Ok(())
@@ -172,8 +172,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, used TEXT);
-             INSERT INTO keys VALUES ('a', x'01', 'pdfmx.com', 'Mac', 'Анна', '2026-01-01', NULL), ('b', x'02', 'pdfmx.com', 'iPhone', 'Анна ', '2026-01-02', NULL),
-                                     ('c', x'03', 'pdfmx.com', 'Ключ', '', '2026-01-03', NULL);",
+             INSERT INTO keys VALUES ('a', x'01', 'tools.example.com', 'Mac', 'Анна', '2026-01-01', NULL), ('b', x'02', 'tools.example.com', 'iPhone', 'Анна ', '2026-01-02', NULL),
+                                     ('c', x'03', 'tools.example.com', 'Ключ', '', '2026-01-03', NULL);",
         )
         .unwrap();
         let db = super::Db::init(c).unwrap();

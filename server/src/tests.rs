@@ -450,13 +450,13 @@ async fn a_walk_that_fails_is_not_shown_as_running_for_ever() {
 
 use crate::passkey::testkey::Authenticator;
 
-/// The admin's page on admin.pdfmx.com behind TLS: what its passkey requests carry.
+/// The admin's page on admin.example.com behind TLS: what its passkey requests carry.
 struct Page {
     cookie: Option<String>,
 }
 
-const RP: &str = "admin.pdfmx.com";
-const ORIGIN: &str = "https://admin.pdfmx.com";
+const RP: &str = "admin.example.com";
+const ORIGIN: &str = "https://admin.example.com";
 
 fn tls_state() -> Shared {
     tls_state_under("")
@@ -571,13 +571,13 @@ async fn passkeys_first_key_sign_in_and_out() {
     assert_eq!(nobody.post(st, "/api/auth/sign-in", &answer).await.status(), StatusCode::OK);
     assert_eq!(nobody.post(st, "/api/auth/sign-in", &answer).await.status(), StatusCode::BAD_REQUEST, "a challenge works once");
     let o = json_of(nobody.post(st, "/api/auth/options", &json!({})).await).await;
-    let phished = mac.sign_in_json(o["challenge"].as_str().unwrap(), RP, "https://admin-pdfmx.example");
+    let phished = mac.sign_in_json(o["challenge"].as_str().unwrap(), RP, "https://admin-tools.example");
     assert_eq!(nobody.post(st, "/api/auth/sign-in", &phished).await.status(), StatusCode::UNAUTHORIZED);
     // over plain HTTP, or on another domain: no passkeys
-    let h = [("origin", "http://admin.pdfmx.com"), ("content-type", "application/json")];
+    let h = [("origin", "http://admin.example.com"), ("content-type", "application/json")];
     assert_eq!(raw(st, Method::POST, RP, "/api/auth/options", &h, "{}").await.status(), StatusCode::BAD_REQUEST);
-    let h = [("x-forwarded-proto", "https"), ("origin", "https://pdfmx.com"), ("content-type", "application/json")];
-    assert_eq!(raw(st, Method::POST, "pdfmx.com", "/api/auth/options", &h, "{}").await.status(), StatusCode::BAD_REQUEST);
+    let h = [("x-forwarded-proto", "https"), ("origin", "https://tools.example.com"), ("content-type", "application/json")];
+    assert_eq!(raw(st, Method::POST, "tools.example.com", "/api/auth/options", &h, "{}").await.status(), StatusCode::BAD_REQUEST);
 
     // keys are renamed; the person's name goes into the sites' revisions
     let keys = json_of(me.get(st, "/api/keys").await).await;
@@ -760,18 +760,18 @@ async fn people_roles_and_invitations() {
 
     // the first admin, by the link the server printed, with their name
     let code = st.auth.open_setup();
-    let o = json_of(nobody.post(st, "/api/auth/new-options", &json!({ "setup": code, "who": "Сурен" })).await).await;
-    assert_eq!((o["user"]["name"].as_str(), o["user"]["id"].as_str()), (Some("Сурен"), Some("YWRtaW4")));
-    let suren_mac = Authenticator::new(b"suren-mac");
-    let res = nobody.make_key_by(st, &suren_mac, json!({ "setup": code, "who": "Сурен" })).await;
+    let o = json_of(nobody.post(st, "/api/auth/new-options", &json!({ "setup": code, "who": "Алексей" })).await).await;
+    assert_eq!((o["user"]["name"].as_str(), o["user"]["id"].as_str()), (Some("Алексей"), Some("YWRtaW4")));
+    let alex_mac = Authenticator::new(b"alex-mac");
+    let res = nobody.make_key_by(st, &alex_mac, json!({ "setup": code, "who": "Алексей" })).await;
     assert_eq!(res.status(), StatusCode::OK);
-    let suren = session_of(&res);
-    let v = json_of(suren.get(st, "/api/auth/state").await).await;
-    assert_eq!((v["person"].as_str(), v["role"].as_str()), (Some("Сурен"), Some("admin")));
-    let suren_id = v["personId"].as_i64().unwrap();
+    let alex = session_of(&res);
+    let v = json_of(alex.get(st, "/api/auth/state").await).await;
+    assert_eq!((v["person"].as_str(), v["role"].as_str()), (Some("Алексей"), Some("admin")));
+    let alex_id = v["personId"].as_i64().unwrap();
 
     // an invitation: a person, a role and a link that works once
-    let res = suren.post(st, "/api/people", &json!({ "name": "Анна", "role": "manager" })).await;
+    let res = alex.post(st, "/api/people", &json!({ "name": "Анна", "role": "manager" })).await;
     assert_eq!(res.status(), StatusCode::OK);
     let inv = json_of(res).await;
     let (anna_id, code) = (inv["id"].as_i64().unwrap(), inv["code"].as_str().unwrap().to_owned());
@@ -796,50 +796,50 @@ async fn people_roles_and_invitations() {
     assert_eq!(anna.get(st, "/api/sites").await.status(), StatusCode::OK);
     assert_eq!(anna.get(st, "/api/gsc").await.status(), StatusCode::OK);
     for (m, path) in [(Method::POST, "/api/servers"), (Method::POST, "/api/servers/1"), (Method::DELETE, "/api/servers/1"), (Method::POST, "/api/gsc/account"),
-                      (Method::DELETE, "/api/gsc/account"), (Method::POST, "/api/gsc/1/pdf"), (Method::GET, "/api/people"), (Method::POST, "/api/people")] {
+                      (Method::DELETE, "/api/gsc/account"), (Method::POST, "/api/gsc/1/tools"), (Method::GET, "/api/people"), (Method::POST, "/api/people")] {
         assert_eq!(anna.send(st, m.clone(), path, &json!({ "name": "X" })).await.status(), StatusCode::FORBIDDEN, "{m} {path}");
     }
     // her keys are hers: she sees and removes only her own
     let keys = json_of(anna.get(st, "/api/keys").await).await;
     assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
-    let suren_key = json_of(suren.get(st, "/api/keys").await).await["keys"][0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(anna.send(st, Method::DELETE, &format!("/api/keys/{suren_key}"), &json!({})).await.status(), StatusCode::NOT_FOUND);
+    let alex_key = json_of(alex.get(st, "/api/keys").await).await["keys"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(anna.send(st, Method::DELETE, &format!("/api/keys/{alex_key}"), &json!({})).await.status(), StatusCode::NOT_FOUND);
 
     // a new role applies at once, in her open session too
-    assert_eq!(suren.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "admin" })).await.status(), StatusCode::OK);
+    assert_eq!(alex.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "admin" })).await.status(), StatusCode::OK);
     assert_eq!(anna.get(st, "/api/people").await.status(), StatusCode::OK);
-    let people = json_of(suren.get(st, "/api/people").await).await;
+    let people = json_of(alex.get(st, "/api/people").await).await;
     assert_eq!(people["people"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["role"].as_str().unwrap(), p["keys"].as_i64().unwrap(), p["me"].as_bool().unwrap())).collect::<Vec<_>>(),
-               vec![("Сурен", "admin", 1, true), ("Анна", "admin", 1, false)]);
-    assert_eq!(suren.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::OK);
+               vec![("Алексей", "admin", 1, true), ("Анна", "admin", 1, false)]);
+    assert_eq!(alex.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::OK);
     assert_eq!(anna.get(st, "/api/people").await.status(), StatusCode::FORBIDDEN);
     // there is always an admin who can sign in
-    assert_eq!(suren.post(st, &format!("/api/people/{suren_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::CONFLICT);
-    assert_eq!(suren.send(st, Method::DELETE, &format!("/api/people/{suren_id}"), &json!({})).await.status(), StatusCode::CONFLICT);
-    assert_eq!(suren.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "owner" })).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(alex.post(st, &format!("/api/people/{alex_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::CONFLICT);
+    assert_eq!(alex.send(st, Method::DELETE, &format!("/api/people/{alex_id}"), &json!({})).await.status(), StatusCode::CONFLICT);
+    assert_eq!(alex.post(st, &format!("/api/people/{anna_id}"), &json!({ "role": "owner" })).await.status(), StatusCode::BAD_REQUEST);
 
     // a lost phone: a new link adds a key to her own; the older link stops working
-    let first = json_of(suren.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
-    let second = json_of(suren.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
+    let first = json_of(alex.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
+    let second = json_of(alex.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
     assert_eq!(nobody.post(st, "/api/auth/invite", &json!({ "invite": first })).await.status(), StatusCode::NOT_FOUND);
     let res = nobody.make_key_by(st, &Authenticator::new(b"anna-new-phone"), json!({ "invite": second })).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(json_of(session_of(&res).get(st, "/api/keys").await).await["keys"].as_array().unwrap().len(), 2);
     // cancelled and outdated links
-    let third = json_of(suren.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
-    assert_eq!(suren.send(st, Method::DELETE, &format!("/api/people/{anna_id}/invite"), &json!({})).await.status(), StatusCode::OK);
+    let third = json_of(alex.post(st, &format!("/api/people/{anna_id}/invite"), &json!({})).await).await["code"].as_str().unwrap().to_owned();
+    assert_eq!(alex.send(st, Method::DELETE, &format!("/api/people/{anna_id}/invite"), &json!({})).await.status(), StatusCode::OK);
     assert_eq!(nobody.post(st, "/api/auth/invite", &json!({ "invite": third })).await.status(), StatusCode::NOT_FOUND);
-    let old = json_of(suren.post(st, "/api/people", &json!({ "name": "Борис", "role": "admin" })).await).await;
+    let old = json_of(alex.post(st, "/api/people", &json!({ "name": "Борис", "role": "admin" })).await).await;
     st.db.with(|c| c.execute("UPDATE invites SET until = 1 WHERE person = ?1", [old["id"].as_i64().unwrap()])).unwrap();
     assert_eq!(nobody.post(st, "/api/auth/invite", &json!({ "invite": old["code"] })).await.status(), StatusCode::NOT_FOUND);
     // Борис never made a key: he does not count as an admin who can sign in
-    assert_eq!(suren.post(st, &format!("/api/people/{suren_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::CONFLICT);
+    assert_eq!(alex.post(st, &format!("/api/people/{alex_id}"), &json!({ "role": "manager" })).await.status(), StatusCode::CONFLICT);
 
     // removing her: her sessions end and her keys no longer open the admin
-    assert_eq!(suren.send(st, Method::DELETE, &format!("/api/people/{anna_id}"), &json!({})).await.status(), StatusCode::OK);
+    assert_eq!(alex.send(st, Method::DELETE, &format!("/api/people/{anna_id}"), &json!({})).await.status(), StatusCode::OK);
     assert_eq!(anna.get(st, "/api/keys").await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(nobody.sign_in(st, &phone).await.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(nobody.sign_in(st, &suren_mac).await.status(), StatusCode::OK);
+    assert_eq!(nobody.sign_in(st, &alex_mac).await.status(), StatusCode::OK);
 }
 
 /// A request as `cookie`'s session.

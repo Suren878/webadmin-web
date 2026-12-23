@@ -160,11 +160,11 @@ mod tests {
     #[test]
     fn paths_stay_inside() {
         let dir = Path::new("/srv/site");
-        assert_eq!(local_file(dir, "https://pdfmx.com", "/img/a%20b.webp?v=2"), Some(PathBuf::from("/srv/site/img/a b.webp")));
-        assert_eq!(local_file(dir, "https://pdfmx.com", "https://pdfmx.com/og.jpg"), Some(PathBuf::from("/srv/site/og.jpg")));
-        assert_eq!(local_file(dir, "https://pdfmx.com", "/../etc/passwd"), None);
-        assert_eq!(local_file(dir, "https://pdfmx.com", "//cdn.example.com/a.png"), None);
-        assert_eq!(local_file(dir, "https://pdfmx.com", "https://example.com/a.png"), None);
-        assert_eq!(local_file(dir, "https://pdfmx.com", "img/a.png"), None);
+        assert_eq!(local_file(dir, "https://tools.example.com", "/img/a%20b.webp?v=2"), Some(PathBuf::from("/srv/site/img/a b.webp")));
+        assert_eq!(local_file(dir, "https://tools.example.com", "https://tools.example.com/og.jpg"), Some(PathBuf::from("/srv/site/og.jpg")));
+        assert_eq!(local_file(dir, "https://tools.example.com", "/../etc/passwd"), None);
+        assert_eq!(local_file(dir, "https://tools.example.com", "//cdn.example.com/a.png"), None);
+        assert_eq!(local_file(dir, "https://tools.example.com", "https://example.com/a.png"), None);
+        assert_eq!(local_file(dir, "https://tools.example.com", "img/a.png"), None);
     }
 }

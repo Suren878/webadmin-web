@@ -70,5 +70,5 @@ async function request(path, method, body, signal, again = true) {
 	return data;
 }
 
-/** A site server's admin API, through the admin: `serverApi(1, 'articles?site=pdf')`. */
+/** A site server's admin API, through the admin: `serverApi(1, 'articles?site=tools')`. */
 export const serverApi = (server, path, o) => api(`/s/${server}/${path}`, o);
