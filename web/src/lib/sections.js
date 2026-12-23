@@ -18,5 +18,5 @@ export const SECTION_IDS = SECTIONS.map((s) => s.id);
 /** a section's name ('' for one that is not a site's) */
 export const sectionName = (id) => SECTIONS.find((s) => s.id === id)?.label ?? '';
 
-/** SEO's tabs that became sections: an old address (/seo/1/pdf?tab=ai) leads to the new one */
+/** SEO's tabs that became sections: an old address (/seo/1/tools?tab=ai) leads to the new one */
 export const MOVED_TABS = ['ai', 'helper', 'audit'];

@@ -1,12 +1,12 @@
-// The page's own addresses (no reloads): /, /traffic/1/pdf, /articles/1/pdf/12, /seo/1/pdf.
+// The page's own addresses (no reloads): /, /traffic/1/tools, /articles/1/tools/12, /seo/1/tools.
 // /settings is not a page but a dialog over the current one (`overlays.settings`).
-// Under a path (BASE_PATH, pdfmx.com/webadmin/traffic/1/pdf) the addresses here stay the page's
-// own (/traffic/1/pdf): `to()` makes a link of one, the router adds and strips the path itself.
+// Under a path (BASE_PATH, tools.example.com/webadmin/traffic/1/tools) the addresses here stay the page's
+// own (/traffic/1/tools): `to()` makes a link of one, the router adds and strips the path itself.
 
 /** The path the admin lives under (`/webadmin`), or '' at the domain's root. */
 export const BASE = import.meta.env.BASE_URL.replace(/\/$/, '');
 
-/** A page's address → the link to it: `to('/seo/1/pdf')` → `/webadmin/seo/1/pdf`. */
+/** A page's address → the link to it: `to('/seo/1/tools')` → `/webadmin/seo/1/tools`. */
 export const to = (/** @type {string} */ path) => BASE + path;
 
 /** The browser's address → the page's own, or null when it is not the admin's. */

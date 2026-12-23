@@ -1,4 +1,4 @@
-# WebAdmin at https://pdfmx.com/webadmin/: put this into the site's block of its Caddyfile, before
+# WebAdmin at https://tools.example.com/webadmin/: put this into the site's block of its Caddyfile, before
 # what it already does, and wrap that in `handle { … }` (see the example below). The host must be
 # the one in ADMIN_HOST: passkeys work on that domain only.
 #
@@ -10,7 +10,7 @@
 #   on the server:  sudo systemctl reload caddy
 
 	@webadmin {
-		host pdfmx.com
+		host tools.example.com
 		path /webadmin /webadmin/*
 	}
 	handle @webadmin {
@@ -19,11 +19,11 @@
 
 # The whole block, for example:
 #
-# pdfmx.com, tagwipe.com {
+# tools.example.com, photos.example.org {
 # 	encode zstd gzip
 #
 # 	@webadmin {
-# 		host pdfmx.com
+# 		host tools.example.com
 # 		path /webadmin /webadmin/*
 # 	}
 # 	handle @webadmin {

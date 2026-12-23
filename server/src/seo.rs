@@ -317,7 +317,7 @@ struct Site {
     pages: Vec<String>,
 }
 
-/// The client for one walk. A site on this computer (`http://office.localhost:8080`) is reached
+/// The client for one walk. A site on this computer (`http://demo.localhost:8080`) is reached
 /// at its server's address; any other site at its own.
 fn client_for(server_url: &str, base: &str) -> reqwest::Client {
     crate::tls_ready();
@@ -355,7 +355,7 @@ struct Walk {
 }
 
 impl Walk {
-    /// The site's own address for a URL (`https://pdfmx.com/x/`), when it belongs to the site.
+    /// The site's own address for a URL (`https://tools.example.com/x/`), when it belongs to the site.
     fn own(&self, u: &str) -> Option<String> {
         let mut url = Url::parse(u).ok()?;
         url.set_fragment(None);
@@ -1191,7 +1191,7 @@ mod tests {
         for u in ["http://127.0.0.1:8080/", "http://10.0.0.5/", "http://169.254.169.254/latest/", "http://[::1]/", "http://localhost/", "http://router/", "http://nas.local/", "http://100.64.1.1/"] {
             assert!(private_host(u), "{u}");
         }
-        for u in ["https://github.com/x", "http://8.8.8.8/", "https://pdfmx.com/"] {
+        for u in ["https://github.com/x", "http://8.8.8.8/", "https://tools.example.com/"] {
             assert!(!private_host(u), "{u}");
         }
     }

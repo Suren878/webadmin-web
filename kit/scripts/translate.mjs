@@ -11,7 +11,7 @@
 //   npm run translate:status   # summary per site and language, changes nothing
 //   npm run translate:api      # alternative for files: translate through the Claude API (needs a key)
 //
-// Options: --site pdf,tagwipe  --lang de,es  --limit 40 (plan at most N jobs)  --drafts (also
+// Options: --site tools,photos  --lang de,es  --limit 40 (plan at most N jobs)  --drafts (also
 // articles that are not published yet)  --dry (verify: only check, accept nothing; for several
 // agents working at once, one real verify runs at the end)  --force (api mode: also redo files edited by hand)
 //
@@ -90,7 +90,7 @@ function unflatten(source, items) {
 }
 
 const placeholders = (s) => (s.match(/\{[a-zA-Z]+\}/g) ?? []).sort().join(',');
-// links may point to a language version of the same page (tagwipe.com/ru/), so compare
+// links may point to a language version of the same page (photos.example.org/ru/), so compare
 // the site of each link, and internal links without their language prefix
 const CODES = new Set(LANGUAGES.map((l) => l.code));
 const linkTarget = (url) => {

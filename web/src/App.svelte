@@ -54,7 +54,7 @@
 		}
 	});
 
-	// /traffic/1/pdf/… → section, server, site, rest
+	// /traffic/1/tools/… → section, server, site, rest
 	const parts = $derived(route.path.split('/').filter(Boolean));
 	const section = $derived(parts[0] ?? '');
 	const urlSite = $derived(parts.length >= 3 && SECTION_IDS.includes(section) ? `${parts[1]}/${decodeURIComponent(parts[2])}` : '');

@@ -2,7 +2,7 @@
 
 One admin for many sites. Repository: https://github.com/Suren878/webadmin-web
 
-A single admin for every site and server: [Online PDF Tools](https://pdfmx.com), [TagWipe](https://tagwipe.com), [EditW](https://editw.com) and the ones to come. And everything the sites share, so that a site's own repository holds only the site:
+WebAdmin manages multiple sites and servers from one dashboard. Each site keeps its own content and configuration in a separate repository.
 
 | Folder | What it is |
 |--------|------------|
@@ -43,7 +43,7 @@ browser ──(session cookie)──▶ admin (this repository) ──(Bearer AD
 
 - Sign-in is by passkey (Face ID, Touch ID, a phone nearby), with no passwords. The first admin makes a key through a one-time link that the admin server writes to its log at start while there are no keys (`install.sh` prints the same link).
 - **People.** An admin invites people: a name and a role → a one-time link (`/webadmin/#invite=…`, valid for 7 days) that is sent to the person, who opens it and makes a key. An **admin** can do everything; a **manager** works with the sites — articles and translations, visits, SEO — but does not see the servers, Google or the people (the server answers 403). A role changes at once, in open sessions too. If someone loses a phone, an admin gives a new link, which adds a key to the ones they have. There is always an admin left who can sign in. The link has no PIN: it carries 192 bits of randomness, works once, expires, can be cancelled, and the part after `#` is never sent to servers (messenger previews do not see it). The session is a cookie for 30 days: `__Secure-admin` for the admin's path only (`/webadmin`), so a site on the same domain does not get it; an admin at the root of a domain uses `__Host-admin`.
-- The admin lives under the path `/webadmin` (`BASE_PATH`): on a site's domain (`https://pdfmx.com/webadmin/`) or on one of its own. It keeps its settings in the browser under the prefix `webadmin:`, so they do not mix with the site's.
+- The admin lives under the path `/webadmin` (`BASE_PATH`): on a site's domain (`https://tools.example.com/webadmin/`) or on one of its own. It keeps its settings in the browser under the prefix `webadmin:`, so they do not mix with the site's.
 - Site servers are connected by their address and their `ADMIN_API_KEY`. The keys are kept only in `admin.sqlite` (a file only its owner can read) and never reach the browser: the page calls `/api/s/{server}/…`, and the admin server adds the key and the name of the person editing (which goes into the articles' edit history).
 - Changes are accepted only from the admin's own page (`Origin`); a strict CSP; `noindex`.
 - **Search Console** is read with a Google service account (its JSON key is pasted in the settings and kept in `admin.sqlite`). You add the account (the "Restricted" permission is enough) to each Search Console property; a site finds the property of its domain by itself. Every 6 hours the admin loads the new days (the last three again: Google still changes them); the first time, all the history Google keeps (16 months), which the admin then keeps without limit. It asks Google about the indexing of every page once a week (up to 2000 pages a day per property). Once a day the admin walks every site itself (the audit), which is how it sees that pages changed.
@@ -55,7 +55,7 @@ cd server && cargo run                     # http://127.0.0.1:8090; the link for
 cd web && npm install && npm run dev       # http://localhost:5175; /api goes to :8090
 ```
 
-Passkeys work on `localhost` (not on `127.0.0.1`). For a site server to try it with: in a site's repository, run `ADMIN_API_KEY=$(openssl rand -hex 32) SITES=office.localhost=../sites/office/build cargo run` in `server/`, then in the admin open the settings, «Серверы сайтов» (Site servers) → «Подключить» (Connect), and give `http://localhost:8080` and the same key.
+Passkeys work on `localhost` (not on `127.0.0.1`). For a site server to try it with: in a site's repository, run `ADMIN_API_KEY=$(openssl rand -hex 32) SITES=demo.localhost=../../sites/demo/build cargo run` in `platform/site-server/`, then in the admin open the settings, «Серверы сайтов» (Site servers) → «Подключить» (Connect), and give `http://localhost:8080` and the same key.
 
 Tests: `cd server && cargo test` (signing in with a passkey, invitations and roles, servers and the proxy against a stand-in site server, the SEO walk over planted problems, Search Console from the key's signature to the to-do list against a stand-in Google, the AI helper from an edit to taking it back, the requests to the updater; `src/gsc/test-key.pem` is a key for the tests only). The updater: `bash deploy/updater-test.sh` (real git repositories, Docker played by a stand-in).
 
@@ -63,7 +63,7 @@ Tests: `cd server && cargo test` (signing in with a passkey, invitations and rol
 
 | Variable     | Default                     | What it is |
 |--------------|-----------------------------|------------|
-| `ADMIN_HOST` | —                           | the admin's domain (`pdfmx.com`): passkeys work only on it over https (and on localhost) |
+| `ADMIN_HOST` | —                           | the admin's domain (`tools.example.com`): passkeys work only on it over https (and on localhost) |
 | `BASE_PATH`  | empty (`/webadmin` in Docker) | the admin's path on the domain; build the page with the same `BASE_PATH` (`BASE_PATH=/webadmin npm run build`); the root of the domain leads there |
 | `PORT`       | `8090`                      | the port |
 | `HOST`       | `127.0.0.1`                 | the address (`0.0.0.0` in Docker) |
@@ -75,11 +75,11 @@ Tests: `cd server && cargo test` (signing in with a passkey, invitations and rol
 
 ## Deployment
 
-On the same server as the sites, or on any other. Passkeys work on one domain only and only over https, so the admin needs a domain: a site's (`https://pdfmx.com/webadmin/`) or its own (`https://admin.example.com/webadmin/`) with an A record pointing at the server.
+On the same server as the sites, or on any other. Passkeys work on one domain only and only over https, so the admin needs a domain: a site's (`https://tools.example.com/webadmin/`) or its own (`https://admin.example.com/webadmin/`) with an A record pointing at the server.
 
 ```bash
 git clone https://github.com/Suren878/webadmin-web.git /opt/webadmin
-/opt/webadmin/install.sh pdfmx.com
+/opt/webadmin/install.sh tools.example.com
 ```
 
 The script looks at what answers https on the server, writes `.env`, builds and starts the container, and prints a one-time link:
@@ -87,20 +87,20 @@ The script looks at what answers https on the server, writes `.env`, builds and 
 ```
 Done. Open the link and make your sign-in key (Face ID, Touch ID or a phone):
 
-  https://pdfmx.com/webadmin/#setup=…
+  https://tools.example.com/webadmin/#setup=…
 ```
 
-Open it, give your name and make a key; from then on you sign in at `https://pdfmx.com/webadmin/` with that key. The link works once and until the server restarts. A second phone of your own: the profile → «Мои ключи входа» (My sign-in keys) → «Добавить ключ» (Add a key). Colleagues: the gear → «Все настройки» (All settings) → «Участники» (People) → «Пригласить» (Invite).
+Open it, give your name and make a key; from then on you sign in at `https://tools.example.com/webadmin/` with that key. The link works once and until the server restarts. A second phone of your own: the profile → «Мои ключи входа» (My sign-in keys) → «Добавить ключ» (Add a key). Colleagues: the gear → «Все настройки» (All settings) → «Участники» (People) → «Пригласить» (Invite).
 
 How the admin reaches the internet is chosen by the script:
 
 | What the server has | What `install.sh` does |
 |---------------------|------------------------|
-| The sites' Caddy in Docker (as pdfmx.com has) | joins the admin to that Caddy's network (`deploy/behind-site.yml`); Caddy passes `/webadmin` to it — the `deploy/Caddyfile` of pdfmx.com already has this, and for other sites the script prints what to add (an example: `deploy/site-caddy.txt`) |
+| A site's Caddy in Docker | Joins the admin to Caddy's network (`deploy/behind-site.yml`) and prints the routing rules to add to the site's Caddyfile. See `deploy/site-caddy.txt` for an example. |
 | Caddy or nginx without Docker | opens a port on this machine only, `127.0.0.1:8090` (`deploy/on-host.yml`), and prints a block for the Caddyfile |
 | nothing | starts its own Caddy (`deploy/Caddyfile`) with a certificate for the domain; the root of the domain leads to `/webadmin/` |
 
-Another path: `BASE_PATH=/admin ./install.sh pdfmx.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
+Another path: `BASE_PATH=/admin ./install.sh tools.example.com`; the root of a domain of its own: `BASE_PATH=/ ./install.sh admin.example.com`. Without Docker: `deploy/webadmin.service`.
 
 To update: in the settings, «Обновления» (Updates) → «Обновить с гита» ([updates from git](#updates-from-git)), or by hand: `cd /opt/webadmin && git pull && ./install.sh`. Run the installer without arguments or a `BASE_PATH` override to reuse the existing `.env` and proxy configuration. The data (`admin.sqlite`, `search.sqlite`) stays in the volume `webadmin_webadmin_data`. Use SQLite's `.backup` command for consistent copies of the databases.
 
@@ -160,7 +160,7 @@ Claude Code with nobody at the keyboard needs a long-lived sign-in: `claude setu
 
 ## Connecting a site
 
-The admin does not hold sites: it connects to **site servers** (`site-server/` of this repository, running next to the sites) by address and key. One server can serve several sites (the `SITES` variable, for example pdfmx.com and tagwipe.com), and the admin finds them itself. Any number of servers can be connected, on different machines and with different hosts: each has its own key.
+The admin does not hold sites: it connects to **site servers** (`site-server/` of this repository, running next to the sites) by address and key. One server can serve several sites (the `SITES` variable, for example tools.example.com and photos.example.org), and the admin finds them itself. Any number of servers can be connected, on different machines and with different hosts: each has its own key.
 
 1. **On the site server**, set a key and restart it:
    ```bash
@@ -169,7 +169,7 @@ The admin does not hold sites: it connects to **site servers** (`site-server/` o
    docker compose up -d            # restart the site server
    ```
    Without `ADMIN_API_KEY` the server has no admin API at all (it answers 404).
-2. **In the admin:** the gear → «Все настройки» (All settings) → «Серверы сайтов» (Site servers) → «Подключить» (Connect): the server's address (any of its domains, for example `https://pdfmx.com`) and the same key. The admin checks the address and the key at once and shows the server's sites.
+2. **In the admin:** the gear → «Все настройки» (All settings) → «Серверы сайтов» (Site servers) → «Подключить» (Connect): the server's address (any of its domains, for example `https://tools.example.com`) and the same key. The admin checks the address and the key at once and shows the server's sites.
 3. **A new site on a connected server:** add it to the server's `SITES` and restart the server; it appears in the admin by itself. **A new server:** steps 1–2 with its own key.
 4. **Search Console:** the gear → «Все настройки» (All settings) → «Google Search Console» (step-by-step instructions are there): the service account is added to the sites' properties, and the sites find the properties of their domains themselves.
 
@@ -195,7 +195,15 @@ git submodule update --remote platform       # later: take the platform's newest
 
 The kit's commands are `site-translate plan|verify|status`, `site-articles list|import|remove` and `site-indexnow <site>` (tells Bing, Yandex and the other IndexNow engines about every page after a deploy); they find the sites in the folder they are run from and the database in `data/sites.sqlite` (`DB_PATH`).
 
-**One look for every site.** The kit has the parts every site shows, in `kit/src/ui/`: the shared styles (`base.css`; `workspace.css` for sites with an editor), the frame of every page (`Frame.svelte`: the header with the language menu and the light/dark switch, the footer with the platform's other sites from `kit/src/sites.js`, the language banner, the visit counter), the FAQ, the newest articles, the drop zone, the error page, and the article and article-list pages the site server fills (`ArticlePage.svelte` with a contents column and a call to action, `ArticleList.svelte`). A site keeps only what is its own: its logo, its tools, its accent color (`--accent`, `--accent-press`, `--accent-text` per theme in its `app.css`). Its build is `siteConfig(site, { plugins, csp })` from `@sites/kit/vite.js` (one CSP, prerendering, `/theme.js`). Its language layout is a few lines:
+**Footer links.** The shared footer shows no links to other sites by default. To add them, set `relatedSites` in your own `site.config.js`. Each entry has an `id`, a display `name` and a public `url`. The footer skips the current site's ID. Only list links you want visitors to see.
+
+```js
+relatedSites: [
+  { id: 'photos', name: 'Example Photos', url: 'https://photos.example.org/' }
+]
+```
+
+**One look for every site.** The kit has the parts every site shows, in `kit/src/ui/`: the shared styles (`base.css`; `workspace.css` for sites with an editor), the frame of every page (`Frame.svelte`: the header with the language menu and the light/dark switch, the footer with optional links from the site's `site.config.js`, the language banner, the visit counter), the FAQ, the newest articles, the drop zone, the error page, and the article and article-list pages the site server fills (`ArticlePage.svelte` with a contents column and a call to action, `ArticleList.svelte`). A site keeps only what is its own: its logo, its tools, its accent color (`--accent`, `--accent-press`, `--accent-text` per theme in its `app.css`). Its build is `siteConfig(site, { plugins, csp })` from `@sites/kit/vite.js` (one CSP, prerendering, `/theme.js`). Its language layout is a few lines:
 
 ```svelte
 <script>
@@ -223,12 +231,12 @@ What a site counts is in its `site.config.js`, and the build passes it to the si
 
 ```js
 stats: {
-	goal: 'save_initiated',
-	funnel: ['files_selected', 'clean_started', 'save_initiated'],   // the steps after "came", in order
+	goal: 'export_started',
+	funnel: ['files_selected', 'edit_started', 'export_started'],   // the steps after "came", in order
 	events: {
 		files_selected: { en: 'Files selected', ru: 'Выбрали файлы' },
-		clean_started: { en: 'Cleaning started', ru: 'Запустили очистку' },
-		save_initiated: { en: 'Save started', ru: 'Начали сохранение' }
+		edit_started: { en: 'Editing started', ru: 'Начали редактирование' },
+		export_started: { en: 'Export started', ru: 'Начали экспорт' }
 	}
 }
 ```
@@ -247,26 +255,26 @@ stats: {
 
 ### A site's own goal and funnel steps
 
-Sites count different things: on Online PDF Tools the goal is a downloaded file, on TagWipe it is a save that was started. A site says what its actions are, and every screen (the overview, visits, retention, Google search → Pages, AI assistants) takes the goal from one place, `web/src/lib/actions.js`. A new site needs no change in the page.
+A site's goal might be a completed download or the start of an export. A site says what its actions are, and every screen (the overview, visits, retention, Google search → Pages, AI assistants) takes the goal from one place, `web/src/lib/actions.js`. A new site needs no change in the page.
 
 The site server of this repository takes them from `stats` of the site's `site.config.js` (above) and does the rest itself. This is what goes over the wire, for a server of another kind: in its entry of `/admin/api/sites` a site may give `stats` (next to `manifest`, or inside it):
 
 ```json
-{ "host": "tagwipe.com", "manifest": { "id": "tagwipe", "…": "…" },
-  "stats": { "goal": "save_initiated",
-             "funnel": ["files_selected", "clean_started", "save_initiated"],
+{ "host": "photos.example.org", "manifest": { "id": "photos", "…": "…" },
+  "stats": { "goal": "export_started",
+             "funnel": ["files_selected", "edit_started", "export_started"],
              "events": { "files_selected": { "ru": "Выбрали файлы", "en": "Files selected" },
-                         "clean_started": { "ru": "Запустили очистку" },
-                         "save_initiated": "Начали сохранение" } } }
+                         "edit_started": { "ru": "Начали редактирование" },
+                         "export_started": "Начали экспорт" } } }
 ```
 
 and its reports (`/admin/api/stats`) name the steps they count, in order, each row as `[visits, step 1, step 2, …]`:
 
 ```json
-{ "goal": "save_initiated",
-  "funnel": { "steps": ["files_selected", "clean_started", "save_initiated"], "seen": [true, true, true],
+{ "goal": "export_started",
+  "funnel": { "steps": ["files_selected", "edit_started", "export_started"], "seen": [true, true, true],
               "total": [593, 381, 334, 324], "page": [{ "key": "/", "n": [410, 300, 270, 262] }] },
-  "labels": { "save_initiated": { "ru": "Начали сохранение" } } }
+  "labels": { "export_started": { "ru": "Начали экспорт" } } }
 ```
 
 - **The goal.** The admin asks for `goal=<id>` when a person chose one for the site (kept in the browser, per site) or the site names one in `stats.goal`. Otherwise it sends no `goal`: the site's server uses its own and says which in `goal` of the answer.
