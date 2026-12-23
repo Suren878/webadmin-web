@@ -85,8 +85,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE keys (id TEXT PRIMARY KEY, public_key BLOB NOT NULL, rp_id TEXT NOT NULL, name TEXT NOT NULL, person TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, used TEXT);
-             INSERT INTO keys VALUES ('a', x'01', 'pdfmx.com', 'Mac', 'Анна', '2026-01-01', NULL), ('b', x'02', 'pdfmx.com', 'iPhone', 'Анна ', '2026-01-02', NULL),
-                                     ('c', x'03', 'pdfmx.com', 'Ключ', '', '2026-01-03', NULL);",
+             INSERT INTO keys VALUES ('a', x'01', 'tools.example.com', 'Mac', 'Анна', '2026-01-01', NULL), ('b', x'02', 'tools.example.com', 'iPhone', 'Анна ', '2026-01-02', NULL),
+                                     ('c', x'03', 'tools.example.com', 'Ключ', '', '2026-01-03', NULL);",
         )
         .unwrap();
         let db = super::Db::init(c).unwrap();

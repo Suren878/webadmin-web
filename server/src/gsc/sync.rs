@@ -358,10 +358,10 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(path_of("https://pdfmx.com/de/x/", "pdfmx.com"), "/de/x/");
-        assert_eq!(path_of("https://www.pdfmx.com/", "pdfmx.com"), "/");
-        assert_eq!(path_of("http://pdfmx.com/a/#faq", "pdfmx.com"), "/a/");
-        assert_eq!(path_of("https://pdfmx.com", "pdfmx.com"), "/");
-        assert_eq!(path_of("https://other.com/a/", "pdfmx.com"), "https://other.com/a/");
+        assert_eq!(path_of("https://tools.example.com/de/x/", "tools.example.com"), "/de/x/");
+        assert_eq!(path_of("https://www.tools.example.com/", "tools.example.com"), "/");
+        assert_eq!(path_of("http://tools.example.com/a/#faq", "tools.example.com"), "/a/");
+        assert_eq!(path_of("https://tools.example.com", "tools.example.com"), "/");
+        assert_eq!(path_of("https://other.com/a/", "tools.example.com"), "https://other.com/a/");
     }
 }

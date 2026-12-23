@@ -898,9 +898,9 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "198.51.100.7, 10.0.0.1".parse().unwrap());
         assert_eq!(client_ip(&h, None), Some("198.51.100.7".parse().unwrap()));
-        let a = visitor_id(&[1; 16], "office", &[1, 2, 3, 0], "UA");
+        let a = visitor_id(&[1; 16], "demo", &[1, 2, 3, 0], "UA");
         assert!(a >= 0);
-        assert_ne!(a, visitor_id(&[2; 16], "office", &[1, 2, 3, 0], "UA"), "another day");
-        assert_ne!(a, visitor_id(&[1; 16], "pdf", &[1, 2, 3, 0], "UA"), "another site");
+        assert_ne!(a, visitor_id(&[2; 16], "demo", &[1, 2, 3, 0], "UA"), "another day");
+        assert_ne!(a, visitor_id(&[1; 16], "tools", &[1, 2, 3, 0], "UA"), "another site");
     }
 }

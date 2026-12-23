@@ -1,6 +1,6 @@
 <script>
-	// The footer every site has: its logo and line, its own columns of links, the platform's other
-	// sites (sites.js) and a last line.
+	// The footer every site has: its logo and line, its own columns of links, optional links to
+	// related sites and a last line.
 	import { SITE } from '../site.js';
 	import { PLATFORM_SITES } from '../sites.js';
 	import { useI18n } from '../i18n.js';

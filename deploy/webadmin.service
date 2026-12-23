@@ -3,15 +3,15 @@
 #   sudo cp server/target/release/webadmin /opt/webadmin/ && sudo cp -r web/dist /opt/webadmin/web
 #   sudo cp deploy/webadmin.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now webadmin
 #   journalctl -u webadmin           # the link that makes the first passkey
-# The proxy forwards https://pdfmx.com/webadmin/* to 127.0.0.1:8090 (deploy/site-caddy.txt).
+# The proxy forwards https://tools.example.com/webadmin/* to 127.0.0.1:8090 (deploy/site-caddy.txt).
 [Unit]
-Description=WebAdmin (pdfmx.com/webadmin)
+Description=WebAdmin (tools.example.com/webadmin)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 DynamicUser=yes
-Environment=HOST=127.0.0.1 PORT=8090 ADMIN_HOST=pdfmx.com BASE_PATH=/webadmin DB_PATH=/var/lib/webadmin/admin.sqlite WEB_DIR=/opt/webadmin/web
+Environment=HOST=127.0.0.1 PORT=8090 ADMIN_HOST=tools.example.com BASE_PATH=/webadmin DB_PATH=/var/lib/webadmin/admin.sqlite WEB_DIR=/opt/webadmin/web
 ExecStart=/opt/webadmin/webadmin
 Restart=on-failure
 StateDirectory=webadmin

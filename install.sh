@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # WebAdmin on this server, in one go:
 #
-#   ./install.sh pdfmx.com             the admin at https://pdfmx.com/webadmin/
+#   ./install.sh tools.example.com             the admin at https://tools.example.com/webadmin/
 #   BASE_PATH=/ ./install.sh admin.example.com    at the root of a domain of its own
 #
 # It looks at what answers HTTPS here (a site's Caddy in Docker, a Caddy on the server, or
@@ -29,10 +29,10 @@ configured_base="$(was BASE_PATH)"
 configured_updater="$(was UPDATER)"
 domain="${1:-$configured_host}"
 if [ -z "$domain" ] && [ -t 0 ]; then
-	read -rp "The domain the admin will be on (for example pdfmx.com): " domain
+	read -rp "The domain the admin will be on (for example tools.example.com): " domain
 fi
 domain="$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##')"
-[ -n "$domain" ] || die "give a domain: ./install.sh pdfmx.com"
+[ -n "$domain" ] || die "give a domain: ./install.sh tools.example.com"
 base="${BASE_PATH:-$configured_base}"
 base="${base:-/webadmin}"
 base="/$(printf '%s' "$base" | sed -E 's#^/+##; s#/+$##')"
@@ -116,7 +116,7 @@ docker compose up -d --build --remove-orphans
 [ "$updater" = on ] && say "Updates from git: in the admin's settings, «Обновления» (UPDATER=off ./install.sh turns them off)"
 
 # ---- the site's Caddy forwards to the admin ----------------------------------------------------
-# What to add to that Caddy's Caddyfile: a part of the site's block (pdfmx.com/webadmin), or a
+# What to add to that Caddy's Caddyfile: a part of the site's block (tools.example.com/webadmin), or a
 # block of its own when the admin has a domain of its own.
 advise() {
 	local to="$1" file="$2" reload="$3"

@@ -185,7 +185,7 @@ impl Google {
     }
 }
 
-/// The property that is a site: a domain property (`sc-domain:pdfmx.com`, also for its parent
+/// The property that is a site: a domain property (`sc-domain:tools.example.com`, also for its parent
 /// domain) first, else the address property of its origin.
 pub fn property_for(origin: &str, properties: &[(String, String)]) -> Option<String> {
     let host = origin.split_once("://").map_or(origin, |x| x.1).trim_end_matches('/').to_ascii_lowercase();
@@ -225,9 +225,9 @@ mod tests {
     #[test]
     fn properties() {
         let list = |v: &[&str]| v.iter().map(|s| (s.to_string(), "siteOwner".to_string())).collect::<Vec<_>>();
-        assert_eq!(property_for("https://pdfmx.com", &list(&["https://pdfmx.com/", "sc-domain:pdfmx.com"])).as_deref(), Some("sc-domain:pdfmx.com"));
-        assert_eq!(property_for("https://pdfmx.com", &list(&["https://pdfmx.com/", "sc-domain:tagwipe.com"])).as_deref(), Some("https://pdfmx.com/"));
-        assert_eq!(property_for("https://app.pdfmx.com", &list(&["sc-domain:pdfmx.com"])).as_deref(), Some("sc-domain:pdfmx.com"));
-        assert_eq!(property_for("https://tagwipe.com", &list(&["sc-domain:pdfmx.com"])), None);
+        assert_eq!(property_for("https://tools.example.com", &list(&["https://tools.example.com/", "sc-domain:tools.example.com"])).as_deref(), Some("sc-domain:tools.example.com"));
+        assert_eq!(property_for("https://tools.example.com", &list(&["https://tools.example.com/", "sc-domain:photos.example.org"])).as_deref(), Some("https://tools.example.com/"));
+        assert_eq!(property_for("https://app.tools.example.com", &list(&["sc-domain:tools.example.com"])).as_deref(), Some("sc-domain:tools.example.com"));
+        assert_eq!(property_for("https://photos.example.org", &list(&["sc-domain:tools.example.com"])), None);
     }
 }

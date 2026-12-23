@@ -33,7 +33,7 @@ pub struct Ctx<'a> {
     pub tool_slot: bool,
     /// `tool:` / `article:` targets → href.
     pub resolve: &'a dyn Fn(LinkRef) -> Option<String>,
-    /// The site's origin (`https://pdfmx.com`): absolute links to it are not external.
+    /// The site's origin (`https://tools.example.com`): absolute links to it are not external.
     pub origin: &'a str,
     /// Width and height of an image by its `src`, when the caller can read the file.
     pub image_size: &'a dyn Fn(&str) -> Option<(u32, u32)>,
@@ -444,7 +444,7 @@ mod tests {
     }
 
     fn md(src: &str, tool: bool) -> Rendered {
-        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://pdfmx.com", image_size: &size })
+        render(src, &Ctx { tool_slot: tool, resolve: &resolve, origin: "https://tools.example.com", image_size: &size })
     }
 
     #[test]
@@ -502,12 +502,12 @@ mod tests {
     #[test]
     fn external_links_and_bad_schemes() {
         let r = md(
-            "[a](https://example.com/x) [b](https://pdfmx.com/merge-pdf/) [c](/ru/) [d](javascript:alert(1)) \
+            "[a](https://example.com/x) [b](https://tools.example.com/merge-pdf/) [c](/ru/) [d](javascript:alert(1)) \
              [e](mailto:x@y.z) ![i](javascript:alert(2)) ![ok](/img/a.png)",
             false,
         );
         assert!(r.html.contains("<a href=\"https://example.com/x\" rel=\"noopener\">a</a>"), "{}", r.html);
-        assert!(r.html.contains("<a href=\"https://pdfmx.com/merge-pdf/\">b</a>"), "{}", r.html);
+        assert!(r.html.contains("<a href=\"https://tools.example.com/merge-pdf/\">b</a>"), "{}", r.html);
         assert!(r.html.contains("<a href=\"/ru/\">c</a>"), "{}", r.html);
         assert!(!r.html.contains("javascript"), "{}", r.html);
         assert!(r.html.contains("<a href=\"mailto:x@y.z\">e</a>"), "{}", r.html);

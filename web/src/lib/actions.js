@@ -1,8 +1,8 @@
 // What each site counts as its actions: the goal, the funnel's steps and their names. A site
 // says it itself — in its entry of `/admin/api/sites` (`stats`, or `manifest.stats`):
 //
-//   { "goal": "save_initiated",
-//     "funnel": ["files_selected", "clean_started", "save_initiated"],
+//   { "goal": "export_started",
+//     "funnel": ["files_selected", "edit_started", "export_started"],
 //     "events": { "files_selected": { "ru": "Выбрали файлы", "en": "Files selected" }, … } }
 //
 // and its reports (`/admin/api/stats`) may carry `labels` of the same shape as `events`. A site

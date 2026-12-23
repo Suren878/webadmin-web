@@ -16,14 +16,14 @@ cargo build --release          # → target/release/site-server (~3 MB)
 cargo test
 
 # from a site's repository, where this repository is the `platform/` folder
-SITES='pdfmx.com=sites/pdf/build,tagwipe.com=sites/tagwipe/build' \
+SITES='tools.example.com=sites/tools/build,photos.example.org=sites/photos/build' \
 platform/site-server/target/release/site-server
 ```
 
 Or as a container: `docker build -t site-server platform/site-server` (the `Dockerfile` here), with
 the sites' builds mounted and named in `SITES`, and `/data` kept on the host.
 
-Locally every request arrives with `Host: localhost`/`127.0.0.1`, so the first site in `SITES` opens. The second one can be checked like this: `curl -H 'Host: tagwipe.com' http://127.0.0.1:8080/`.
+Locally every request arrives with `Host: localhost`/`127.0.0.1`, so the first site in `SITES` opens. The second one can be checked like this: `curl -H 'Host: photos.example.org' http://127.0.0.1:8080/`.
 
 The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the database file). The server does not do TLS: put it behind Caddy/nginx that passes the original `Host` on (Caddy does so by default). The server does not compress article pages: turn on `encode zstd gzip` in Caddy.
 
@@ -31,7 +31,7 @@ The server shuts down cleanly on SIGTERM/Ctrl-C (the WAL is flushed into the dat
 
 | Variable         | Default                     | Description |
 |------------------|-----------------------------|-------------|
-| `SITES`          | —                           | the sites, separated by commas, as `host=folder`: `pdfmx.com=/app/sites/pdf,tagwipe.com=/app/sites/tagwipe`. The host has no port, and its case does not matter |
+| `SITES`          | —                           | the sites, separated by commas, as `host=folder`: `tools.example.com=/app/sites/tools,photos.example.org=/app/sites/photos`. The host has no port, and its case does not matter |
 | `STATIC_DIR`     | `build`                     | when `SITES` is not set: one folder, which answers for any host |
 | `DB_PATH`        | `data/sites.sqlite`         | the SQLite file with the articles (the folder is created automatically), relative to where the server is started: a site's repository root, where the kit's Node scripts write to the same file |
 | `CACHE_MB`       | `32`                        | how much memory to keep for rendered article pages, lists and sitemaps |
@@ -56,7 +56,7 @@ Drafts are not visible to anyone on the site. To look at an article before it is
 The server serves the counter's script itself at `GET /api/e.js` (`src/stats/client.js`), so the two always agree; a page needs one tag, `<script defer src="/api/e.js"></script>` (the kit's `<Analytics />` puts it on every page), and a site that is not built with the kit can use the same tag. The script sends short beacons to `POST /api/e` on the page's own domain: a page view, an event (a tool opened, a file downloaded, the language changed, an outside link followed) and, when the page is left, how many seconds it was in view and how far it was scrolled. Nothing is stored on the device, and there are no cookies.
 
 - **A visitor** is a random number that the page keeps in the browser's `localStorage` (`_v`, not a cookie; replaced with a new one after 13 months). The server stores only its hash with the site (the `users` table: first and last visit, number of visits) and uses it to tell new visitors from returning ones; a visit has a number (`visit_no`: 1 is the first). If storage is blocked in the browser, the visitor is the first 8 bytes of SHA-256 of the day's salt, the site, the IP without its last byte (IPv6: down to /64) and the `User-Agent`; the salt is random and changes every day (UTC), and only yesterday's and today's are kept. Neither the IP nor the `User-Agent` is stored — only the browser, the system, the device type (phone, tablet, computer) and the country (from the IP without its last byte, below).
-- **Actions** are the site's own. A site names them in `stats` of its `site.config.js` (the build writes it into `_site.json`): `{ "goal": "save_initiated", "funnel": ["files_selected", "clean_started", "save_initiated"], "events": { "files_selected": { "en": "Files selected", "ru": "Выбрали файлы" }, "share": "Shared" } }`. `funnel` is the steps after "came", in order (at most 8); `events` is every other event the pages may send, with its name for people (a string, or one per language); ids are lower-case letters, digits and `_`. An event the site does not name is dropped. A site that names nothing has the common ones: `file`, `tool_run`, `download`. Every site may also send `language` and `outbound`. A page sends an action with `siteStats.event('download', 'compress')` (in the kit: `trackEvent`), or with an attribute and no script: `<button data-event="download" data-event-detail="compress">`.
+- **Actions** are the site's own. A site names them in `stats` of its `site.config.js` (the build writes it into `_site.json`): `{ "goal": "export_started", "funnel": ["files_selected", "edit_started", "export_started"], "events": { "files_selected": { "en": "Files selected", "ru": "Выбрали файлы" }, "share": "Shared" } }`. `funnel` is the steps after "came", in order (at most 8); `events` is every other event the pages may send, with its name for people (a string, or one per language); ids are lower-case letters, digits and `_`. An event the site does not name is dropped. A site that names nothing has the common ones: `file`, `tool_run`, `download`. Every site may also send `language` and `outbound`. A page sends an action with `siteStats.event('download', 'compress')` (in the kit: `trackEvent`), or with an attribute and no script: `<button data-event="download" data-event-detail="compress">`.
 - **A goal** is the event that counts as the result: the site's own (`stats.goal`, else the funnel's last step, else `download`); `goal=` in the report asks for another. The report says which it used (`goal`), lists the funnel's steps (`funnel.steps`, `funnel.seen`) and gives the events' names (`labels`). A visit stores its events (`actions`), so conversion can be seen for every source, entry page, language, country and device, and actions can be seen by the pages where they were made.
 - **A visit** ends after 30 minutes of silence; a visit started before midnight continues after it. A bounce is a one-page visit shorter than 10 seconds with no actions.
 - **Where visitors came from** — only the domain of `document.referrer` (the site's own domains are not counted) and the `utm_source/medium/campaign` tags of the visit's first page. Domains are sorted into sources and channels (search, social networks, AI assistants, email, links) when the report is built, so a new rule in `src/stats/sources.rs` corrects the past as well.
