@@ -155,7 +155,7 @@ async fn finish(site: &Site, path: &str, mut res: Response) -> Response {
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/html"));
-    // /ocr/<version>/ (Online PDF Tools) holds the text recognition files: a new version gets a new path
+    // /ocr/<version>/ (Example Tools) holds the text recognition files: a new version gets a new path
     let cache = if path.starts_with("/_app/immutable/") || path.starts_with("/ocr/") {
         IMMUTABLE
     } else if is_html || path.ends_with('/') || path.ends_with(".html") {

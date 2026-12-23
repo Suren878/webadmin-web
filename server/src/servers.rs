@@ -53,7 +53,7 @@ pub fn clean_url(raw: &str) -> Result<String, &'static str> {
         return Err("адрес начинается с https:// (или http:// на своём компьютере)");
     }
     if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
-        return Err("нужен только адрес сервера, без пути: https://pdfmx.com");
+        return Err("нужен только адрес сервера, без пути: https://tools.example.com");
     }
     Ok(format!("{scheme}://{}", rest.to_ascii_lowercase()))
 }
@@ -307,17 +307,17 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(clean_url(" https://PDFmx.com/ "), Ok("https://pdfmx.com".into()));
+        assert_eq!(clean_url(" https://Tools.example.com/ "), Ok("https://tools.example.com".into()));
         assert_eq!(clean_url("http://localhost:8080"), Ok("http://localhost:8080".into()));
-        assert!(clean_url("pdfmx.com").is_err());
-        assert!(clean_url("ftp://pdfmx.com").is_err());
-        assert!(clean_url("https://pdfmx.com/admin").is_err());
-        assert!(clean_url("https://user@pdfmx.com").is_err());
+        assert!(clean_url("tools.example.com").is_err());
+        assert!(clean_url("ftp://tools.example.com").is_err());
+        assert!(clean_url("https://tools.example.com/admin").is_err());
+        assert!(clean_url("https://user@tools.example.com").is_err());
 
-        assert_eq!(site_base("https://pdfmx.com", "pdfmx.com"), "https://pdfmx.com");
-        assert_eq!(site_base("https://pdfmx.com", "tagwipe.com"), "https://tagwipe.com");
-        assert_eq!(site_base("http://localhost:8080", "office.localhost"), "http://office.localhost:8080");
-        assert_eq!(site_base("http://127.0.0.1:8080", "pdfmx.com"), "https://pdfmx.com");
+        assert_eq!(site_base("https://tools.example.com", "tools.example.com"), "https://tools.example.com");
+        assert_eq!(site_base("https://tools.example.com", "photos.example.org"), "https://photos.example.org");
+        assert_eq!(site_base("http://localhost:8080", "demo.localhost"), "http://demo.localhost:8080");
+        assert_eq!(site_base("http://127.0.0.1:8080", "tools.example.com"), "https://tools.example.com");
         assert_eq!(site_base("http://localhost:8080", ""), "http://localhost:8080");
     }
 }

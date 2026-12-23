@@ -1,6 +1,6 @@
 # WebAdmin: the page (Svelte + Vite) and its Rust server in one small image.
 
-# The path the admin is served under (pdfmx.com/webadmin); "/" for the domain's root. The page's
+# The path the admin is served under (tools.example.com/webadmin); "/" for the domain's root. The page's
 # addresses are fixed when it is built, so it is a build argument (docker-compose.yml passes it).
 ARG BASE_PATH=/webadmin
 

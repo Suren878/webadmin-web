@@ -1,4 +1,4 @@
-# The admin behind a site's Caddy running in Docker (pdfmx.com/webadmin): it joins that Caddy's
+# The admin behind a site's Caddy running in Docker (tools.example.com/webadmin): it joins that Caddy's
 # network, where the Caddy reaches it as webadmin:8090 (see deploy/site-caddy.txt).
 services:
   webadmin:
